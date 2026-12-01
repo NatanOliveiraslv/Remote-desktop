@@ -1,9 +1,16 @@
 import { useEffect, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent, RefObject } from "react";
+import type {
+  PointerEvent as ReactPointerEvent,
+  RefObject,
+  WheelEvent as ReactWheelEvent,
+} from "react";
 import type { ConnectionStatus } from "../hooks/useRemoteSession";
 import { useZoomPan } from "../hooks/useZoomPan";
 import {
+  CloseIcon,
   ExpandIcon,
+  KeyboardIcon,
+  MenuIcon,
   MinusIcon,
   MoveIcon,
   PlusIcon,
@@ -11,9 +18,12 @@ import {
 } from "./icons";
 
 type QualityPreset = "LOW" | "MEDIUM" | "HIGH";
+type TouchDragMode = "scroll" | "drag";
 
-// Distância (px) que um toque precisa percorrer para virar arrasto, e não clique.
+// Distância (px) que um toque precisa percorrer para virar gesto (scroll/arrasto), e não clique.
 const TAP_SLOP = 10;
+// Quantos pixels de arrasto vertical no celular equivalem a 1 passo de scroll do mouse.
+const TOUCH_SCROLL_PX_PER_NOTCH = 24;
 
 interface RemoteScreenProps {
   computerName: string;
@@ -52,7 +62,7 @@ function clamp01(value: number): number {
 // A imagem usa object-fit: contain; por isso descontamos as faixas vazias
 // (letterbox) que aparecem quando a proporção da janela difere da remota.
 function toRemoteCoords(
-  event: ReactPointerEvent<HTMLCanvasElement>,
+  event: { currentTarget: HTMLCanvasElement; clientX: number; clientY: number },
   screenWidth: number,
   screenHeight: number
 ): { x: number; y: number } | null {
@@ -102,10 +112,27 @@ export function RemoteScreen({
     clientX: number;
     clientY: number;
   } | null>(null);
+  const touchScrollRef = useRef<{
+    active: boolean;
+    anchorX: number;
+    anchorY: number;
+    lastClientY: number;
+    accumY: number;
+  } | null>(null);
   const sessionRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [qualityPreset, setQualityPreset] = useState<QualityPreset>("MEDIUM");
+  const [isControlsOpen, setIsControlsOpen] = useState(false);
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>("HIGH");
+  const [touchMode, setTouchMode] = useState<TouchDragMode>("scroll");
+  const [isMobile, setIsMobile] = useState(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return false;
+    return window.matchMedia("(pointer: coarse)").matches;
+  });
+  const [showVirtualKeyboard, setShowVirtualKeyboard] = useState(false);
+  const [virtualText, setVirtualText] = useState("");
+  const virtualInputRef = useRef<HTMLInputElement | null>(null);
   const lastSentZoomRef = useRef(1);
+  const initialQualitySentSessionRef = useRef<string | null>(null);
 
   const zoom = useZoomPan(sessionRef, remoteScreenWidth, remoteScreenHeight);
 
@@ -114,6 +141,39 @@ export function RemoteScreen({
     !!remoteSessionId &&
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
+
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia("(pointer: coarse)");
+    const onChange = (event: MediaQueryListEvent) => setIsMobile(event.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    if (!isMobile) {
+      setShowVirtualKeyboard(false);
+    }
+  }, [isMobile]);
+
+  // Garante que cada nova sessão comece com qualidade ALTA por padrão.
+  useEffect(() => {
+    if (!canControl || !remoteSessionId) return;
+    if (initialQualitySentSessionRef.current === remoteSessionId) return;
+
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+    initialQualitySentSessionRef.current = remoteSessionId;
+    setQualityPreset("HIGH");
+    socket.send(
+      JSON.stringify({
+        type: "SET_QUALITY",
+        remoteSessionId,
+        preset: "HIGH",
+      })
+    );
+  }, [canControl, remoteSessionId, socketRef]);
 
   // Informa o Agent quando o usuário dá zoom para que ele envie resolução maior.
   useEffect(() => {
@@ -186,6 +246,85 @@ export function RemoteScreen({
     socket.send(JSON.stringify({ ...message, remoteSessionId }));
   }
 
+  function handleSendVirtualText(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    if (!virtualText) return;
+    send({ type: "TYPE_TEXT", text: virtualText });
+    setVirtualText("");
+  }
+
+  // Captura eventos de teclado enquanto a sessão está ativa e bloqueia atalhos indesejados do browser.
+  useEffect(() => {
+    if (!canControl || !remoteSessionId) return;
+
+    function shouldBlockBrowserShortcut(e: KeyboardEvent): boolean {
+      if (e.key === "Tab") return true;
+      if (/^F[1-9]|F1[0-2]$/.test(e.code)) return true;
+      if (e.ctrlKey || e.metaKey) {
+        const k = e.key.toLowerCase();
+        if (["s", "p", "r", "o", "f", "h", "j", "w", "d"].includes(k)) return true;
+      }
+      return false;
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      // Ignora se estiver digitando no campo do teclado virtual local
+      if (document.activeElement === virtualInputRef.current) {
+        return;
+      }
+
+      if (shouldBlockBrowserShortcut(event)) {
+        event.preventDefault();
+      }
+
+      send({
+        type: "KEY_DOWN",
+        code: event.code,
+        key: event.key,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
+      });
+    }
+
+    function handleKeyUp(event: KeyboardEvent) {
+      if (document.activeElement === virtualInputRef.current) {
+        return;
+      }
+
+      if (shouldBlockBrowserShortcut(event)) {
+        event.preventDefault();
+      }
+
+      send({
+        type: "KEY_UP",
+        code: event.code,
+        key: event.key,
+        altKey: event.altKey,
+        ctrlKey: event.ctrlKey,
+        shiftKey: event.shiftKey,
+        metaKey: event.metaKey,
+      });
+    }
+
+    function handleBlur() {
+      // Ao perder o foco da janela ou aba, solta todas as teclas para evitar teclas presas no Agent
+      send({ type: "RELEASE_ALL_KEYS" });
+    }
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleBlur);
+
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleBlur);
+      send({ type: "RELEASE_ALL_KEYS" });
+    };
+  }, [canControl, remoteSessionId]);
+
   // Libera o botão no PC remoto se ele estiver pressionado.
   function handleLostPointerCapture() {
     const button = pressedMouseButtonRef.current;
@@ -196,9 +335,10 @@ export function RemoteScreen({
   }
 
   // Chamado quando uma pinça começa: o que o primeiro dedo estava fazendo
-  // (clique pendente ou arrasto) é descartado, sem gerar clique indevido.
+  // (clique pendente, scroll ou arrasto) é descartado, sem gerar clique indevido.
   function cancelMouseGesture() {
     touchPendingRef.current = null;
+    touchScrollRef.current = null;
     handleLostPointerCapture();
   }
 
@@ -221,9 +361,10 @@ export function RemoteScreen({
     // Captura o ponteiro para permitir arrastar e soltar.
     event.currentTarget.setPointerCapture(event.pointerId);
 
-    // No toque, espera para saber se é clique, arrasto ou o início de uma
+    // No toque, espera para saber se é clique, scroll, arrasto ou o início de uma
     // pinça; só então envia algo ao PC remoto.
     if (event.pointerType === "touch") {
+      touchScrollRef.current = null;
       touchPendingRef.current = {
         button,
         x: coords.x,
@@ -243,6 +384,26 @@ export function RemoteScreen({
     if (zoom.handlePointerMove(event)) return;
     if (!canControl) return;
 
+    // Scroll contínuo com 1 dedo no celular (sem pressionar botão do mouse e sem selecionar texto).
+    const activeScroll = touchScrollRef.current;
+    if (event.pointerType === "touch" && activeScroll?.active) {
+      const dy = event.clientY - activeScroll.lastClientY;
+      activeScroll.lastClientY = event.clientY;
+      activeScroll.accumY += dy;
+
+      const notches = Math.trunc(-activeScroll.accumY / TOUCH_SCROLL_PX_PER_NOTCH);
+      if (notches !== 0) {
+        activeScroll.accumY += notches * TOUCH_SCROLL_PX_PER_NOTCH;
+        send({
+          type: "MOUSE_WHEEL",
+          x: activeScroll.anchorX,
+          y: activeScroll.anchorY,
+          deltaY: notches,
+        });
+      }
+      return;
+    }
+
     const pending = touchPendingRef.current;
 
     if (pending) {
@@ -254,8 +415,32 @@ export function RemoteScreen({
       // Ainda dentro da folga: pode ser um toque simples ou uma pinça.
       if (moved < TAP_SLOP) return;
 
-      // Virou arrasto: pressiona o botão na posição onde o dedo tocou.
       touchPendingRef.current = null;
+
+      if (touchMode === "scroll") {
+        const initialDy = event.clientY - pending.clientY;
+        const initialNotches = Math.trunc(-initialDy / TOUCH_SCROLL_PX_PER_NOTCH);
+        touchScrollRef.current = {
+          active: true,
+          anchorX: pending.x,
+          anchorY: pending.y,
+          lastClientY: event.clientY,
+          accumY: initialDy + initialNotches * TOUCH_SCROLL_PX_PER_NOTCH,
+        };
+
+        send({ type: "MOUSE_MOVE", x: pending.x, y: pending.y });
+        if (initialNotches !== 0) {
+          send({
+            type: "MOUSE_WHEEL",
+            x: pending.x,
+            y: pending.y,
+            deltaY: initialNotches,
+          });
+        }
+        return;
+      }
+
+      // Modo arrastar explícito: pressiona o botão na posição onde o dedo tocou.
       pressedMouseButtonRef.current = pending.button;
 
       send({
@@ -284,7 +469,12 @@ export function RemoteScreen({
   function handlePointerUp(event: ReactPointerEvent<HTMLCanvasElement>) {
     if (zoom.handlePointerUp(event)) return;
 
-    // Toque simples (sem arrasto): vira um clique.
+    if (touchScrollRef.current?.active) {
+      touchScrollRef.current = null;
+      return;
+    }
+
+    // Toque simples (sem arrasto/scroll): vira um clique.
     const pending = touchPendingRef.current;
 
     if (pending) {
@@ -327,7 +517,25 @@ export function RemoteScreen({
   function handlePointerCancel(event: ReactPointerEvent<HTMLCanvasElement>) {
     zoom.handlePointerUp(event);
     touchPendingRef.current = null;
+    touchScrollRef.current = null;
     handleLostPointerCapture();
+  }
+
+  function handleWheel(event: ReactWheelEvent<HTMLCanvasElement>) {
+    // Ctrl + wheel é reservado para zoom no useZoomPan.
+    if (event.ctrlKey || !canControl) return;
+    if (event.deltaY === 0) return;
+
+    const coords = toRemoteCoords(event, remoteScreenWidth, remoteScreenHeight);
+    if (!coords) return;
+
+    const notches = Math.sign(event.deltaY) * Math.max(1, Math.round(Math.abs(event.deltaY) / 100));
+    send({
+      type: "MOUSE_WHEEL",
+      x: coords.x,
+      y: coords.y,
+      deltaY: notches,
+    });
   }
 
   return (
@@ -353,91 +561,201 @@ export function RemoteScreen({
         onPointerUp={handlePointerUp}
         onLostPointerCapture={handleLostPointerCapture}
         onPointerCancel={handlePointerCancel}
+        onWheel={handleWheel}
         onContextMenu={(event) => event.preventDefault()}
       />
 
       {hasFrame ? (
         <>
-          <div className="session-toolbar">
-            <span className="badge-dot dot-online" />
-            <span className="toolbar-name">{computerName}</span>
-            <span className="toolbar-status">Conectado</span>
-
-            {/* Métrica de desenvolvimento: ajuda a comparar antes/depois de
-                otimizar a captura e a transmissão de tela (issue de FPS). */}
-            <span className="toolbar-metrics" title="Quadros por segundo e latência de ponta a ponta">
-              {fps} FPS · {latencyMs ?? "–"} ms
-            </span>
-
-            <select
-              className="toolbar-select"
-              value={qualityPreset}
-              onChange={(event) => handleQualityChange(event.target.value as QualityPreset)}
-              aria-label="Qualidade da imagem"
-              title="Qualidade da imagem (Baixa, Média, Alta)"
-            >
-              <option value="LOW">Baixa</option>
-              <option value="MEDIUM">Média</option>
-              <option value="HIGH">Alta</option>
-            </select>
-
-            <div className="zoom-group" role="group" aria-label="Zoom">
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={zoom.zoomOut}
-                disabled={zoom.view.scale <= 1}
-                aria-label="Diminuir zoom"
-              >
-                <MinusIcon size={20} />
-              </button>
-
-              <button
-                type="button"
-                className="zoom-level"
-                onClick={zoom.resetZoom}
-                disabled={zoom.view.scale <= 1}
-                aria-label="Restaurar zoom para 100%"
-                title="Restaurar zoom"
-              >
-                {Math.round(zoom.view.scale * 100)}%
-              </button>
-
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={zoom.zoomIn}
-                aria-label="Aumentar zoom"
-              >
-                <PlusIcon size={20} />
-              </button>
-
-              <button
-                type="button"
-                className="btn-icon"
-                onClick={zoom.togglePanMode}
-                disabled={zoom.view.scale <= 1}
-                aria-pressed={zoom.panActive}
-                aria-label="Mover a tela"
-                title="Mover a tela (arrastar)"
-              >
-                <MoveIcon size={20} />
-              </button>
-            </div>
-
+          {!isControlsOpen ? (
             <button
               type="button"
-              className="btn-icon"
-              onClick={toggleFullscreen}
-              aria-label={isFullscreen ? "Sair da tela cheia" : "Tela cheia"}
+              className="session-menu-trigger"
+              onClick={() => setIsControlsOpen(true)}
+              aria-label="Abrir menu de controles"
+              title="Abrir controles da sessão"
             >
-              {isFullscreen ? <ShrinkIcon size={20} /> : <ExpandIcon size={20} />}
+              <MenuIcon size={20} />
+              <span className="session-menu-dot" />
             </button>
+          ) : (
+            <aside className="session-sidebar" aria-label="Controles da sessão">
+              <div className="sidebar-header">
+                <span className="badge-dot dot-online" />
+                <div className="sidebar-title-group">
+                  <span className="toolbar-name">{computerName}</span>
+                  <span className="toolbar-status">Conectado</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn-icon"
+                  onClick={() => setIsControlsOpen(false)}
+                  aria-label="Ocultar controles"
+                  title="Ocultar controles"
+                >
+                  <CloseIcon size={18} />
+                </button>
+              </div>
 
-            <button type="button" className="btn btn-danger" onClick={onDisconnect}>
-              Desconectar
-            </button>
-          </div>
+              <div className="sidebar-meta" title="Quadros por segundo e latência de ponta a ponta">
+                <span>Desempenho</span>
+                <span>{fps} FPS · {latencyMs ?? "–"} ms</span>
+              </div>
+
+              <div className="sidebar-section">
+                <label className="sidebar-label" htmlFor="quality-select">
+                  Qualidade da imagem
+                </label>
+                <select
+                  id="quality-select"
+                  className="toolbar-select"
+                  value={qualityPreset}
+                  onChange={(event) => handleQualityChange(event.target.value as QualityPreset)}
+                  title="Qualidade da imagem (Baixa, Média, Alta)"
+                >
+                  <option value="LOW">Baixa</option>
+                  <option value="MEDIUM">Média</option>
+                  <option value="HIGH">Alta</option>
+                </select>
+              </div>
+
+              <div className="sidebar-section">
+                <span className="sidebar-label">Zoom e navegação</span>
+                <div className="zoom-group" role="group" aria-label="Zoom">
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={zoom.zoomOut}
+                    disabled={zoom.view.scale <= 1}
+                    aria-label="Diminuir zoom"
+                  >
+                    <MinusIcon size={18} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="zoom-level"
+                    onClick={zoom.resetZoom}
+                    disabled={zoom.view.scale <= 1}
+                    aria-label="Restaurar zoom para 100%"
+                    title="Restaurar zoom"
+                  >
+                    {Math.round(zoom.view.scale * 100)}%
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={zoom.zoomIn}
+                    aria-label="Aumentar zoom"
+                  >
+                    <PlusIcon size={18} />
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn-icon"
+                    onClick={zoom.togglePanMode}
+                    disabled={zoom.view.scale <= 1}
+                    aria-pressed={zoom.panActive}
+                    aria-label="Mover a tela"
+                    title="Mover a tela (arrastar)"
+                  >
+                    <MoveIcon size={18} />
+                  </button>
+                </div>
+              </div>
+
+              {isMobile && (
+                <div className="sidebar-section">
+                  <span className="sidebar-label">Toque na tela</span>
+                  <div className="sidebar-row">
+                    <button
+                      type="button"
+                      className={`sidebar-btn ${touchMode === "scroll" ? "active" : ""}`}
+                      onClick={() => setTouchMode("scroll")}
+                    >
+                      Rolar tela
+                    </button>
+                    <button
+                      type="button"
+                      className={`sidebar-btn ${touchMode === "drag" ? "active" : ""}`}
+                      onClick={() => setTouchMode("drag")}
+                    >
+                      Arrastar
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="sidebar-actions">
+                {isMobile && (
+                  <button
+                    type="button"
+                    className={`sidebar-btn ${showVirtualKeyboard ? "active" : ""}`}
+                    onClick={() => {
+                      setShowVirtualKeyboard((prev) => {
+                        const next = !prev;
+                        if (next) {
+                          setIsControlsOpen(false);
+                          setTimeout(() => virtualInputRef.current?.focus(), 50);
+                        }
+                        return next;
+                      });
+                    }}
+                    aria-label="Abrir teclado virtual"
+                  >
+                    <KeyboardIcon size={18} />
+                    <span>{showVirtualKeyboard ? "Fechar teclado" : "Teclado virtual"}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  className="sidebar-btn"
+                  onClick={toggleFullscreen}
+                  aria-label={isFullscreen ? "Sair da tela cheia" : "Tela cheia"}
+                >
+                  {isFullscreen ? <ShrinkIcon size={18} /> : <ExpandIcon size={18} />}
+                  <span>{isFullscreen ? "Sair da tela cheia" : "Tela cheia"}</span>
+                </button>
+
+                <button type="button" className="btn btn-danger" onClick={onDisconnect}>
+                  Desconectar
+                </button>
+              </div>
+            </aside>
+          )}
+
+          {isMobile && showVirtualKeyboard && (
+            <form className="keyboard-panel" onSubmit={handleSendVirtualText}>
+              <input
+                ref={virtualInputRef}
+                type="text"
+                className="keyboard-input"
+                value={virtualText}
+                onChange={(e) => setVirtualText(e.target.value)}
+                placeholder="Digite texto (acentos, ç, etc)..."
+                autoFocus
+              />
+              <button
+                type="submit"
+                className="btn btn-primary"
+                style={{ padding: "6px 12px", minHeight: "auto", fontSize: "13px" }}
+              >
+                Enviar
+              </button>
+              <button
+                type="button"
+                className="btn-icon"
+                onClick={() => setShowVirtualKeyboard(false)}
+                title="Fechar teclado"
+                aria-label="Fechar teclado"
+              >
+                ✕
+              </button>
+            </form>
+          )}
         </>
       ) : (
         <div className="session-loading">

@@ -20,8 +20,8 @@ public final class AgentConfig {
     public static final String DEFAULT_CREDENTIALS_FILE = ".agent-credentials";
     public static final String DEFAULT_CONFIG_FILE = "agent.properties";
 
-    public static final int DEFAULT_MAX_WIDTH = QualityPreset.MEDIUM.maxWidth();
-    public static final float DEFAULT_QUALITY = QualityPreset.MEDIUM.baseQuality();
+    public static final int DEFAULT_MAX_WIDTH = QualityPreset.HIGH.maxWidth();
+    public static final float DEFAULT_QUALITY = QualityPreset.HIGH.baseQuality();
     public static final int DEFAULT_FPS = 12;
 
     private final String serverUri;

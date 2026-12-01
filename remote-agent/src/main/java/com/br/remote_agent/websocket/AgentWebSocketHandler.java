@@ -74,7 +74,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     private final AtomicLong bytesSentInWindow = new AtomicLong();
 
     // Qualidade e resolução dinâmicas (preset escolhido no client + zoom + adaptação de rede).
-    private volatile QualityPreset activePreset = QualityPreset.MEDIUM;
+    private volatile QualityPreset activePreset = QualityPreset.HIGH;
     private volatile int baseMaxWidth;
     private volatile float minQuality;
     private volatile float maxQuality;
@@ -217,9 +217,14 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
             switch (type) {
                 case "REMOTE_CONNECTION_REQUEST" -> handleRemoteConnectionRequest(json);
                 case "MOUSE_MOVE" -> handleMouseMove(json);
-                case "REMOTE_SESSION_CLOSED" -> handleRemoteSessionClosed(json);
+                case "REMOTE_SESSION_CLOSED", "REMOTE_CONNECTION_CLOSED" -> handleRemoteSessionClosed(json);
                 case "MOUSE_BUTTON_DOWN" -> handleMouseButtonDown(json);
                 case "MOUSE_BUTTON_UP" -> handleMouseButtonUp(json);
+                case "MOUSE_WHEEL" -> handleMouseWheel(json);
+                case "KEY_DOWN" -> handleKeyDown(json);
+                case "KEY_UP" -> handleKeyUp(json);
+                case "TYPE_TEXT" -> handleTypeText(json);
+                case "RELEASE_ALL_KEYS" -> desktopController.releaseAllKeys();
                 case "SET_QUALITY" -> handleSetQuality(json);
                 case "SET_ZOOM" -> handleSetZoom(json);
                 default -> System.out.println("No handler for message type: " + type);
@@ -322,6 +327,24 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         desktopController.releaseMouse(button);
     }
 
+    private void handleMouseWheel(JsonNode json) {
+        if (!isMessageForActiveSession(json)) {
+            return;
+        }
+
+        JsonNode xNode = json.path("x");
+        JsonNode yNode = json.path("y");
+        if (xNode.isIntegralNumber() && yNode.isIntegralNumber()) {
+            desktopController.moveMouse(xNode.intValue(), yNode.intValue());
+        }
+
+        int deltaY = json.path("deltaY").asInt(0);
+        if (deltaY != 0) {
+            int clamped = Math.max(-20, Math.min(20, deltaY));
+            desktopController.scrollMouse(clamped);
+        }
+    }
+
     private void handleSetQuality(JsonNode json) {
         if (!isMessageForActiveSession(json)) {
             return;
@@ -382,8 +405,35 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         if (activeRemoteSessionId != null && activeRemoteSessionId.toString().equals(id)) {
             activeRemoteSessionId = null;
             stopScreenCapture();
+            desktopController.releaseAllKeys();
             System.out.println("Remote session ended: " + id);
         }
+    }
+
+    private void handleKeyDown(JsonNode json) {
+        if (!isMessageForActiveSession(json)) {
+            return;
+        }
+        String code = json.path("code").asText(null);
+        String key = json.path("key").asText(null);
+        desktopController.pressKey(code, key);
+    }
+
+    private void handleKeyUp(JsonNode json) {
+        if (!isMessageForActiveSession(json)) {
+            return;
+        }
+        String code = json.path("code").asText(null);
+        String key = json.path("key").asText(null);
+        desktopController.releaseKey(code, key);
+    }
+
+    private void handleTypeText(JsonNode json) {
+        if (!isMessageForActiveSession(json)) {
+            return;
+        }
+        String text = json.path("text").asText("");
+        desktopController.typeText(text);
     }
 
     private boolean isActiveSession(JsonNode json) {

@@ -548,12 +548,13 @@
 }
 
 .toolbar-select {
-  background: rgba(255, 255, 255, 0.12);
-  color: inherit;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  border-radius: 6px;
-  padding: 4px 8px;
-  font-size: 0.82rem;
+  width: 100%;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
   cursor: pointer;
 }
 
@@ -620,43 +621,156 @@
   }
 }
 
-.session-toolbar {
+.session-menu-trigger {
   position: absolute;
-  top: 16px;
-  left: 50%;
-  transform: translateX(-50%);
-  max-width: calc(100% - 24px);
+  top: 12px;
+  left: 12px;
+  z-index: 90;
+  width: 42px;
+  height: 42px;
   display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
   align-items: center;
-  gap: 12px;
-  padding: 6px 6px 6px 18px;
+  justify-content: center;
   border: 1px solid var(--border);
-  border-radius: 28px;
-  background: var(--bg);
-  /* Fica discreta para não atrapalhar a tela remota. */
-  opacity: 0.4;
-  transition: opacity 0.2s;
+  border-radius: 50%;
+  background: rgba(15, 18, 21, 0.78);
+  backdrop-filter: blur(8px);
+  color: var(--text);
+  cursor: pointer;
+  opacity: 0.45;
+  transition: opacity 0.2s, background 0.15s;
 }
 
-.session-toolbar:hover,
-.session-toolbar:focus-within {
+.session-menu-trigger:hover,
+.session-menu-trigger:focus-visible {
   opacity: 1;
+  background: rgba(23, 27, 32, 0.95);
+}
+
+.session-menu-dot {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--online);
+}
+
+.session-sidebar {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: 95;
+  width: 268px;
+  max-width: calc(100vw - 24px);
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: rgba(15, 18, 21, 0.94);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sidebar-title-group {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.sidebar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.sidebar-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sidebar-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.sidebar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.sidebar-btn:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.sidebar-btn.active {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .zoom-group {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 2px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 2px 4px;
 }
 
 .zoom-level {
-  min-width: 56px;
-  height: 44px;
+  min-width: 52px;
+  height: 38px;
   padding: 0 6px;
   border: 0;
-  border-radius: 999px;
+  border-radius: 8px;
   background: transparent;
   color: var(--text);
   font: 500 13px "IBM Plex Mono", ui-monospace, monospace;
@@ -677,15 +791,48 @@
 }
 
 .toolbar-status {
-  font-size: 13px;
+  font-size: 12px;
   color: var(--online);
+}
+
+.keyboard-panel {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  z-index: 100;
+  max-width: calc(100% - 24px);
+}
+
+.keyboard-input {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 14px;
+  min-width: 200px;
+  flex: 1;
+}
+
+.keyboard-input:focus {
+  outline: none;
+  border-color: var(--accent);
 }
 
 /* ---------- Responsivo ---------- */
 
-/* Sem mouse não existe "hover" para destacar a barra, então ela fica visível. */
+/* Sem mouse não existe "hover" para destacar o botão, então ele fica mais visível. */
 @media (hover: none) {
-  .session-toolbar {
+  .session-menu-trigger {
     opacity: 0.85;
   }
 }

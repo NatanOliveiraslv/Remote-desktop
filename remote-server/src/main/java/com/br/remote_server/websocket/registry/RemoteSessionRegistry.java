@@ -97,4 +97,12 @@ public class RemoteSessionRegistry {
         return activeSessionIds.contains(sessionId);
     }
 
+    public ActiveRemoteSession getByClientSession(WebSocketSession clientSession) {
+    return sessions.values().stream()
+            .filter(remoteSession -> remoteSession.clientSession().getId()
+                    .equals(clientSession.getId()))
+            .findFirst()
+            .orElse(null);
+}
+
 }

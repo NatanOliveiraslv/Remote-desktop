@@ -16,12 +16,19 @@ import javax.imageio.ImageIO;
 import javax.imageio.ImageWriteParam;
 import javax.imageio.ImageWriter;
 import javax.imageio.stream.ImageOutputStream;
+import java.awt.Toolkit;
+import java.awt.datatransfer.Clipboard;
+import java.awt.datatransfer.StringSelection;
 import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Executes local desktop actions and captures the primary screen. */
 public final class RemoteDesktopController {
 
     private final Robot robot;
+    private final Set<Integer> pressedKeys = ConcurrentHashMap.newKeySet();
 
     public RemoteDesktopController() throws AWTException {
         if (GraphicsEnvironment.isHeadless()) {
@@ -85,6 +92,99 @@ public final class RemoteDesktopController {
 
     public void releaseMouse(String button) {
         robot.mouseRelease(getButtonMask(button));
+    }
+
+    /**
+     * Scrolls the mouse wheel by the given number of notches.
+     * Positive values scroll down; negative values scroll up.
+     */
+    public void scrollMouse(int wheelAmount) {
+        if (wheelAmount == 0) {
+            return;
+        }
+        robot.mouseWheel(wheelAmount);
+    }
+
+    /**
+     * Presses a virtual key corresponding to the browser event code or key.
+     */
+    public boolean pressKey(String code, String key) {
+        Integer vk = KeyMapper.toKeyCode(code, key);
+        if (vk == null) {
+            System.out.printf("Unmapped key press: code=%s, key=%s%n", code, key);
+            return false;
+        }
+
+        try {
+            robot.keyPress(vk);
+            pressedKeys.add(vk);
+            return true;
+        } catch (IllegalArgumentException e) {
+            System.err.printf("Robot cannot press key vk=%d (code=%s, key=%s): %s%n",
+                    vk, code, key, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Releases a virtual key corresponding to the browser event code or key.
+     */
+    public boolean releaseKey(String code, String key) {
+        Integer vk = KeyMapper.toKeyCode(code, key);
+        if (vk == null) {
+            return false;
+        }
+
+        try {
+            robot.keyRelease(vk);
+            pressedKeys.remove(vk);
+            return true;
+        } catch (IllegalArgumentException e) {
+            System.err.printf("Robot cannot release key vk=%d (code=%s, key=%s): %s%n",
+                    vk, code, key, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Releases all keys that were pressed during the session to prevent stuck keys.
+     */
+    public void releaseAllKeys() {
+        for (Integer vk : pressedKeys) {
+            try {
+                robot.keyRelease(vk);
+            } catch (Exception e) {
+                // Ignore any key release failures on individual stuck keys
+            }
+        }
+        pressedKeys.clear();
+    }
+
+    /**
+     * Types text directly by copying to clipboard and triggering a paste action.
+     * This reliably handles accented characters (e.g. ã, ç, é, ô) and emojis
+     * regardless of the operating system keyboard layout.
+     */
+    public void typeText(String text) {
+        if (text == null || text.isEmpty()) {
+            return;
+        }
+
+        try {
+            StringSelection selection = new StringSelection(text);
+            Clipboard clipboard = Toolkit.getDefaultToolkit().getSystemClipboard();
+            clipboard.setContents(selection, null);
+
+            boolean isMac = System.getProperty("os.name", "").toLowerCase().contains("mac");
+            int modifier = isMac ? KeyEvent.VK_META : KeyEvent.VK_CONTROL;
+
+            robot.keyPress(modifier);
+            robot.keyPress(KeyEvent.VK_V);
+            robot.keyRelease(KeyEvent.VK_V);
+            robot.keyRelease(modifier);
+        } catch (Exception e) {
+            System.err.println("Failed to type text via clipboard paste: " + e.getMessage());
+        }
     }
 
     private int getButtonMask(String button) {

@@ -2,6 +2,7 @@ package com.br.remote_server.websocket.handler;
 
 import java.io.IOException;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 import org.springframework.beans.factory.annotation.Autowired;
@@ -42,6 +43,27 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
     @Autowired
     private ComputerRepository computerRepository;
 
+    // Tipos de mensagens de controle suportadas
+    private static final Set<String> ALLOWED_CONTROL_TYPES = Set.of(
+            // Mouse
+            "MOUSE_MOVE",
+            "MOUSE_BUTTON_DOWN",
+            "MOUSE_BUTTON_UP",
+            "MOUSE_WHEEL",
+            // Teclado
+            "KEY_DOWN",
+            "KEY_UP",
+            "RELEASE_ALL_KEYS",
+            // Texto direto (acentos / clipboard)
+            "TYPE_TEXT",
+            // Comandos de controle do Agent
+            "SET_QUALITY",
+            "SET_ZOOM");
+
+    // Limites de tamanho de payload para prevenir abusos
+    private static final int MAX_CONTROL_PAYLOAD_SIZE = 1024; // 1 KB para mouse/teclado
+    private static final int MAX_TEXT_PAYLOAD_SIZE = 8192; // 8 KB para TYPE_TEXT
+
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
 
@@ -54,19 +76,54 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
 
         try {
 
+            // 1. Validação rápida de tamanho total do payload
+            int payloadLength = message.getPayloadLength();
+            if (payloadLength > MAX_TEXT_PAYLOAD_SIZE) {
+                sendJson(session, Map.of("type", "ERROR", "message", "Payload size exceeds limit"));
+                return;
+            }
+
             JsonNode json = objectMapper.readTree(message.getPayload());
             String type = json.path("type").asText();
 
-            switch (type) {
+            // Validação do tipo de mensagem
+            if (type.equals("CONNECT")) {
+                ConnectComputerMessage connectMessage = objectMapper.readValue(message.getPayload(),
+                        ConnectComputerMessage.class);
+                connectToComputer(session, connectMessage.computerId());
+            } else {
+                // Valida se o tipo é um comando de controle conhecido (mouse ou teclado)
+                if (!ALLOWED_CONTROL_TYPES.contains(type)) {
+                    sendJson(session, Map.of("type", "ERROR", "message", "Unsupported message type: " + type));
+                    return;
+                }
 
-                case "CONNECT" -> {
-                    ConnectComputerMessage connectMessage = objectMapper.readValue(message.getPayload(),
-                            ConnectComputerMessage.class);
-                    connectToComputer(session, connectMessage.computerId());
+                 // 2. Validações específicas para KEY_DOWN e KEY_UP
+                if (type.equals("KEY_DOWN") || type.equals("KEY_UP")) {
+                    if (payloadLength > MAX_CONTROL_PAYLOAD_SIZE) {
+                        sendJson(session, Map.of("type", "ERROR", "message", "Key event payload too large"));
+                        return;
+                    }
+                    String code = json.path("code").asText();
+                    String key = json.path("key").asText();
+                    // Validação de sanidade dos campos de tecla
+                    if (code.isBlank() || code.length() > 50 || key.length() > 50) {
+                        sendJson(session, Map.of("type", "ERROR", "message", "Invalid key event attributes"));
+                        return;
+                    }
                 }
-                default -> {
-                    forwardToAgent(session, json);
+
+                // 3. Validação específica para TYPE_TEXT
+                if (type.equals("TYPE_TEXT")) {
+                    String text = json.path("text").asText();
+                    if (text.length() > 2000) {
+                        sendJson(session, Map.of("type", "ERROR", "message", "Text exceeds maximum character limit"));
+                        return;
+                    }
                 }
+
+                // Encaminha a mensagem sanitizada ao Agent
+                forwardToAgent(session, json);
             }
 
         } catch (Exception e) {
@@ -203,22 +260,39 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
     }
 
     @Override
-    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) throws IOException {
+    public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
 
-        ActiveRemoteSession remoteSession = remoteSessionRegistry.getActiveByClientSession(session);
+        try {
+            // 1. Busca a sessão do cliente (mesmo se ainda estava pendente de aceite)
+            ActiveRemoteSession remoteSession = remoteSessionRegistry.getByClientSession(session);
 
-        if (remoteSession != null) {
+            if (remoteSession != null) {
+                // Finaliza no banco de dados
+                try {
+                    remoteSessionService.endSession(remoteSession.id(), SessionEndReason.USER_DISCONNECTED);
+                } catch (Exception e) {
+                    System.err.println("Error persisting session end in database: " + e.getMessage());
+                }
 
-            // Registra que o Client/Usuário encerrou a sessão
-            remoteSessionService.endSession(remoteSession.id(), SessionEndReason.USER_DISCONNECTED);
-
-            sendJson(remoteSession.agentSession(), Map.of(
-                    "type", "REMOTE_CONNECTION_CLOSED",
-                    "remoteSessionId", remoteSession.id().toString()));
+                // 2. Só envia mensagem ao Agent se a conexão dele ainda estiver aberta
+                WebSocketSession agentSession = remoteSession.agentSession();
+                if (agentSession != null && agentSession.isOpen()) {
+                    try {
+                        sendJson(agentSession, Map.of(
+                                "type", "REMOTE_CONNECTION_CLOSED",
+                                "remoteSessionId", remoteSession.id().toString()));
+                    } catch (IOException e) {
+                        System.err.println("Failed to notify Agent about Client disconnect: " + e.getMessage());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("Error during client connection cleanup: " + e.getMessage());
+        } finally {
+            // 3. Garante que a memória SEMPRE seja limpa, mesmo se der erro acima
             remoteSessionRegistry.removeByClientSession(session);
+            System.out.println("WebSocket connection closed: " + session.getId() + " with status: " + status);
         }
-
-        System.out.println("WebSocket connection closed: " + session.getId() + " with status: " + status);
     }
 
 }
