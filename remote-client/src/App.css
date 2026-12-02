@@ -828,6 +828,31 @@
   border-color: var(--accent);
 }
 
+.touch-ripple {
+  position: fixed;
+  width: 44px;
+  height: 44px;
+  margin-left: -22px;
+  margin-top: -22px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: rgba(90, 169, 255, 0.25);
+  pointer-events: none;
+  z-index: 120;
+  animation: touchRippleAnim 0.4s ease-out forwards;
+}
+
+@keyframes touchRippleAnim {
+  from {
+    transform: scale(0.5);
+    opacity: 1;
+  }
+  to {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+
 /* ---------- Responsivo ---------- */
 
 /* Sem mouse não existe "hover" para destacar o botão, então ele fica mais visível. */

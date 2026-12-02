@@ -18,12 +18,17 @@ import {
 } from "./icons";
 
 type QualityPreset = "LOW" | "MEDIUM" | "HIGH";
-type TouchDragMode = "scroll" | "drag";
 
-// Distância (px) que um toque precisa percorrer para virar gesto (scroll/arrasto), e não clique.
-const TAP_SLOP = 10;
+// Distância (px) que um toque precisa percorrer para virar scroll, e não clique.
+// 18px evita que pequenas oscilações do polegar cancelem toques rápidos ou long-press.
+const TAP_SLOP = 18;
 // Quantos pixels de arrasto vertical no celular equivalem a 1 passo de scroll do mouse.
-const TOUCH_SCROLL_PX_PER_NOTCH = 24;
+const TOUCH_SCROLL_PX_PER_NOTCH = 16;
+// Tempo (ms) segurando o dedo parado para disparar clique direito.
+const LONG_PRESS_DELAY_MS = 400;
+// Janela (ms) e distância máxima (px) na tela para considerar dois toques como duplo clique.
+const DOUBLE_TAP_DELAY_MS = 500;
+const DOUBLE_TAP_MAX_DIST = 40;
 
 interface RemoteScreenProps {
   computerName: string;
@@ -119,17 +124,25 @@ export function RemoteScreen({
     lastClientY: number;
     accumY: number;
   } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{
+    at: number;
+    x: number;
+    y: number;
+    clientX: number;
+    clientY: number;
+  } | null>(null);
   const sessionRef = useRef<HTMLDivElement | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isControlsOpen, setIsControlsOpen] = useState(false);
   const [qualityPreset, setQualityPreset] = useState<QualityPreset>("HIGH");
-  const [touchMode, setTouchMode] = useState<TouchDragMode>("scroll");
   const [isMobile, setIsMobile] = useState(() => {
     if (typeof window === "undefined" || !window.matchMedia) return false;
     return window.matchMedia("(pointer: coarse)").matches;
   });
   const [showVirtualKeyboard, setShowVirtualKeyboard] = useState(false);
   const [virtualText, setVirtualText] = useState("");
+  const [touchRipple, setTouchRipple] = useState<{ x: number; y: number; id: number } | null>(null);
   const virtualInputRef = useRef<HTMLInputElement | null>(null);
   const lastSentZoomRef = useRef(1);
   const initialQualitySentSessionRef = useRef<string | null>(null);
@@ -334,9 +347,36 @@ export function RemoteScreen({
     send({ type: "MOUSE_BUTTON_UP", button });
   }
 
+  function clearLongPressTimer() {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    return () => clearLongPressTimer();
+  }, []);
+
+  // Impede que o navegador móvel dispare pointercancel/contextmenu nativo ao segurar o dedo na tela.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !canControl) return;
+
+    function preventNativeTouch(event: TouchEvent) {
+      event.preventDefault();
+    }
+
+    canvas.addEventListener("touchstart", preventNativeTouch, { passive: false });
+    return () => {
+      canvas.removeEventListener("touchstart", preventNativeTouch);
+    };
+  }, [canvasRef, canControl]);
+
   // Chamado quando uma pinça começa: o que o primeiro dedo estava fazendo
-  // (clique pendente, scroll ou arrasto) é descartado, sem gerar clique indevido.
+  // (clique pendente, scroll ou toque longo) é descartado, sem gerar clique indevido.
   function cancelMouseGesture() {
+    clearLongPressTimer();
     touchPendingRef.current = null;
     touchScrollRef.current = null;
     handleLostPointerCapture();
@@ -361,9 +401,9 @@ export function RemoteScreen({
     // Captura o ponteiro para permitir arrastar e soltar.
     event.currentTarget.setPointerCapture(event.pointerId);
 
-    // No toque, espera para saber se é clique, scroll, arrasto ou o início de uma
-    // pinça; só então envia algo ao PC remoto.
+    // No toque, espera para saber se é clique, toque longo (botão direito), scroll ou pinça.
     if (event.pointerType === "touch") {
+      clearLongPressTimer();
       touchScrollRef.current = null;
       touchPendingRef.current = {
         button,
@@ -372,6 +412,25 @@ export function RemoteScreen({
         clientX: event.clientX,
         clientY: event.clientY,
       };
+
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        const pending = touchPendingRef.current;
+        if (!pending) return;
+
+        touchPendingRef.current = null;
+        lastTapRef.current = null;
+
+        navigator.vibrate?.(25);
+        const rippleId = Date.now();
+        setTouchRipple({ x: pending.clientX, y: pending.clientY, id: rippleId });
+        window.setTimeout(() => {
+          setTouchRipple((current) => (current?.id === rippleId ? null : current));
+        }, 400);
+
+        send({ type: "MOUSE_BUTTON_DOWN", button: "RIGHT", x: pending.x, y: pending.y });
+        send({ type: "MOUSE_BUTTON_UP", button: "RIGHT", x: pending.x, y: pending.y });
+      }, LONG_PRESS_DELAY_MS);
       return;
     }
 
@@ -412,43 +471,32 @@ export function RemoteScreen({
         event.clientY - pending.clientY
       );
 
-      // Ainda dentro da folga: pode ser um toque simples ou uma pinça.
+      // Ainda dentro da folga: pode ser um toque simples, toque longo ou uma pinça.
       if (moved < TAP_SLOP) return;
 
+      clearLongPressTimer();
       touchPendingRef.current = null;
 
-      if (touchMode === "scroll") {
-        const initialDy = event.clientY - pending.clientY;
-        const initialNotches = Math.trunc(-initialDy / TOUCH_SCROLL_PX_PER_NOTCH);
-        touchScrollRef.current = {
-          active: true,
-          anchorX: pending.x,
-          anchorY: pending.y,
-          lastClientY: event.clientY,
-          accumY: initialDy + initialNotches * TOUCH_SCROLL_PX_PER_NOTCH,
-        };
+      const initialDy = event.clientY - pending.clientY;
+      const initialNotches = Math.trunc(-initialDy / TOUCH_SCROLL_PX_PER_NOTCH);
+      touchScrollRef.current = {
+        active: true,
+        anchorX: pending.x,
+        anchorY: pending.y,
+        lastClientY: event.clientY,
+        accumY: initialDy + initialNotches * TOUCH_SCROLL_PX_PER_NOTCH,
+      };
 
-        send({ type: "MOUSE_MOVE", x: pending.x, y: pending.y });
-        if (initialNotches !== 0) {
-          send({
-            type: "MOUSE_WHEEL",
-            x: pending.x,
-            y: pending.y,
-            deltaY: initialNotches,
-          });
-        }
-        return;
+      send({ type: "MOUSE_MOVE", x: pending.x, y: pending.y });
+      if (initialNotches !== 0) {
+        send({
+          type: "MOUSE_WHEEL",
+          x: pending.x,
+          y: pending.y,
+          deltaY: initialNotches,
+        });
       }
-
-      // Modo arrastar explícito: pressiona o botão na posição onde o dedo tocou.
-      pressedMouseButtonRef.current = pending.button;
-
-      send({
-        type: "MOUSE_BUTTON_DOWN",
-        button: pending.button,
-        x: pending.x,
-        y: pending.y,
-      });
+      return;
     }
 
     // Limita o envio a aproximadamente 30 mensagens por segundo.
@@ -467,6 +515,7 @@ export function RemoteScreen({
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLCanvasElement>) {
+    clearLongPressTimer();
     if (zoom.handlePointerUp(event)) return;
 
     if (touchScrollRef.current?.active) {
@@ -474,23 +523,44 @@ export function RemoteScreen({
       return;
     }
 
-    // Toque simples (sem arrasto/scroll): vira um clique.
+    // Toque simples (sem arrasto/scroll): vira um clique (ou duplo clique se próximo do anterior).
     const pending = touchPendingRef.current;
 
     if (pending) {
       touchPendingRef.current = null;
 
+      const now = Date.now();
+      const prevTap = lastTapRef.current;
+      const isDoubleTap =
+        prevTap !== null &&
+        now - prevTap.at <= DOUBLE_TAP_DELAY_MS &&
+        Math.hypot(pending.clientX - prevTap.clientX, pending.clientY - prevTap.clientY) <=
+          DOUBLE_TAP_MAX_DIST;
+
+      const clickX = isDoubleTap ? prevTap.x : pending.x;
+      const clickY = isDoubleTap ? prevTap.y : pending.y;
+
+      lastTapRef.current = isDoubleTap
+        ? null
+        : {
+            at: now,
+            x: pending.x,
+            y: pending.y,
+            clientX: pending.clientX,
+            clientY: pending.clientY,
+          };
+
       send({
         type: "MOUSE_BUTTON_DOWN",
         button: pending.button,
-        x: pending.x,
-        y: pending.y,
+        x: clickX,
+        y: clickY,
       });
       send({
         type: "MOUSE_BUTTON_UP",
         button: pending.button,
-        x: pending.x,
-        y: pending.y,
+        x: clickX,
+        y: clickY,
       });
       return;
     }
@@ -515,6 +585,7 @@ export function RemoteScreen({
   }
 
   function handlePointerCancel(event: ReactPointerEvent<HTMLCanvasElement>) {
+    clearLongPressTimer();
     zoom.handlePointerUp(event);
     touchPendingRef.current = null;
     touchScrollRef.current = null;
@@ -545,6 +616,7 @@ export function RemoteScreen({
       role="dialog"
       aria-modal="true"
       aria-label={`Sessão remota com ${computerName}`}
+      onContextMenu={(event) => event.preventDefault()}
     >
       {/* Mantém o canvas montado desde o início da sessão para que o primeiro
           keyframe já possa ser pintado assim que chegar pelo WebSocket. */}
@@ -564,6 +636,15 @@ export function RemoteScreen({
         onWheel={handleWheel}
         onContextMenu={(event) => event.preventDefault()}
       />
+
+      {touchRipple && (
+        <span
+          key={touchRipple.id}
+          className="touch-ripple"
+          style={{ left: touchRipple.x, top: touchRipple.y }}
+          aria-hidden="true"
+        />
+      )}
 
       {hasFrame ? (
         <>
@@ -665,28 +746,6 @@ export function RemoteScreen({
                   </button>
                 </div>
               </div>
-
-              {isMobile && (
-                <div className="sidebar-section">
-                  <span className="sidebar-label">Toque na tela</span>
-                  <div className="sidebar-row">
-                    <button
-                      type="button"
-                      className={`sidebar-btn ${touchMode === "scroll" ? "active" : ""}`}
-                      onClick={() => setTouchMode("scroll")}
-                    >
-                      Rolar tela
-                    </button>
-                    <button
-                      type="button"
-                      className={`sidebar-btn ${touchMode === "drag" ? "active" : ""}`}
-                      onClick={() => setTouchMode("drag")}
-                    >
-                      Arrastar
-                    </button>
-                  </div>
-                </div>
-              )}
 
               <div className="sidebar-actions">
                 {isMobile && (
