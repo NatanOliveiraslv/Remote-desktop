@@ -34,17 +34,24 @@ public class UserService {
             throw new UserAlreadyRegistered();// Retorna erro 400 se login ou e-mail já existir
         }
         User userEntity = User.builder()
-            .email(data.email())
-            .password(securityConfiguration.passwordEncoder().encode(data.password()))
-            .firstName(data.firstName())
-            .lastName(data.lastName())
-            .authProvider(Provider.LOCAL)
-            .build();
+                .email(data.email())
+                .password(securityConfiguration.passwordEncoder().encode(data.password()))
+                .firstName(data.firstName())
+                .lastName(data.lastName())
+                .authProvider(Provider.LOCAL)
+                .build();
 
         return new UserResponseDTO(userRepository.save(userEntity));
     }
 
     public AuthenticationResponseDTO authenticate(final AuthenticationRequestDTO data) {
+
+        // Fetch user and create refresh token
+        User user = userRepository.findByEmail(data.username()).orElseThrow(() -> new UnauthorizedUser("Usuário ou senha inválidos"));
+
+        if (user.getPassword() == null) {
+            throw new UnauthorizedUser("Esta conta utiliza login com Google");
+        }
 
         // Authenticate the user
         var token = new UsernamePasswordAuthenticationToken(data.username(), data.password());
@@ -52,9 +59,6 @@ public class UserService {
 
         // Generate JWT access token
         String accessToken = tokenService.generateToken(((User) authentication.getPrincipal()).getUsername());
-
-        // Fetch user and create refresh token
-        User user = userRepository.findByEmail(data.username()).orElseThrow(() -> new UnauthorizedUser("Usário não autorizado"));
 
         String refreshToken = tokenService.generateRefreshToken(user.getUsername());
 
