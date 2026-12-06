@@ -120,7 +120,7 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
 
                     AgentRegisterMessage agentMessage = objectMapper.treeToValue(json, AgentRegisterMessage.class);
 
-                    if (agentMessage.remoteSessionId() == null) {
+                    if (agentMessage.remoteSessionId() != null) {
 
                         ActiveRemoteSession remoteSession = remoteSessionRegistry.get(agentMessage.remoteSessionId());
 
@@ -131,11 +131,55 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
                             if (remoteSession.clientSession().isOpen()) {
                                 remoteSession.clientSession().sendMessage(new TextMessage(
                                         objectMapper.writeValueAsString(Map.of(
-                                                "type", "CONNECTION_REJECTED",
-                                                "message", "The agent rejected the connection."))));
+                                                "type", "ERROR",
+                                                "message",
+                                                json.path("reason").asText("The agent rejected the connection.")))));
                             }
                             remoteSessionRegistry.remove(agentMessage.remoteSessionId());
                         }
+                    }
+                }
+
+                case "REMOTE_SESSION_CLOSED" -> {
+                    AgentRegisterMessage agentMessage = objectMapper.treeToValue(json, AgentRegisterMessage.class);
+                    if (agentMessage.remoteSessionId() == null) {
+                        return;
+                    }
+
+                    ActiveRemoteSession remoteSession = remoteSessionRegistry.get(agentMessage.remoteSessionId());
+
+                    if (remoteSession == null
+                            || !remoteSession.agentSession().getId().equals(session.getId())) {
+                        return;
+                    }
+
+                    String reasonStr = json.path("reason").asText("USER_DISCONNECTED");
+                    SessionEndReason endReason = switch (reasonStr.toUpperCase()) {
+                        case "INACTIVITY" -> SessionEndReason.INACTIVITY;
+                        case "ERROR" -> SessionEndReason.ERROR;
+                        default -> SessionEndReason.USER_DISCONNECTED;
+                    };
+
+                    remoteSessionService.endSession(agentMessage.remoteSessionId(), endReason);
+
+                    if (remoteSession.clientSession().isOpen()) {
+                        String clientMessage = endReason == SessionEndReason.INACTIVITY
+                                ? "Session closed due to inactivity"
+                                : "Session ended by remote host";
+                        remoteSession.clientSession().sendMessage(new TextMessage(
+                                objectMapper.writeValueAsString(Map.of(
+                                        "type", "ERROR",
+                                        "message", clientMessage))));
+                    }
+
+                    remoteSessionRegistry.remove(agentMessage.remoteSessionId());
+                }
+
+                case "AGENT_STATUS" -> {
+                    UUID computerId = (UUID) session.getAttributes().get("computerId");
+                    if (computerId != null) {
+                        boolean unattendedEnabled = json.path("unattendedEnabled").asBoolean(false);
+                        computerService.updateUnattendedStatus(computerId, unattendedEnabled);
                     }
                 }
 

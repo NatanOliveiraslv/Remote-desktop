@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { FormEvent } from "react";
 import type { Computer } from "../api/computers";
 import { useAuth } from "../auth/auth-context";
 import { useComputers } from "../hooks/useComputers";
@@ -11,6 +12,8 @@ export function Dashboard() {
   const auth = useAuth();
   const session = useRemoteSession();
   const [selected, setSelected] = useState<Computer | null>(null);
+  const [pinTarget, setPinTarget] = useState<Computer | null>(null);
+  const [pinValue, setPinValue] = useState("");
 
   const inSession =
     session.status === "connecting" || session.status === "connected";
@@ -22,8 +25,36 @@ export function Dashboard() {
   const onlineCount = computers.filter((computer) => computer.online).length;
 
   function handleSelect(computer: Computer) {
+    if (computer.unattendedEnabled) {
+      setPinTarget(computer);
+      setPinValue("");
+      return;
+    }
+
     setSelected(computer);
     void session.connect(computer.id);
+  }
+
+  function handlePinSubmit(event: FormEvent) {
+    event.preventDefault();
+    if (!pinTarget || !pinValue.trim()) return;
+
+    const target = pinTarget;
+    const pin = pinValue.trim();
+    setPinTarget(null);
+    setPinValue("");
+    setSelected(target);
+    void session.connect(target.id, pin);
+  }
+
+  function handleConnectWithConsent() {
+    if (!pinTarget) return;
+
+    const target = pinTarget;
+    setPinTarget(null);
+    setPinValue("");
+    setSelected(target);
+    void session.connect(target.id);
   }
 
   const descriptionText = loading
@@ -85,6 +116,58 @@ export function Dashboard() {
           />
         </main>
       </div>
+
+      {pinTarget && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="pin-modal-title"
+        >
+          <form className="modal-card" onSubmit={handlePinSubmit}>
+            <h2 id="pin-modal-title">Acesso com PIN</h2>
+            <p className="modal-description">
+              Informe o PIN configurado em <strong>{pinTarget.nameComputer}</strong> para conectar sem aprovação na tela.
+            </p>
+
+            <input
+              type="password"
+              className="modal-input"
+              value={pinValue}
+              onChange={(event) => setPinValue(event.target.value)}
+              placeholder="Digite o PIN..."
+              autoFocus
+            />
+
+            <div className="modal-actions">
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={!pinValue.trim()}
+              >
+                Conectar com PIN
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={handleConnectWithConsent}
+              >
+                Pedir aprovação na tela
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                onClick={() => {
+                  setPinTarget(null);
+                  setPinValue("");
+                }}
+              >
+                Cancelar
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {inSession && selected && (
         <RemoteScreen

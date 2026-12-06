@@ -9,7 +9,8 @@ public record ComputerResponseDTO (
     String nameComputer,
     String operatingSystem, 
     String agentVersion,
-    boolean online
+    boolean online,
+    boolean unattendedEnabled
 ){
     public ComputerResponseDTO(Computer computer, boolean online) {
         this(
@@ -17,7 +18,8 @@ public record ComputerResponseDTO (
             computer.getNameComputer(),
             computer.getOperatingSystem(),
             computer.getAgentVersion(),
-            online
+            online,
+            computer.isUnattendedEnabled()
         );
     }
 }

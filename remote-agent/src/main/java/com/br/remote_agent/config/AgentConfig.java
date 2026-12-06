@@ -4,7 +4,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.Properties;
+import java.util.Set;
+
+import com.br.remote_agent.security.SessionSecurityGuard;
 
 /**
  * Agent runtime configuration loaded from (highest priority first):
@@ -23,12 +27,19 @@ public final class AgentConfig {
     public static final int DEFAULT_MAX_WIDTH = QualityPreset.HIGH.maxWidth();
     public static final float DEFAULT_QUALITY = QualityPreset.HIGH.baseQuality();
     public static final int DEFAULT_FPS = 12;
+    public static final int DEFAULT_CONSENT_TIMEOUT_SECONDS = 30;
+    public static final int DEFAULT_INACTIVITY_TIMEOUT_SECONDS = 600;
 
     private final String serverUri;
     private final Path credentialsFile;
     private final int maxWidth;
     private final float jpegQuality;
     private final int targetFps;
+    private final int consentTimeoutSeconds;
+    private final int inactivityTimeoutSeconds;
+    private final boolean unattendedEnabled;
+    private final String unattendedPinHash;
+    private final Set<String> allowedUsers;
 
     public AgentConfig(
             String serverUri,
@@ -36,11 +47,40 @@ public final class AgentConfig {
             int maxWidth,
             float jpegQuality,
             int targetFps) {
+        this(
+                serverUri,
+                credentialsFile,
+                maxWidth,
+                jpegQuality,
+                targetFps,
+                DEFAULT_CONSENT_TIMEOUT_SECONDS,
+                DEFAULT_INACTIVITY_TIMEOUT_SECONDS,
+                false,
+                "",
+                Set.of());
+    }
+
+    public AgentConfig(
+            String serverUri,
+            Path credentialsFile,
+            int maxWidth,
+            float jpegQuality,
+            int targetFps,
+            int consentTimeoutSeconds,
+            int inactivityTimeoutSeconds,
+            boolean unattendedEnabled,
+            String unattendedPinHash,
+            Set<String> allowedUsers) {
         this.serverUri = serverUri;
         this.credentialsFile = credentialsFile;
         this.maxWidth = Math.max(320, Math.min(7680, maxWidth));
         this.jpegQuality = Math.max(0.1f, Math.min(1.0f, jpegQuality));
         this.targetFps = Math.max(1, Math.min(30, targetFps));
+        this.consentTimeoutSeconds = Math.max(5, Math.min(120, consentTimeoutSeconds));
+        this.inactivityTimeoutSeconds = Math.max(30, Math.min(86400, inactivityTimeoutSeconds));
+        this.unattendedEnabled = unattendedEnabled;
+        this.unattendedPinHash = unattendedPinHash != null ? unattendedPinHash.trim() : "";
+        this.allowedUsers = allowedUsers != null ? Set.copyOf(allowedUsers) : Set.of();
     }
 
     public String serverUri() {
@@ -61,6 +101,26 @@ public final class AgentConfig {
 
     public int targetFps() {
         return targetFps;
+    }
+
+    public int consentTimeoutSeconds() {
+        return consentTimeoutSeconds;
+    }
+
+    public int inactivityTimeoutSeconds() {
+        return inactivityTimeoutSeconds;
+    }
+
+    public boolean unattendedEnabled() {
+        return unattendedEnabled;
+    }
+
+    public String unattendedPinHash() {
+        return unattendedPinHash;
+    }
+
+    public Set<String> allowedUsers() {
+        return allowedUsers;
     }
 
     public static AgentConfig load(String[] args) {
@@ -87,7 +147,61 @@ public final class AgentConfig {
                         String.valueOf(DEFAULT_FPS)),
                 DEFAULT_FPS);
 
-        return new AgentConfig(serverUri, Path.of(credentialsPath), maxWidth, quality, fps);
+        int consentTimeout = parseInt(
+                resolveRaw(args, "--consent-timeout", "agent.consent.timeout-seconds", "AGENT_CONSENT_TIMEOUT_SECONDS",
+                        fileProps, String.valueOf(DEFAULT_CONSENT_TIMEOUT_SECONDS)),
+                DEFAULT_CONSENT_TIMEOUT_SECONDS);
+
+        int inactivityTimeout = parseInt(
+                resolveRaw(args, "--inactivity-timeout", "agent.session.inactivity-timeout-seconds",
+                        "AGENT_INACTIVITY_TIMEOUT_SECONDS", fileProps, String.valueOf(DEFAULT_INACTIVITY_TIMEOUT_SECONDS)),
+                DEFAULT_INACTIVITY_TIMEOUT_SECONDS);
+
+        boolean unattendedEnabled = Boolean.parseBoolean(
+                resolveRaw(args, "--unattended", "agent.unattended.enabled", "AGENT_UNATTENDED_ENABLED",
+                        fileProps, "false"));
+
+        String pinHash = resolveRaw(
+                args, "--unattended-pin-hash", "agent.unattended.pin-hash", "AGENT_UNATTENDED_PIN_HASH",
+                fileProps, "");
+        if (pinHash.isBlank()) {
+            String rawPin = resolveRaw(
+                    args, "--unattended-pin", "agent.unattended.pin", "AGENT_UNATTENDED_PIN",
+                    fileProps, "");
+            if (!rawPin.isBlank()) {
+                pinHash = SessionSecurityGuard.hashPin(rawPin);
+            }
+        }
+
+        String allowedUsersRaw = resolveRaw(
+                args, "--allowed-users", "agent.allowed-users", "AGENT_ALLOWED_USERS", fileProps, "");
+        Set<String> allowedUsers = parseAllowedUsers(allowedUsersRaw);
+
+        return new AgentConfig(
+                serverUri,
+                Path.of(credentialsPath),
+                maxWidth,
+                quality,
+                fps,
+                consentTimeout,
+                inactivityTimeout,
+                unattendedEnabled,
+                pinHash,
+                allowedUsers);
+    }
+
+    private static Set<String> parseAllowedUsers(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Set.of();
+        }
+        Set<String> users = new HashSet<>();
+        for (String part : raw.split(",")) {
+            String trimmed = part.trim().toLowerCase();
+            if (!trimmed.isEmpty()) {
+                users.add(trimmed);
+            }
+        }
+        return Set.copyOf(users);
     }
 
     private static Properties loadPropertiesFile(Path path) {

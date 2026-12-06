@@ -15,6 +15,7 @@ function describe(computer: Computer): string {
   return [
     computer.operatingSystem,
     computer.agentVersion && `Agent v${computer.agentVersion}`,
+    computer.unattendedEnabled && "PIN ativo",
   ]
     .filter(Boolean)
     .join(" · ");

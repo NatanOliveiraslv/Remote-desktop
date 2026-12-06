@@ -4,6 +4,7 @@ export interface Computer {
   operatingSystem: string;
   agentVersion: string;
   online: boolean;
+  unattendedEnabled?: boolean;
 }
 
 export interface PageMetadata {

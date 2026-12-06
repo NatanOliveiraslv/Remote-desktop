@@ -90,7 +90,8 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
             if (type.equals("CONNECT")) {
                 ConnectComputerMessage connectMessage = objectMapper.readValue(message.getPayload(),
                         ConnectComputerMessage.class);
-                connectToComputer(session, connectMessage.computerId());
+                String pin = json.path("pin").asText(null);
+                connectToComputer(session, connectMessage.computerId(), pin);
             } else {
                 // Valida se o tipo é um comando de controle conhecido (mouse ou teclado)
                 if (!ALLOWED_CONTROL_TYPES.contains(type)) {
@@ -172,7 +173,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
 
     }
 
-    private void connectToComputer(WebSocketSession clientSession, UUID computerId) throws IOException {
+    private void connectToComputer(WebSocketSession clientSession, UUID computerId, String pin) throws IOException {
 
         User user = getUser(clientSession);
 
@@ -219,10 +220,15 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
                     "remoteSessionId", remoteSession.id().toString()));
 
             // Depois, encaminha o pedido ao Agent.
-            sendJson(agentSession, Map.of(
-                    "type", "REMOTE_CONNECTION_REQUEST",
-                    "remoteSessionId", remoteSession.id().toString(),
-                    "computerId", computerId.toString()));
+            var requestPayload = new java.util.HashMap<String, Object>();
+            requestPayload.put("type", "REMOTE_CONNECTION_REQUEST");
+            requestPayload.put("remoteSessionId", remoteSession.id().toString());
+            requestPayload.put("computerId", computerId.toString());
+            requestPayload.put("requestedBy", user.getEmail());
+            if (pin != null && !pin.isBlank()) {
+                requestPayload.put("pin", pin);
+            }
+            sendJson(agentSession, requestPayload);
         } catch (IOException e) {
             // Se houver um erro ao enviar a mensagem para o Agent, remove a sessão remota e
             // notifica o Client.

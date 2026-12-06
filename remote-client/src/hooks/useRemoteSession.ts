@@ -29,6 +29,12 @@ const SERVER_ERRORS: Record<string, string> = {
   "Invalid or inactive remote session": "A sessão remota não está mais ativa.",
   "Failed to initiate remote session": "Não foi possível iniciar a sessão remota.",
   "Access denied": "Você não tem permissão para acessar este computador.",
+  "Invalid unattended PIN": "PIN incorreto.",
+  "Connection rejected by remote user or timed out": "Conexão recusada ou tempo de aprovação esgotado.",
+  "Too many rejected or failed attempts. Try again later.": "Muitas tentativas recusadas ou PINs inválidos. Tente novamente mais tarde.",
+  "User not authorized for this computer": "Seu usuário não está autorizado neste computador.",
+  "Session closed due to inactivity": "Sessão encerrada por inatividade.",
+  "Session ended by remote host": "Sessão encerrada pelo computador remoto.",
 };
 
 function translateServerError(message?: string): string {
@@ -50,7 +56,7 @@ export interface RemoteSessionState {
   fps: number;
   latencyMs: number | null;
   socketRef: RefObject<WebSocket | null>;
-  connect: (computerId: string) => Promise<void>;
+  connect: (computerId: string, pin?: string) => Promise<void>;
   disconnect: () => void;
 }
 
@@ -108,8 +114,9 @@ export function useRemoteSession(): RemoteSessionState {
     frameTimestampsRef.current = [];
   }
 
-  async function connect(computerId: string) {
+  async function connect(computerId: string, pin?: string) {
     const id = computerId.trim();
+    const trimmedPin = pin?.trim();
 
     if (!id) {
       setStatus("error");
@@ -162,7 +169,13 @@ export function useRemoteSession(): RemoteSessionState {
 
       setStatusMessage("Servidor conectado. Solicitando acesso...");
 
-      socket.send(JSON.stringify({ type: "CONNECT", computerId: id }));
+      socket.send(
+        JSON.stringify({
+          type: "CONNECT",
+          computerId: id,
+          ...(trimmedPin ? { pin: trimmedPin } : {}),
+        })
+      );
     };
 
     socket.onmessage = (event: MessageEvent) => {

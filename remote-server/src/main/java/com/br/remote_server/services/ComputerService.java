@@ -94,4 +94,9 @@ public class ComputerService {
         return new ComputerCreatedResponseDTO(computer, rawToken);
     }
 
+    @Transactional
+    public void updateUnattendedStatus(UUID computerId, boolean unattendedEnabled) {
+        computerRepository.findById(computerId).ifPresent(computer -> computer.setUnattendedEnabled(unattendedEnabled));
+    }
+
 }

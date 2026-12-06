@@ -55,6 +55,9 @@ public class Computer {
     @Column(name = "agent_token_hash", nullable = false, unique = true)
     private String agentTokenHash;
 
+    @Column(name = "unattended_enabled", nullable = false)
+    private boolean unattendedEnabled = false; 
+
     @Column(name = "created_at", nullable = false, updatable = false)
     @CreatedDate
     private Instant createdAt;

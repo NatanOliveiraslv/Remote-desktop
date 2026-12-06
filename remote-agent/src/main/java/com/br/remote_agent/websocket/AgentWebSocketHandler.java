@@ -25,6 +25,9 @@ import com.br.remote_agent.config.AgentConfig;
 import com.br.remote_agent.config.QualityPreset;
 import com.br.remote_agent.control.RemoteDesktopController;
 import com.br.remote_agent.security.AgentCredentials;
+import com.br.remote_agent.security.SessionSecurityGuard;
+import com.br.remote_agent.ui.ActiveSessionOverlay;
+import com.br.remote_agent.ui.ConsentDialog;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
@@ -44,6 +47,10 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final RemoteDesktopController desktopController;
+    private final SessionSecurityGuard securityGuard;
+    private final ActiveSessionOverlay activeSessionOverlay = new ActiveSessionOverlay();
+    private final int consentTimeoutSeconds;
+    private final long inactivityTimeoutMs;
     private final StringBuilder incomingText = new StringBuilder();
 
     private final ScheduledExecutorService screenCaptureExecutor = Executors
@@ -63,6 +70,8 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     private volatile WebSocket webSocket;
     private volatile UUID activeRemoteSessionId;
     private volatile ScheduledFuture<?> screenCaptureTask;
+    private volatile ScheduledFuture<?> inactivityCheckTask;
+    private volatile long lastActivityAtMs = System.currentTimeMillis();
     private volatile boolean isClosed = false;
     private volatile boolean isConnecting = false;
 
@@ -113,6 +122,12 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
                 .connectTimeout(Duration.ofSeconds(10))
                 .build();
         this.desktopController = new RemoteDesktopController();
+        this.consentTimeoutSeconds = config.consentTimeoutSeconds();
+        this.inactivityTimeoutMs = config.inactivityTimeoutSeconds() * 1000L;
+        this.securityGuard = new SessionSecurityGuard(
+                config.allowedUsers(),
+                config.unattendedEnabled(),
+                config.unattendedPinHash());
     }
 
     public AgentWebSocketHandler(URI serverUri, UUID computerId, String agentToken) throws Exception {
@@ -186,6 +201,9 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         this.webSocket = socket;
         System.out.println("Connected and authenticated with remote-server for computer: " + credentials.computerId());
         // Registration is performed at handshake time by AgentHandshakeInterceptor
+        sendJson(Map.of(
+                "type", "AGENT_STATUS",
+                "unattendedEnabled", securityGuard.isUnattendedEnabled()));
         socket.request(1);
     }
 
@@ -250,10 +268,53 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
             return;
         }
 
-        // MVP only: accepts automatically. Explicit permission should be added before
-        // real use.
+        String requestedBy = json.path("requestedBy").asText("");
+        String pin = json.path("pin").asText(null);
+
+        if (!securityGuard.isUserAllowed(requestedBy)) {
+            System.out.println("Rejected unauthorized user: " + requestedBy);
+            rejectRemoteSession(requestedSessionId, "User not authorized for this computer");
+            return;
+        }
+
+        if (securityGuard.isBlocked(requestedBy)) {
+            System.out.println("Rejected rate-limited requester: " + requestedBy);
+            rejectRemoteSession(requestedSessionId, "Too many rejected or failed attempts. Try again later.");
+            return;
+        }
+
+        if (securityGuard.isUnattendedEnabled() && pin != null && !pin.isBlank()) {
+            if (securityGuard.verifyUnattendedPin(pin, requestedBy)) {
+                System.out.println("Unattended PIN verified for: " + requestedBy);
+                acceptRemoteSession(requestedSessionId, requestedBy);
+            } else {
+                System.out.println("Invalid unattended PIN from: " + requestedBy);
+                rejectRemoteSession(requestedSessionId, "Invalid unattended PIN");
+            }
+            return;
+        }
+
+        System.out.printf("Requesting local consent for %s (session=%s, timeout=%ds)...%n",
+                requestedBy, requestedSessionId, consentTimeoutSeconds);
+
+        ConsentDialog.requestConsent(requestedBy, requestedSessionId, consentTimeoutSeconds)
+                .thenAccept(accepted -> {
+                    if (Boolean.TRUE.equals(accepted)) {
+                        securityGuard.recordAcceptance(requestedBy);
+                        acceptRemoteSession(requestedSessionId, requestedBy);
+                    } else {
+                        securityGuard.recordRejection(requestedBy);
+                        rejectRemoteSession(requestedSessionId, "Connection rejected by remote user or timed out");
+                    }
+                });
+    }
+
+    private synchronized void acceptRemoteSession(UUID requestedSessionId, String requestedBy) {
         stopScreenCapture();
+        stopInactivityMonitor();
         activeRemoteSessionId = requestedSessionId;
+        touchActivity();
+
         Rectangle screenBounds = desktopController.getPrimaryScreenBounds();
         double hidpiScale = desktopController.getPrimaryScreenScale();
 
@@ -265,7 +326,60 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         System.out.printf("%dx%d logical screen size sent to server (HiDPI scale=%.2f).%n",
                 screenBounds.width, screenBounds.height, hidpiScale);
         startScreenCapture();
+        startInactivityMonitor(requestedSessionId);
+        activeSessionOverlay.show(requestedBy, () -> terminateActiveSession(requestedSessionId, "USER_DISCONNECTED"));
         System.out.println("Accepted remote session request: " + requestedSessionId);
+    }
+
+    private void rejectRemoteSession(UUID requestedSessionId, String reason) {
+        sendJson(Map.of(
+                "type", "CONNECTION_REJECTED",
+                "remoteSessionId", requestedSessionId.toString(),
+                "reason", reason));
+        System.out.println("Rejected remote session " + requestedSessionId + ": " + reason);
+    }
+
+    private synchronized void terminateActiveSession(UUID sessionId, String reason) {
+        if (activeRemoteSessionId == null || !activeRemoteSessionId.equals(sessionId)) {
+            return;
+        }
+        activeRemoteSessionId = null;
+        stopScreenCapture();
+        stopInactivityMonitor();
+        activeSessionOverlay.close();
+        desktopController.releaseAllKeys();
+        sendJson(Map.of(
+                "type", "REMOTE_SESSION_CLOSED",
+                "remoteSessionId", sessionId.toString(),
+                "reason", reason));
+        System.out.println("Terminated remote session " + sessionId + " (" + reason + ")");
+    }
+
+    private void touchActivity() {
+        lastActivityAtMs = System.currentTimeMillis();
+    }
+
+    private synchronized void startInactivityMonitor(UUID sessionId) {
+        stopInactivityMonitor();
+        inactivityCheckTask = screenCaptureExecutor.scheduleAtFixedRate(() -> {
+            if (!sessionId.equals(activeRemoteSessionId)) {
+                return;
+            }
+            long idleMs = System.currentTimeMillis() - lastActivityAtMs;
+            if (idleMs >= inactivityTimeoutMs) {
+                System.out.printf("Session %s idle for %ds; terminating due to inactivity.%n",
+                        sessionId, idleMs / 1000L);
+                terminateActiveSession(sessionId, "INACTIVITY");
+            }
+        }, 15, 15, TimeUnit.SECONDS);
+    }
+
+    private synchronized void stopInactivityMonitor() {
+        ScheduledFuture<?> task = inactivityCheckTask;
+        inactivityCheckTask = null;
+        if (task != null) {
+            task.cancel(false);
+        }
     }
 
     private void handleMouseMove(JsonNode json) {
@@ -405,6 +519,8 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         if (activeRemoteSessionId != null && activeRemoteSessionId.toString().equals(id)) {
             activeRemoteSessionId = null;
             stopScreenCapture();
+            stopInactivityMonitor();
+            activeSessionOverlay.close();
             desktopController.releaseAllKeys();
             System.out.println("Remote session ended: " + id);
         }
@@ -438,9 +554,12 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
 
     private boolean isActiveSession(JsonNode json) {
         String id = json.path("remoteSessionId").asText();
-
-        return activeRemoteSessionId != null
+        boolean active = activeRemoteSessionId != null
                 && activeRemoteSessionId.toString().equals(id);
+        if (active) {
+            touchActivity();
+        }
+        return active;
     }
 
     private boolean isMessageForActiveSession(JsonNode json) {
@@ -448,7 +567,11 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
             return false;
         }
         String id = json.path("remoteSessionId").asText();
-        return activeRemoteSessionId.toString().equals(id);
+        boolean matches = activeRemoteSessionId.toString().equals(id);
+        if (matches) {
+            touchActivity();
+        }
+        return matches;
     }
 
     private synchronized void startScreenCapture() {
@@ -660,6 +783,9 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     public void close() {
         isClosed = true;
         stopScreenCapture();
+        stopInactivityMonitor();
+        activeSessionOverlay.close();
+        desktopController.releaseAllKeys();
         screenCaptureExecutor.shutdownNow();
         reconnectExecutor.shutdownNow();
         WebSocket socket = this.webSocket;
@@ -677,6 +803,9 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     public CompletionStage<?> onClose(WebSocket socket, int statusCode, String reason) {
         activeRemoteSessionId = null;
         stopScreenCapture();
+        stopInactivityMonitor();
+        activeSessionOverlay.close();
+        desktopController.releaseAllKeys();
         System.out.println("Disconnected from server. Code=" + statusCode + ", reason=" + reason);
         scheduleReconnect();
         return CompletableFuture.completedFuture(null);
