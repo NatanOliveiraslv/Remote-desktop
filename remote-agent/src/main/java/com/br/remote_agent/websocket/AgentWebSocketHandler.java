@@ -334,7 +334,25 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         activeSessionOverlay.show(
                 requestedBy,
                 () -> terminateActiveSession(requestedSessionId, "USER_DISCONNECTED"),
-                fileTransferHandler::sendFile);
+                fileTransferHandler::sendFile,
+                AgentFileTransferHandler.defaultDestinationDir());
+        activeSessionOverlay.setTransferCancelHandler(fileTransferHandler::cancelTransfer);
+        fileTransferHandler.setProgressListener(new AgentFileTransferHandler.FileTransferProgressListener() {
+            @Override
+            public void onTransferStarted(UUID transferId, String fileName, long totalBytes, boolean incoming) {
+                activeSessionOverlay.showTransferProgress(transferId, fileName, totalBytes, incoming);
+            }
+
+            @Override
+            public void onTransferProgress(UUID transferId, long bytesTransferred, long totalBytes, boolean incoming) {
+                activeSessionOverlay.updateTransferProgress(transferId, bytesTransferred, totalBytes);
+            }
+
+            @Override
+            public void onTransferFinished(UUID transferId, String fileName, boolean incoming, boolean success, String message) {
+                activeSessionOverlay.finishTransferProgress(transferId, fileName, success, message);
+            }
+        });
         System.out.println("Accepted remote session request: " + requestedSessionId);
     }
 

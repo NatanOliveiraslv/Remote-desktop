@@ -5,6 +5,7 @@ import com.br.remote_agent.ui.FileTransferConsentDialog;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -46,6 +47,9 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
     private final HttpClient httpClient;
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final StringBuilder incomingText = new StringBuilder();
+    private final BinaryFrameAssembler incomingBinary = new BinaryFrameAssembler();
+
+    private volatile FileTransferProgressListener progressListener;
 
     private final Map<UUID, IncomingTransfer> incomingTransfers = new ConcurrentHashMap<>();
     private final Map<UUID, OutgoingTransfer> outgoingTransfers = new ConcurrentHashMap<>();
@@ -84,6 +88,72 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         return URI.create(raw.replaceAll("/+$", "") + "/ws/files/agent");
     }
 
+    /**
+     * Receives transfer lifecycle/progress events. Implementations (e.g. the Swing
+     * overlay) must be thread-safe: callbacks arrive on WebSocket / sender threads,
+     * never on the Swing EDT.
+     */
+    public interface FileTransferProgressListener {
+        void onTransferStarted(UUID transferId, String fileName, long totalBytes, boolean incoming);
+        void onTransferProgress(UUID transferId, long bytesTransferred, long totalBytes, boolean incoming);
+        void onTransferFinished(UUID transferId, String fileName, boolean incoming, boolean success, String message);
+    }
+
+    public void setProgressListener(FileTransferProgressListener listener) {
+        this.progressListener = listener;
+    }
+
+    /**
+     * Cancels an active transfer in either direction: stops the incoming writer
+     * (deleting the partial file) or flags the outgoing stream to stop, and tells
+     * the peer to cancel as well. Safe to call from the UI thread.
+     */
+    public void cancelTransfer(UUID transferId) {
+        if (transferId == null) {
+            return;
+        }
+        IncomingTransfer incoming = incomingTransfers.remove(transferId);
+        if (incoming != null) {
+            incoming.cleanupFailed();
+            notifyFinished(transferId, incoming.fileName, true, false, "Transferência cancelada");
+            System.out.println("Incoming transfer cancelled locally: " + transferId
+                    + " (" + incoming.fileName + ", received " + incoming.bytesReceived
+                    + " of " + incoming.expectedSize + " bytes)");
+        }
+        OutgoingTransfer outgoing = outgoingTransfers.get(transferId);
+        if (outgoing != null) {
+            outgoing.cancelled = true;
+            notifyFinished(transferId, outgoing.file.getFileName().toString(), false, false,
+                    "Transferência cancelada");
+            System.out.println("Outgoing transfer cancelled locally: " + transferId
+                    + " (" + outgoing.file.getFileName() + ")");
+        }
+        if (incoming != null || outgoing != null) {
+            sendJson(Map.of("type", "FILE_TRANSFER_CANCEL", "transferId", transferId.toString()));
+        }
+    }
+
+    private void notifyStarted(UUID transferId, String fileName, long totalBytes, boolean incoming) {
+        FileTransferProgressListener listener = this.progressListener;
+        if (listener != null) {
+            listener.onTransferStarted(transferId, fileName, totalBytes, incoming);
+        }
+    }
+
+    private void notifyProgress(UUID transferId, long bytesTransferred, long totalBytes, boolean incoming) {
+        FileTransferProgressListener listener = this.progressListener;
+        if (listener != null) {
+            listener.onTransferProgress(transferId, bytesTransferred, totalBytes, incoming);
+        }
+    }
+
+    private void notifyFinished(UUID transferId, String fileName, boolean incoming, boolean success, String message) {
+        FileTransferProgressListener listener = this.progressListener;
+        if (listener != null) {
+            listener.onTransferFinished(transferId, fileName, incoming, success, message);
+        }
+    }
+
     public synchronized void start(UUID remoteSessionId) {
         stop();
         this.activeRemoteSessionId = Objects.requireNonNull(remoteSessionId);
@@ -106,11 +176,14 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
 
         for (IncomingTransfer incoming : incomingTransfers.values()) {
             incoming.cleanupFailed();
+            notifyFinished(incoming.transferId, incoming.fileName, true, false, "Sessão encerrada");
         }
         incomingTransfers.clear();
 
         for (OutgoingTransfer outgoing : outgoingTransfers.values()) {
             outgoing.cancelled = true;
+            notifyFinished(outgoing.transferId, outgoing.file.getFileName().toString(),
+                    false, false, "Sessão encerrada");
         }
         outgoingTransfers.clear();
 
@@ -211,10 +284,46 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onBinary(WebSocket socket, ByteBuffer data, boolean last) {
-        // Expecting complete binary frames (server relays <= 64 KB + 16 bytes)
-        handleBinaryChunk(data);
+        // JDK HttpClient delivers large binary messages in fragments (Tomcat
+        // fragments ~8 KB on the wire). A 64 KB + 16 B chunk therefore arrives
+        // as several onBinary calls with last=false until the final fragment.
+        // Only the first fragment carries the 16-byte UUID header, so parsing
+        // every fragment as a complete frame silently dropped every later
+        // fragment (unknown transferId) and the file never completed.
+        // Accumulate fragments until last==true, mirroring onText above.
+        byte[] completeFrame = incomingBinary.add(data, last);
+        if (completeFrame != null) {
+            handleBinaryChunk(completeFrame);
+        }
         socket.request(1);
         return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Reassembles one logical binary WebSocket message from its wire fragments.
+     * {@link #add(ByteBuffer, boolean)} returns {@code null} until the final
+     * fragment ({@code last == true}) arrives, then returns the complete
+     * message bytes and resets for the next message. Not thread-safe: the JDK
+     * listener invokes it from a single WebSocket thread per connection.
+     */
+    static final class BinaryFrameAssembler {
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+
+        byte[] add(ByteBuffer data, boolean last) {
+            byte[] bytes = new byte[data.remaining()];
+            data.get(bytes);
+            buffer.write(bytes, 0, bytes.length);
+            if (!last) {
+                return null;
+            }
+            byte[] complete = buffer.toByteArray();
+            buffer.reset();
+            return complete;
+        }
+
+        void reset() {
+            buffer.reset();
+        }
     }
 
     @Override
@@ -224,6 +333,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         }
         for (IncomingTransfer incoming : incomingTransfers.values()) {
             incoming.cleanupFailed();
+            notifyFinished(incoming.transferId, incoming.fileName, true, false, "Canal de arquivos fechado");
         }
         incomingTransfers.clear();
         return CompletableFuture.completedFuture(null);
@@ -281,13 +391,13 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                     }
 
                     try {
-                        IncomingTransfer transfer = openIncomingTransfer(
-                                transferId, fileName, fileSize, expectedSha256);
-                        incomingTransfers.put(transferId, transfer);
+                        openIncomingTransfer(transferId, fileName, fileSize, expectedSha256);
                         sendJson(Map.of(
                                 "type", "FILE_TRANSFER_ACCEPT",
                                 "transferId", transferId.toString()));
-                        System.out.println("Accepted incoming file: " + fileName);
+                        System.out.println("Accepted incoming file: " + fileName
+                                + " (" + fileSize + " bytes, transfer " + transferId + ")");
+                        notifyStarted(transferId, fileName, fileSize, true);
                     } catch (Exception e) {
                         System.err.println("Could not prepare destination file: " + e.getMessage());
                         rejectTransfer(transferId, "Failed to create local file");
@@ -312,16 +422,24 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         }
 
         Path tempFile = destinationDir.resolve("." + transferId + ".part").normalize();
-        return new IncomingTransfer(transferId, fileName, fileSize, expectedSha256, tempFile, destinationDir);
+        IncomingTransfer transfer = new IncomingTransfer(
+                transferId, fileName, fileSize, expectedSha256, tempFile, destinationDir);
+        incomingTransfers.put(transferId, transfer);
+        return transfer;
     }
 
-    private void handleBinaryChunk(ByteBuffer payload) {
-        if (payload.remaining() <= 16) {
+    /** Handles one complete, reassembled binary frame: [16-byte UUID][chunk bytes]. */
+    void handleBinaryChunk(byte[] frame) {
+        if (frame.length <= 16) {
+            System.err.println("File chunk ignored: frame too small (" + frame.length + " bytes, need > 16)");
             return;
         }
+        ByteBuffer payload = ByteBuffer.wrap(frame);
         UUID transferId = new UUID(payload.getLong(), payload.getLong());
         IncomingTransfer transfer = incomingTransfers.get(transferId);
         if (transfer == null) {
+            System.err.println("File chunk dropped: no active incoming transfer for " + transferId
+                    + " (" + (frame.length - 16) + " bytes, transfer unknown/cancelled/not yet accepted)");
             return;
         }
 
@@ -330,30 +448,51 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
 
         try {
             transfer.writeChunk(chunk);
+            notifyProgress(transferId, transfer.bytesReceived, transfer.expectedSize, true);
         } catch (IOException e) {
-            System.err.println("Error writing file chunk: " + e.getMessage());
+            System.err.println("Error writing file chunk for " + transferId + " (" + transfer.fileName
+                    + ", received " + transfer.bytesReceived + " of " + transfer.expectedSize
+                    + " bytes): " + e.getMessage());
             incomingTransfers.remove(transferId);
             transfer.cleanupFailed();
+            notifyFinished(transferId, transfer.fileName, true, false, "Erro ao gravar chunk: " + e.getMessage());
             sendJson(Map.of("type", "FILE_TRANSFER_CANCEL", "transferId", transferId.toString()));
         }
     }
 
-    private void handleIncomingComplete(JsonNode json) {
+    void handleIncomingComplete(JsonNode json) {
         UUID transferId = parseUuid(json.path("transferId").asText());
         if (transferId == null) {
             return;
         }
         IncomingTransfer transfer = incomingTransfers.remove(transferId);
         if (transfer == null) {
+            System.err.println("FILE_TRANSFER_COMPLETE for unknown transfer " + transferId
+                    + " (already finished, cancelled or never accepted)");
             return;
         }
 
         try {
             Path saved = transfer.finishAndVerify();
-            System.out.println("File saved successfully: " + saved.toAbsolutePath());
+            System.out.println("File saved successfully: " + saved.toAbsolutePath()
+                    + " (" + transfer.bytesReceived + " bytes, SHA-256 verified)");
+            notifyFinished(transferId, transfer.fileName, true, true, "Arquivo salvo em " + saved);
+            sendJson(Map.of(
+                    "type", "FILE_TRANSFER_RECEIVED",
+                    "remoteSessionId", String.valueOf(activeRemoteSessionId),
+                    "transferId", transferId.toString(),
+                    "fileName", transfer.fileName));
         } catch (Exception e) {
-            System.err.println("File verification failed: " + e.getMessage());
+            System.err.println("File verification failed for " + transferId + " (" + transfer.fileName
+                    + ", received " + transfer.bytesReceived + " of " + transfer.expectedSize
+                    + " bytes): " + e.getMessage());
             transfer.cleanupFailed();
+            notifyFinished(transferId, transfer.fileName, true, false, "Falha na verificação: " + e.getMessage());
+            sendJson(Map.of(
+                    "type", "FILE_TRANSFER_FAILED",
+                    "remoteSessionId", String.valueOf(activeRemoteSessionId),
+                    "transferId", transferId.toString(),
+                    "reason", e.getMessage()));
         }
     }
 
@@ -365,11 +504,14 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         IncomingTransfer incoming = incomingTransfers.remove(transferId);
         if (incoming != null) {
             incoming.cleanupFailed();
+            notifyFinished(transferId, incoming.fileName, true, false, "Transferência cancelada pelo outro lado");
             System.out.println("Incoming transfer cancelled: " + transferId);
         }
         OutgoingTransfer outgoing = outgoingTransfers.remove(transferId);
         if (outgoing != null) {
             outgoing.cancelled = true;
+            notifyFinished(transferId, outgoing.file.getFileName().toString(), false, false,
+                    "Transferência cancelada pelo outro lado");
             System.out.println("Outgoing transfer cancelled: " + transferId);
         }
     }
@@ -381,7 +523,10 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
             return;
         }
 
-        sendExecutor.submit(() -> streamOutgoingFile(outgoing));
+        sendExecutor.submit(() -> {
+            notifyStarted(transferId, outgoing.file.getFileName().toString(), outgoing.fileSize, false);
+            streamOutgoingFile(outgoing);
+        });
     }
 
     private void handleOutgoingRejected(JsonNode json) {
@@ -394,6 +539,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
 
     private void streamOutgoingFile(OutgoingTransfer outgoing) {
         byte[] buffer = new byte[CHUNK_SIZE_BYTES];
+        long bytesSent = 0L;
         try (InputStream in = Files.newInputStream(outgoing.file)) {
             int bytesRead;
             while (!outgoing.cancelled && (bytesRead = in.read(buffer)) != -1) {
@@ -408,6 +554,8 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                 frame.flip();
 
                 socket.sendBinary(frame, true).join();
+                bytesSent += bytesRead;
+                notifyProgress(outgoing.transferId, bytesSent, outgoing.fileSize, false);
                 Thread.sleep(CHUNK_PACE_MS);
             }
 
@@ -416,10 +564,18 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                         "type", "FILE_TRANSFER_COMPLETE",
                         "transferId", outgoing.transferId.toString(),
                         "sha256", outgoing.sha256));
-                System.out.println("Finished sending file: " + outgoing.file.getFileName());
+                System.out.println("Finished sending file: " + outgoing.file.getFileName()
+                        + " (" + bytesSent + " of " + outgoing.fileSize + " bytes)");
+                notifyFinished(outgoing.transferId, outgoing.file.getFileName().toString(),
+                        false, true, "Arquivo enviado");
+            } else {
+                notifyFinished(outgoing.transferId, outgoing.file.getFileName().toString(),
+                        false, false, "Transferência cancelada");
             }
         } catch (Exception e) {
             System.err.println("Error streaming outgoing file: " + e.getMessage());
+            notifyFinished(outgoing.transferId, outgoing.file.getFileName().toString(),
+                    false, false, "Erro ao enviar: " + e.getMessage());
             sendJson(Map.of("type", "FILE_TRANSFER_CANCEL", "transferId", outgoing.transferId.toString()));
         } finally {
             outgoingTransfers.remove(outgoing.transferId);

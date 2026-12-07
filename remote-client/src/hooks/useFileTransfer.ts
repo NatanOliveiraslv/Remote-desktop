@@ -18,6 +18,8 @@ export interface ActiveTransferUi {
   direction: "upload" | "download";
   statusLabel: string;
   progressPercent: number;
+  bytesTransferred: number;
+  totalBytes: number;
 }
 
 function uuidToBytes(uuid: string): Uint8Array {
@@ -72,6 +74,18 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     bytesReceived: number;
     hasher: Sha256;
   } | null>(null);
+  // Aguarda a confirmação do agent após o último chunk (FILE_TRANSFER_RECEIVED).
+  // Sem ela, o banner ficaria preso em "Aguardando confirmação..." se o agent
+  // for uma versão antiga que não envia a confirmação: após 30s, considera
+  // enviado (comportamento anterior) em vez de travar a UI.
+  const confirmTimeoutRef = useRef<number | null>(null);
+
+  function clearConfirmTimeout() {
+    if (confirmTimeoutRef.current !== null) {
+      window.clearTimeout(confirmTimeoutRef.current);
+      confirmTimeoutRef.current = null;
+    }
+  }
 
   useEffect(() => {
     if (!enabled || !remoteSessionId) {
@@ -128,6 +142,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             direction: "download",
             statusLabel: "Recebendo...",
             progressPercent: pct,
+            bytesTransferred: current.bytesReceived,
+            totalBytes: current.fileSize,
           });
           return;
         }
@@ -165,6 +181,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             const out = outgoingRef.current;
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
+              clearConfirmTimeout();
               setActiveTransfer(null);
               showNotice("Envio recusado pelo computador remoto.");
             }
@@ -177,6 +194,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
               currentOut.cancelled = true;
               outgoingRef.current = null;
             }
+            clearConfirmTimeout();
             if (incomingDataRef.current?.transferId === msg.transferId) {
               incomingDataRef.current = null;
             }
@@ -209,6 +227,31 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             break;
           }
 
+          case "FILE_TRANSFER_RECEIVED": {
+            // Confirmação do agent: o arquivo foi gravado e verificado no PC remoto.
+            const out = outgoingRef.current;
+            if (out && out.transferId === msg.transferId) {
+              outgoingRef.current = null;
+              clearConfirmTimeout();
+              setActiveTransfer(null);
+              showNotice(`Arquivo salvo no computador remoto: ${out.file.name}`);
+            }
+            break;
+          }
+
+          case "FILE_TRANSFER_FAILED": {
+            const out = outgoingRef.current;
+            if (out && out.transferId === msg.transferId) {
+              outgoingRef.current = null;
+              clearConfirmTimeout();
+              setActiveTransfer(null);
+              showNotice(
+                `O computador remoto não conseguiu salvar o arquivo: ${String(msg.reason ?? "erro desconhecido")}`
+              );
+            }
+            break;
+          }
+
           case "ERROR":
             showNotice(String(msg.message ?? "Erro na transferência."));
             setActiveTransfer(null);
@@ -228,6 +271,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
     return () => {
       cancelled = true;
+      clearConfirmTimeout();
       if (outgoingRef.current) {
         outgoingRef.current.cancelled = true;
         outgoingRef.current = null;
@@ -266,6 +310,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       direction: "upload",
       statusLabel: "Calculando hash...",
       progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: file.size,
     });
 
     const sha256 = await calculateFileSha256(file);
@@ -277,6 +323,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       direction: "upload",
       statusLabel: "Aguardando aprovação...",
       progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: file.size,
     });
 
     socket.send(
@@ -316,6 +364,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         direction: "upload",
         statusLabel: "Enviando...",
         progressPercent: Math.round((sent / file.size) * 100),
+        bytesTransferred: sent,
+        totalBytes: file.size,
       });
 
       await sleep(CHUNK_PACE_MS);
@@ -330,9 +380,27 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
           sha256,
         })
       );
-      outgoingRef.current = null;
-      setActiveTransfer(null);
-      showNotice(`Arquivo enviado: ${file.name}`);
+      // Não marca como "enviado" ainda: o agent confirma com
+      // FILE_TRANSFER_RECEIVED após gravar e verificar o SHA-256.
+      // Antes disso o arquivo podia sumir no agent e o cliente jurar que enviou.
+      setActiveTransfer({
+        transferId,
+        fileName: file.name,
+        direction: "upload",
+        statusLabel: "Aguardando confirmação do computador remoto...",
+        progressPercent: 100,
+        bytesTransferred: file.size,
+        totalBytes: file.size,
+      });
+      clearConfirmTimeout();
+      confirmTimeoutRef.current = window.setTimeout(() => {
+        confirmTimeoutRef.current = null;
+        if (outgoingRef.current?.transferId === transferId) {
+          outgoingRef.current = null;
+          setActiveTransfer(null);
+          showNotice(`Arquivo enviado: ${file.name}`);
+        }
+      }, 30_000);
     }
   }
 
@@ -357,6 +425,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       direction: "download",
       statusLabel: "Recebendo...",
       progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: req.fileSize,
     });
     socket.send(
       JSON.stringify({
@@ -386,6 +456,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     const socket = socketRef.current;
     if (!current) return;
 
+    clearConfirmTimeout();
     if (outgoingRef.current?.transferId === current.transferId) {
       outgoingRef.current.cancelled = true;
       outgoingRef.current = null;

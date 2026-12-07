@@ -138,6 +138,75 @@ class FileTransferRelayServiceSecurityTest {
         verify(auditService).updateStatus(transferId, FileTransferStatus.FAILED, null);
     }
 
+    @Test
+    void buffersPartialBinaryMessagesUntilLastAndForwardsExactlyOneAssembledChunk() throws Exception {
+        UUID transferId = UUID.randomUUID();
+        var transfer = fileRegistry.createTransfer(
+                transferId, remoteSessionId, FileTransferDirection.CLIENT_TO_AGENT, "doc.pdf", 1024);
+        transfer.markAccepted();
+
+        BinaryMessage full = buildChunk(transferId, new byte[60]);
+        byte[] frame = new byte[full.getPayload().remaining()];
+        full.getPayload().asReadOnlyBuffer().get(frame);
+
+        byte[] firstHalf = java.util.Arrays.copyOfRange(frame, 0, 30);
+        byte[] secondHalf = java.util.Arrays.copyOfRange(frame, 30, frame.length);
+
+        // Fragmento intermediário (isLast=false) não pode ser repassado:
+        // ele não carrega o cabeçalho UUID completo.
+        relayService.handleBinary(clientSession, new BinaryMessage(ByteBuffer.wrap(firstHalf), false));
+        verify(agentSession, never()).sendMessage(any());
+
+        // Fragmento final remonta o frame e repassa exatamente uma vez.
+        relayService.handleBinary(clientSession, new BinaryMessage(ByteBuffer.wrap(secondHalf), true));
+
+        ArgumentCaptor<BinaryMessage> captor = ArgumentCaptor.forClass(BinaryMessage.class);
+        verify(agentSession, times(1)).sendMessage(captor.capture());
+        byte[] forwarded = new byte[captor.getValue().getPayload().remaining()];
+        captor.getValue().getPayload().asReadOnlyBuffer().get(forwarded);
+        assertArrayEquals(frame, forwarded);
+    }
+
+    @Test
+    void rejectsOversizedFrameAssembledFromFragments() throws Exception {
+        UUID transferId = UUID.randomUUID();
+        var transfer = fileRegistry.createTransfer(
+                transferId, remoteSessionId, FileTransferDirection.CLIENT_TO_AGENT, "big.bin", 10_000_000L);
+        transfer.markAccepted();
+
+        BinaryMessage full = buildChunk(transferId, new byte[FileTransferValidator.MAX_CHUNK_SIZE_BYTES + 1]);
+        byte[] frame = new byte[full.getPayload().remaining()];
+        full.getPayload().asReadOnlyBuffer().get(frame);
+
+        relayService.handleBinary(clientSession,
+                new BinaryMessage(ByteBuffer.wrap(java.util.Arrays.copyOfRange(frame, 0, 100)), false));
+        relayService.handleBinary(clientSession,
+                new BinaryMessage(ByteBuffer.wrap(java.util.Arrays.copyOfRange(frame, 100, frame.length)), true));
+
+        verify(agentSession, never()).sendMessage(any(BinaryMessage.class));
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(clientSession).sendMessage(captor.capture());
+        assertTrue(captor.getValue().getPayload().contains("MAX_CHUNK_SIZE"));
+    }
+
+    @Test
+    void forwardsReceiptConfirmationToClientWithoutRegistryLookup() throws Exception {
+        // O registro da transferência já foi removido quando o
+        // FILE_TRANSFER_COMPLETE passou; a confirmação do agent ainda assim
+        // precisa chegar ao cliente.
+        UUID transferId = UUID.randomUUID();
+        String payload = String.format(
+                "{\"type\":\"FILE_TRANSFER_RECEIVED\",\"remoteSessionId\":\"%s\",\"transferId\":\"%s\",\"fileName\":\"doc.pdf\"}",
+                remoteSessionId, transferId);
+
+        relayService.handleText(agentSession, new TextMessage(payload), false);
+
+        ArgumentCaptor<TextMessage> captor = ArgumentCaptor.forClass(TextMessage.class);
+        verify(clientSession).sendMessage(captor.capture());
+        assertTrue(captor.getValue().getPayload().contains("FILE_TRANSFER_RECEIVED"));
+        assertTrue(captor.getValue().getPayload().contains(transferId.toString()));
+    }
+
     private static BinaryMessage buildChunk(UUID transferId, byte[] data) {
         ByteBuffer buffer = ByteBuffer.allocate(16 + data.length);
         buffer.putLong(transferId.getMostSignificantBits());

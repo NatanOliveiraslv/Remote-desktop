@@ -14,10 +14,12 @@ import org.springframework.web.socket.WebSocketSession;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 public class FileTransferRelayService {
@@ -33,6 +35,14 @@ public class FileTransferRelayService {
     @Autowired
     private ObjectMapper objectMapper;
 
+    // Buffers de fragmentos de mensagens binárias parciais, por sessão de origem.
+    // O Spring/Tomcat normalmente remonta a mensagem antes de entregá-la aqui
+    // (handler "whole"), mas se um fragmento chegar (isLast=false), ele não
+    // carrega o cabeçalho UUID completo e não pode ser validado nem repassado
+    // sozinho: acumulamos até o fragmento final e só então processamos o
+    // frame completo (mesma regra do lado do agent).
+    private final Map<String, ByteArrayOutputStream> partialBinaryBuffers = new ConcurrentHashMap<>();
+
     public void handleText(WebSocketSession sender, TextMessage message, boolean fromClient) throws IOException {
         JsonNode json = objectMapper.readTree(message.getPayload());
         String type = json.path("type").asText();
@@ -44,6 +54,7 @@ public class FileTransferRelayService {
             case "FILE_TRANSFER_REJECT" -> handleReject(sender, json);
             case "FILE_TRANSFER_CANCEL" -> handleCancel(sender, json);
             case "FILE_TRANSFER_COMPLETE" -> handleComplete(sender, json);
+            case "FILE_TRANSFER_RECEIVED", "FILE_TRANSFER_FAILED" -> forwardToPeer(sender, json, fromClient);
             default -> sendError(sender, "Unsupported file message type: " + type);
         }
     }
@@ -173,11 +184,40 @@ public class FileTransferRelayService {
     // Formato binário: [16 bytes transferId (UUID)] + [bytes do chunk (até 64 KB)]
     public void handleBinary(WebSocketSession sender, BinaryMessage message) throws IOException {
         ByteBuffer payload = message.getPayload().asReadOnlyBuffer();
-        if (payload.remaining() <= 16) {
+        byte[] bytes = new byte[payload.remaining()];
+        payload.get(bytes);
+
+        if (!message.isLast()) {
+            // Fragmento intermediário: ainda não é um frame válido (só o
+            // primeiro carrega o UUID). Acumula e aguarda o fragmento final.
+            ByteArrayOutputStream pending = partialBinaryBuffers.computeIfAbsent(
+                    sender.getId(), k -> new ByteArrayOutputStream());
+            synchronized (pending) {
+                pending.write(bytes);
+            }
+            return;
+        }
+
+        ByteArrayOutputStream pending = partialBinaryBuffers.remove(sender.getId());
+        byte[] frame;
+        if (pending != null && pending.size() > 0) {
+            synchronized (pending) {
+                pending.write(bytes);
+                frame = pending.toByteArray();
+            }
+        } else {
+            frame = bytes;
+        }
+        processCompleteBinaryFrame(sender, frame);
+    }
+
+    private void processCompleteBinaryFrame(WebSocketSession sender, byte[] frame) throws IOException {
+        if (frame.length <= 16) {
             sendError(sender, "Invalid binary chunk");
             return;
         }
 
+        ByteBuffer payload = ByteBuffer.wrap(frame);
         UUID transferId = new UUID(payload.getLong(), payload.getLong());
         int chunkLength = payload.remaining();
 
@@ -194,11 +234,44 @@ public class FileTransferRelayService {
 
         WebSocketSession receiver = getReceiverSession(transfer);
         if (receiver != null && receiver.isOpen()) {
-            receiver.sendMessage(new BinaryMessage(message.getPayload().asReadOnlyBuffer()));
+            receiver.sendMessage(new BinaryMessage(ByteBuffer.wrap(frame), true));
         }
     }
 
+    /**
+     * Confirmação de recebimento/verificação (agent -> client) ou falha na
+     * verificação. Não depende do registro da transferência — que já foi
+     * removido quando o FILE_TRANSFER_COMPLETE passou — apenas repassa ao
+     * peer da sessão indicada, para o cliente saber se o arquivo realmente
+     * foi salvo no computador remoto.
+     */
+    private void forwardToPeer(WebSocketSession sender, JsonNode json, boolean fromClient) throws IOException {
+        UUID remoteSessionId = parseUuid(json.path("remoteSessionId").asText());
+        if (remoteSessionId == null) {
+            sendError(sender, "Invalid or missing remoteSessionId");
+            return;
+        }
+        WebSocketSession peer = fromClient
+                ? fileRegistry.getAgentFileSession(remoteSessionId)
+                : fileRegistry.getClientFileSession(remoteSessionId);
+        if (peer == null || !peer.isOpen()) {
+            return;
+        }
+        java.util.HashMap<String, Object> data = new java.util.HashMap<>();
+        data.put("type", json.path("type").asText());
+        data.put("remoteSessionId", remoteSessionId.toString());
+        data.put("transferId", json.path("transferId").asText(""));
+        if (json.hasNonNull("fileName")) {
+            data.put("fileName", json.path("fileName").asText());
+        }
+        if (json.hasNonNull("reason")) {
+            data.put("reason", json.path("reason").asText());
+        }
+        sendJson(peer, data);
+    }
+
     public void handleDisconnect(WebSocketSession session) {
+        partialBinaryBuffers.remove(session.getId());
         for (ActiveFileTransfer interrupted : fileRegistry.removeAllForSession(session)) {
             auditService.updateStatus(interrupted.transferId, FileTransferStatus.FAILED, null);
         }
