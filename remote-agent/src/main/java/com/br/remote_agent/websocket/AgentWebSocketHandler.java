@@ -24,6 +24,7 @@ import com.br.remote_agent.capture.DirtyRectEngine;
 import com.br.remote_agent.config.AgentConfig;
 import com.br.remote_agent.config.QualityPreset;
 import com.br.remote_agent.control.RemoteDesktopController;
+import com.br.remote_agent.files.AgentFileTransferHandler;
 import com.br.remote_agent.security.AgentCredentials;
 import com.br.remote_agent.security.SessionSecurityGuard;
 import com.br.remote_agent.ui.ActiveSessionOverlay;
@@ -49,6 +50,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     private final RemoteDesktopController desktopController;
     private final SessionSecurityGuard securityGuard;
     private final ActiveSessionOverlay activeSessionOverlay = new ActiveSessionOverlay();
+    private final AgentFileTransferHandler fileTransferHandler;
     private final int consentTimeoutSeconds;
     private final long inactivityTimeoutMs;
     private final StringBuilder incomingText = new StringBuilder();
@@ -128,6 +130,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
                 config.allowedUsers(),
                 config.unattendedEnabled(),
                 config.unattendedPinHash());
+        this.fileTransferHandler = new AgentFileTransferHandler(serverUri, credentials);
     }
 
     public AgentWebSocketHandler(URI serverUri, UUID computerId, String agentToken) throws Exception {
@@ -327,7 +330,11 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
                 screenBounds.width, screenBounds.height, hidpiScale);
         startScreenCapture();
         startInactivityMonitor(requestedSessionId);
-        activeSessionOverlay.show(requestedBy, () -> terminateActiveSession(requestedSessionId, "USER_DISCONNECTED"));
+        fileTransferHandler.start(requestedSessionId);
+        activeSessionOverlay.show(
+                requestedBy,
+                () -> terminateActiveSession(requestedSessionId, "USER_DISCONNECTED"),
+                fileTransferHandler::sendFile);
         System.out.println("Accepted remote session request: " + requestedSessionId);
     }
 
@@ -346,6 +353,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         activeRemoteSessionId = null;
         stopScreenCapture();
         stopInactivityMonitor();
+        fileTransferHandler.stop();
         activeSessionOverlay.close();
         desktopController.releaseAllKeys();
         sendJson(Map.of(
@@ -520,6 +528,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
             activeRemoteSessionId = null;
             stopScreenCapture();
             stopInactivityMonitor();
+            fileTransferHandler.stop();
             activeSessionOverlay.close();
             desktopController.releaseAllKeys();
             System.out.println("Remote session ended: " + id);
@@ -784,6 +793,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         isClosed = true;
         stopScreenCapture();
         stopInactivityMonitor();
+        fileTransferHandler.stop();
         activeSessionOverlay.close();
         desktopController.releaseAllKeys();
         screenCaptureExecutor.shutdownNow();
@@ -804,6 +814,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         activeRemoteSessionId = null;
         stopScreenCapture();
         stopInactivityMonitor();
+        fileTransferHandler.stop();
         activeSessionOverlay.close();
         desktopController.releaseAllKeys();
         System.out.println("Disconnected from server. Code=" + statusCode + ", reason=" + reason);

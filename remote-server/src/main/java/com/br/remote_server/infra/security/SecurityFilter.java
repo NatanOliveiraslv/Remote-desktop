@@ -84,9 +84,9 @@ public class SecurityFilter extends OncePerRequestFilter {
         }
 
         // O WebSocket do navegador não consegue enviar headers, então o front
-        // manda o token na URL do handshake. Vale só para /ws/client.
+        // manda o token na URL do handshake. Vale para os WebSockets do client.
         String path = request.getRequestURI().substring(request.getContextPath().length());
-        if (path.equals("/ws/client")) {
+        if (path.equals("/ws/client") || path.equals("/ws/files/client")) {
             return request.getParameter("access_token");
         }
 

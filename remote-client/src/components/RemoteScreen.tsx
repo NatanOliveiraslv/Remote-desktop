@@ -5,6 +5,7 @@ import type {
   WheelEvent as ReactWheelEvent,
 } from "react";
 import type { ConnectionStatus } from "../hooks/useRemoteSession";
+import { useFileTransfer } from "../hooks/useFileTransfer";
 import { useZoomPan } from "../hooks/useZoomPan";
 import {
   CloseIcon,
@@ -15,6 +16,7 @@ import {
   MoveIcon,
   PlusIcon,
   ShrinkIcon,
+  UploadIcon,
 } from "./icons";
 
 type QualityPreset = "LOW" | "MEDIUM" | "HIGH";
@@ -144,6 +146,7 @@ export function RemoteScreen({
   const [virtualText, setVirtualText] = useState("");
   const [touchRipple, setTouchRipple] = useState<{ x: number; y: number; id: number } | null>(null);
   const virtualInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const lastSentZoomRef = useRef(1);
   const initialQualitySentSessionRef = useRef<string | null>(null);
 
@@ -154,6 +157,8 @@ export function RemoteScreen({
     !!remoteSessionId &&
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
+
+  const fileTransfer = useFileTransfer(remoteSessionId, canControl);
 
   useEffect(() => {
     if (!window.matchMedia) return;
@@ -748,6 +753,30 @@ export function RemoteScreen({
               </div>
 
               <div className="sidebar-actions">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  hidden
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = "";
+                    if (file) {
+                      setIsControlsOpen(false);
+                      void fileTransfer.sendFile(file);
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="sidebar-btn"
+                  disabled={!fileTransfer.channelReady || !!fileTransfer.activeTransfer}
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label="Enviar arquivo"
+                >
+                  <UploadIcon size={18} />
+                  <span>Enviar arquivo</span>
+                </button>
+
                 {isMobile && (
                   <button
                     type="button"
@@ -814,6 +843,71 @@ export function RemoteScreen({
                 ✕
               </button>
             </form>
+          )}
+
+          {(fileTransfer.activeTransfer || fileTransfer.transferNotice) && (
+            <div className="transfer-banner" role="status" aria-live="polite">
+              {fileTransfer.activeTransfer ? (
+                <>
+                  <div className="transfer-info">
+                    <span className="transfer-name">
+                      {fileTransfer.activeTransfer.statusLabel} {fileTransfer.activeTransfer.fileName}
+                    </span>
+                    <span className="transfer-pct">
+                      {fileTransfer.activeTransfer.progressPercent}%
+                    </span>
+                  </div>
+                  <div className="transfer-bar">
+                    <div
+                      className="transfer-bar-fill"
+                      style={{ width: `${fileTransfer.activeTransfer.progressPercent}%` }}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-sm"
+                    onClick={fileTransfer.cancelActiveTransfer}
+                  >
+                    Cancelar
+                  </button>
+                </>
+              ) : (
+                <span className="transfer-notice">{fileTransfer.transferNotice}</span>
+              )}
+            </div>
+          )}
+
+          {fileTransfer.incomingRequest && (
+            <div
+              className="modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="incoming-file-title"
+            >
+              <div className="modal-card">
+                <h2 id="incoming-file-title">Receber arquivo</h2>
+                <p className="modal-description">
+                  O computador remoto deseja enviar <strong>{fileTransfer.incomingRequest.fileName}</strong>{" "}
+                  ({(fileTransfer.incomingRequest.fileSize / 1024).toFixed(1)} KB).
+                </p>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={fileTransfer.acceptIncoming}
+                  >
+                    Aceitar e baixar
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    onClick={fileTransfer.rejectIncoming}
+                  >
+                    Recusar
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
         </>
       ) : (

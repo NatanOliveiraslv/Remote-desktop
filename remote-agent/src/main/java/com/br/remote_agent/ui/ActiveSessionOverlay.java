@@ -6,9 +6,12 @@ import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
+import java.nio.file.Path;
+import java.util.function.Consumer;
 
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
+import javax.swing.JFileChooser;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -25,10 +28,15 @@ public final class ActiveSessionOverlay {
     private static final Color ONLINE_DOT = new Color(61, 220, 151);
     private static final Color TEXT = new Color(236, 240, 244);
     private static final Color DANGER_BG = new Color(195, 55, 55);
+    private static final Color SEND_BG = new Color(45, 110, 190);
 
     private volatile JFrame frame;
 
     public void show(String requestedBy, Runnable onTerminate) {
+        show(requestedBy, onTerminate, null);
+    }
+
+    public void show(String requestedBy, Runnable onTerminate, Consumer<Path> onSendFile) {
         if (GraphicsEnvironment.isHeadless()) {
             return;
         }
@@ -76,6 +84,27 @@ public final class ActiveSessionOverlay {
 
             panel.add(dot);
             panel.add(statusLabel);
+
+            if (onSendFile != null) {
+                JButton sendFileButton = new JButton("Enviar arquivo");
+                sendFileButton.setBackground(SEND_BG);
+                sendFileButton.setForeground(Color.WHITE);
+                sendFileButton.setFocusPainted(false);
+                sendFileButton.setBorderPainted(false);
+                sendFileButton.setOpaque(true);
+                sendFileButton.setFont(new Font("SansSerif", Font.BOLD, 12));
+                sendFileButton.setPreferredSize(new Dimension(118, 28));
+                sendFileButton.addActionListener(e -> {
+                    JFileChooser chooser = new JFileChooser();
+                    chooser.setDialogTitle("Selecionar arquivo para enviar ao Client");
+                    if (chooser.showOpenDialog(overlay) == JFileChooser.APPROVE_OPTION
+                            && chooser.getSelectedFile() != null) {
+                        onSendFile.accept(chooser.getSelectedFile().toPath());
+                    }
+                });
+                panel.add(sendFileButton);
+            }
+
             panel.add(stopButton);
 
             overlay.setContentPane(panel);
