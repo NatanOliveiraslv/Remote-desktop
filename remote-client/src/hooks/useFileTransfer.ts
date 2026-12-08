@@ -1,0 +1,489 @@
+import { useEffect, useRef, useState } from "react";
+import { API_BASE, getValidAccessToken } from "../api/http";
+import { Sha256, calculateFileSha256 } from "../utils/sha256";
+
+const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB
+const CHUNK_PACE_MS = 22;           // ~45 chunks/s (< server 64/s limit)
+
+export interface IncomingFileRequest {
+  transferId: string;
+  fileName: string;
+  fileSize: number;
+  sha256: string;
+}
+
+export interface ActiveTransferUi {
+  transferId: string;
+  fileName: string;
+  direction: "upload" | "download";
+  statusLabel: string;
+  progressPercent: number;
+  bytesTransferred: number;
+  totalBytes: number;
+}
+
+function uuidToBytes(uuid: string): Uint8Array {
+  const hex = uuid.replace(/-/g, "");
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) {
+    bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function bytesToUuid(bytes: Uint8Array): string {
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function generateUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  // Fallback para HTTP na rede local (crypto.getRandomValues funciona sem HTTPS)
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  return bytesToUuid(bytes);
+}
+
+export function useFileTransfer(remoteSessionId: string | null, enabled: boolean) {
+  const [channelReady, setChannelReady] = useState(false);
+  const [incomingRequest, setIncomingRequest] = useState<IncomingFileRequest | null>(null);
+  const [activeTransfer, setActiveTransfer] = useState<ActiveTransferUi | null>(null);
+  const [transferNotice, setTransferNotice] = useState<string | null>(null);
+
+  const socketRef = useRef<WebSocket | null>(null);
+  const outgoingRef = useRef<{
+    transferId: string;
+    file: File;
+    sha256: string;
+    cancelled: boolean;
+  } | null>(null);
+  const incomingDataRef = useRef<{
+    transferId: string;
+    fileName: string;
+    fileSize: number;
+    expectedSha256: string;
+    chunks: BlobPart[];
+    bytesReceived: number;
+    hasher: Sha256;
+  } | null>(null);
+  // Aguarda a confirmação do agent após o último chunk (FILE_TRANSFER_RECEIVED).
+  // Sem ela, o banner ficaria preso em "Aguardando confirmação..." se o agent
+  // for uma versão antiga que não envia a confirmação: após 30s, considera
+  // enviado (comportamento anterior) em vez de travar a UI.
+  const confirmTimeoutRef = useRef<number | null>(null);
+
+  function clearConfirmTimeout() {
+    if (confirmTimeoutRef.current !== null) {
+      window.clearTimeout(confirmTimeoutRef.current);
+      confirmTimeoutRef.current = null;
+    }
+  }
+
+  useEffect(() => {
+    if (!enabled || !remoteSessionId) {
+      setChannelReady(false);
+      setIncomingRequest(null);
+      setActiveTransfer(null);
+      return;
+    }
+
+    let cancelled = false;
+
+    async function connectFileChannel() {
+      const token = await getValidAccessToken().catch(() => null);
+      if (!token || cancelled) return;
+
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/files/client`);
+      url.searchParams.set("access_token", token);
+
+      const socket = new WebSocket(url);
+      socket.binaryType = "arraybuffer";
+      socketRef.current = socket;
+
+      socket.onopen = () => {
+        if (socketRef.current !== socket) return;
+        socket.send(
+          JSON.stringify({
+            type: "FILE_CHANNEL_REGISTER",
+            remoteSessionId,
+          })
+        );
+      };
+
+      socket.onmessage = (event: MessageEvent) => {
+        if (socketRef.current !== socket) return;
+
+        if (typeof event.data !== "string") {
+          const buf = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
+          if (!buf || buf.length <= 16) return;
+
+          const transferId = bytesToUuid(buf.subarray(0, 16));
+          const chunk = buf.slice(16);
+          const current = incomingDataRef.current;
+          if (!current || current.transferId !== transferId) return;
+
+          current.chunks.push(chunk);
+          current.hasher.update(chunk);
+          current.bytesReceived += chunk.length;
+
+          const pct = Math.min(100, Math.round((current.bytesReceived / current.fileSize) * 100));
+          setActiveTransfer({
+            transferId,
+            fileName: current.fileName,
+            direction: "download",
+            statusLabel: "Recebendo...",
+            progressPercent: pct,
+            bytesTransferred: current.bytesReceived,
+            totalBytes: current.fileSize,
+          });
+          return;
+        }
+
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(event.data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+
+        switch (msg.type) {
+          case "FILE_CHANNEL_READY":
+            setChannelReady(true);
+            break;
+
+          case "FILE_TRANSFER_REQUEST":
+            setIncomingRequest({
+              transferId: String(msg.transferId ?? ""),
+              fileName: String(msg.fileName ?? ""),
+              fileSize: Number(msg.fileSize ?? 0),
+              sha256: String(msg.sha256 ?? ""),
+            });
+            break;
+
+          case "FILE_TRANSFER_ACCEPT": {
+            const out = outgoingRef.current;
+            if (out && out.transferId === msg.transferId) {
+              void streamOutgoingFile(out.transferId, out.file, out.sha256);
+            }
+            break;
+          }
+
+          case "FILE_TRANSFER_REJECT": {
+            const out = outgoingRef.current;
+            if (out && out.transferId === msg.transferId) {
+              outgoingRef.current = null;
+              clearConfirmTimeout();
+              setActiveTransfer(null);
+              showNotice("Envio recusado pelo computador remoto.");
+            }
+            break;
+          }
+
+          case "FILE_TRANSFER_CANCEL": {
+            const currentOut = outgoingRef.current;
+            if (currentOut && currentOut.transferId === msg.transferId) {
+              currentOut.cancelled = true;
+              outgoingRef.current = null;
+            }
+            clearConfirmTimeout();
+            if (incomingDataRef.current?.transferId === msg.transferId) {
+              incomingDataRef.current = null;
+            }
+            setIncomingRequest((curr) => (curr?.transferId === msg.transferId ? null : curr));
+            setActiveTransfer(null);
+            showNotice("Transferência cancelada.");
+            break;
+          }
+
+          case "FILE_TRANSFER_COMPLETE": {
+            const current = incomingDataRef.current;
+            if (!current || current.transferId !== msg.transferId) break;
+            incomingDataRef.current = null;
+            setActiveTransfer(null);
+
+            const actualSha = current.hasher.digestHex();
+            if (current.expectedSha256 && current.expectedSha256.toLowerCase() !== actualSha) {
+              showNotice("Falha de integridade (SHA-256 inválido). Download descartado.");
+              break;
+            }
+
+            const blob = new Blob(current.chunks);
+            const downloadUrl = URL.createObjectURL(blob);
+            const anchor = document.createElement("a");
+            anchor.href = downloadUrl;
+            anchor.download = current.fileName;
+            anchor.click();
+            URL.revokeObjectURL(downloadUrl);
+            showNotice(`Arquivo recebido: ${current.fileName}`);
+            break;
+          }
+
+          case "FILE_TRANSFER_RECEIVED": {
+            // Confirmação do agent: o arquivo foi gravado e verificado no PC remoto.
+            const out = outgoingRef.current;
+            if (out && out.transferId === msg.transferId) {
+              outgoingRef.current = null;
+              clearConfirmTimeout();
+              setActiveTransfer(null);
+              showNotice(`Arquivo salvo no computador remoto: ${out.file.name}`);
+            }
+            break;
+          }
+
+          case "FILE_TRANSFER_FAILED": {
+            const out = outgoingRef.current;
+            if (out && out.transferId === msg.transferId) {
+              outgoingRef.current = null;
+              clearConfirmTimeout();
+              setActiveTransfer(null);
+              showNotice(
+                `O computador remoto não conseguiu salvar o arquivo: ${String(msg.reason ?? "erro desconhecido")}`
+              );
+            }
+            break;
+          }
+
+          case "ERROR":
+            showNotice(String(msg.message ?? "Erro na transferência."));
+            setActiveTransfer(null);
+            break;
+        }
+      };
+
+      socket.onclose = () => {
+        if (socketRef.current === socket) {
+          socketRef.current = null;
+          setChannelReady(false);
+        }
+      };
+    }
+
+    void connectFileChannel();
+
+    return () => {
+      cancelled = true;
+      clearConfirmTimeout();
+      if (outgoingRef.current) {
+        outgoingRef.current.cancelled = true;
+        outgoingRef.current = null;
+      }
+      incomingDataRef.current = null;
+      const socket = socketRef.current;
+      socketRef.current = null;
+      if (socket && socket.readyState < WebSocket.CLOSING) {
+        socket.close(1000, "Session closed");
+      }
+    };
+  }, [enabled, remoteSessionId]);
+
+  function showNotice(text: string) {
+    setTransferNotice(text);
+    window.setTimeout(() => {
+      setTransferNotice((curr) => (curr === text ? null : curr));
+    }, 4500);
+  }
+
+  async function sendFile(file: File) {
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN || !remoteSessionId) {
+      showNotice("Canal de arquivos não está conectado.");
+      return;
+    }
+    if (file.size <= 0) {
+      showNotice("Não é possível enviar arquivo vazio.");
+      return;
+    }
+
+    const transferId = generateUuid();
+    setActiveTransfer({
+      transferId,
+      fileName: file.name,
+      direction: "upload",
+      statusLabel: "Calculando hash...",
+      progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: file.size,
+    });
+
+    const sha256 = await calculateFileSha256(file);
+    outgoingRef.current = { transferId, file, sha256, cancelled: false };
+
+    setActiveTransfer({
+      transferId,
+      fileName: file.name,
+      direction: "upload",
+      statusLabel: "Aguardando aprovação...",
+      progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: file.size,
+    });
+
+    socket.send(
+      JSON.stringify({
+        type: "FILE_TRANSFER_REQUEST",
+        remoteSessionId,
+        transferId,
+        fileName: file.name,
+        fileSize: file.size,
+        sha256,
+      })
+    );
+  }
+
+  async function streamOutgoingFile(transferId: string, file: File, sha256: string) {
+    const idBytes = uuidToBytes(transferId);
+
+    for (let offset = 0; offset < file.size; offset += CHUNK_SIZE_BYTES) {
+      const out = outgoingRef.current;
+      const socket = socketRef.current;
+      if (!out || out.cancelled || out.transferId !== transferId || !socket || socket.readyState !== WebSocket.OPEN) {
+        return;
+      }
+
+      const slice = await file.slice(offset, offset + CHUNK_SIZE_BYTES).arrayBuffer();
+      const chunkBytes = new Uint8Array(slice);
+      const frame = new Uint8Array(16 + chunkBytes.length);
+      frame.set(idBytes, 0);
+      frame.set(chunkBytes, 16);
+
+      socket.send(frame.buffer);
+
+      const sent = Math.min(file.size, offset + chunkBytes.length);
+      setActiveTransfer({
+        transferId,
+        fileName: file.name,
+        direction: "upload",
+        statusLabel: "Enviando...",
+        progressPercent: Math.round((sent / file.size) * 100),
+        bytesTransferred: sent,
+        totalBytes: file.size,
+      });
+
+      await sleep(CHUNK_PACE_MS);
+    }
+
+    const socket = socketRef.current;
+    if (outgoingRef.current?.transferId === transferId && !outgoingRef.current.cancelled && socket?.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: "FILE_TRANSFER_COMPLETE",
+          transferId,
+          sha256,
+        })
+      );
+      // Não marca como "enviado" ainda: o agent confirma com
+      // FILE_TRANSFER_RECEIVED após gravar e verificar o SHA-256.
+      // Antes disso o arquivo podia sumir no agent e o cliente jurar que enviou.
+      setActiveTransfer({
+        transferId,
+        fileName: file.name,
+        direction: "upload",
+        statusLabel: "Aguardando confirmação do computador remoto...",
+        progressPercent: 100,
+        bytesTransferred: file.size,
+        totalBytes: file.size,
+      });
+      clearConfirmTimeout();
+      confirmTimeoutRef.current = window.setTimeout(() => {
+        confirmTimeoutRef.current = null;
+        if (outgoingRef.current?.transferId === transferId) {
+          outgoingRef.current = null;
+          setActiveTransfer(null);
+          showNotice(`Arquivo enviado: ${file.name}`);
+        }
+      }, 30_000);
+    }
+  }
+
+  function acceptIncoming() {
+    const req = incomingRequest;
+    const socket = socketRef.current;
+    if (!req || !socket || socket.readyState !== WebSocket.OPEN) return;
+
+    setIncomingRequest(null);
+    incomingDataRef.current = {
+      transferId: req.transferId,
+      fileName: req.fileName,
+      fileSize: req.fileSize,
+      expectedSha256: req.sha256,
+      chunks: [],
+      bytesReceived: 0,
+      hasher: new Sha256(),
+    };
+    setActiveTransfer({
+      transferId: req.transferId,
+      fileName: req.fileName,
+      direction: "download",
+      statusLabel: "Recebendo...",
+      progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: req.fileSize,
+    });
+    socket.send(
+      JSON.stringify({
+        type: "FILE_TRANSFER_ACCEPT",
+        transferId: req.transferId,
+      })
+    );
+  }
+
+  function rejectIncoming() {
+    const req = incomingRequest;
+    const socket = socketRef.current;
+    setIncomingRequest(null);
+    if (req && socket?.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: "FILE_TRANSFER_REJECT",
+          transferId: req.transferId,
+          reason: "Recusado pelo usuário",
+        })
+      );
+    }
+  }
+
+  function cancelActiveTransfer() {
+    const current = activeTransfer;
+    const socket = socketRef.current;
+    if (!current) return;
+
+    clearConfirmTimeout();
+    if (outgoingRef.current?.transferId === current.transferId) {
+      outgoingRef.current.cancelled = true;
+      outgoingRef.current = null;
+    }
+    if (incomingDataRef.current?.transferId === current.transferId) {
+      incomingDataRef.current = null;
+    }
+    setActiveTransfer(null);
+
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: "FILE_TRANSFER_CANCEL",
+          transferId: current.transferId,
+        })
+      );
+    }
+  }
+
+  return {
+    channelReady,
+    incomingRequest,
+    activeTransfer,
+    transferNotice,
+    sendFile,
+    acceptIncoming,
+    rejectIncoming,
+    cancelActiveTransfer,
+  };
+}

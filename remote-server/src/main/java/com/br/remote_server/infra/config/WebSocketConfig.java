@@ -9,7 +9,9 @@ import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry
 import org.springframework.web.socket.server.standard.ServletServerContainerFactoryBean;
 
 import com.br.remote_server.infra.websocket.AgentHandshakeInterceptor;
+import com.br.remote_server.websocket.handler.AgentFileWebSocketHandler;
 import com.br.remote_server.websocket.handler.AgentWebSocketHandler;
+import com.br.remote_server.websocket.handler.ClientFileWebSocketHandler;
 import com.br.remote_server.websocket.handler.ClientWebSocketHandler;
 
 @Configuration
@@ -22,11 +24,23 @@ public class WebSocketConfig implements WebSocketConfigurer {
     private ClientWebSocketHandler clientWebSocketHandler;
     @Autowired
     private AgentHandshakeInterceptor agentHandshakeInterceptor;
+    @Autowired
+    private ClientFileWebSocketHandler clientFileWebSocketHandler;
+    @Autowired
+    private AgentFileWebSocketHandler agentFileWebSocketHandler;
 
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        registry.addHandler(agentWebSocketHandler, "/ws/agent").addInterceptors(agentHandshakeInterceptor).setAllowedOrigins("*");
+        registry.addHandler(agentWebSocketHandler, "/ws/agent").addInterceptors(agentHandshakeInterceptor)
+                .setAllowedOrigins("*");
         registry.addHandler(clientWebSocketHandler, "/ws/client").setAllowedOrigins("*");
+
+        // Canal separado para transferência de arquivos
+        registry.addHandler(agentFileWebSocketHandler, "/ws/files/agent")
+                .addInterceptors(agentHandshakeInterceptor)
+                .setAllowedOrigins("*");
+        registry.addHandler(clientFileWebSocketHandler, "/ws/files/client")
+                .setAllowedOrigins("*");
     }
 
     @Bean
@@ -36,6 +50,5 @@ public class WebSocketConfig implements WebSocketConfigurer {
         container.setMaxTextMessageBufferSize(64 * 1024);
         return container;
     }
-    
 
 }

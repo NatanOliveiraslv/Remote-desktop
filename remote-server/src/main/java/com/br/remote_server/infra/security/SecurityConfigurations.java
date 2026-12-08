@@ -41,6 +41,7 @@ public class SecurityConfigurations {
             "/auth/logout",
             "/auth/refresh-token",
             "/ws/agent",
+            "/ws/files/agent"
     };
 
     @Bean

@@ -97,6 +97,12 @@ export const CloseIcon = (p: IconProps) => (
   </Svg>
 );
 
+export const UploadIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12" />
+  </Svg>
+);
+
 // Logo do "G" do Google (cores oficiais), usado no botão de login.
 export function GoogleIcon({ size = 20 }: { size?: number }) {
   return (
