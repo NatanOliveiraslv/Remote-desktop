@@ -5,6 +5,7 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.Window;
 import java.util.UUID;
 import java.util.function.Consumer;
 
@@ -149,8 +150,7 @@ public final class FileTransferProgressView extends JPanel {
         cancelButton.setEnabled(true);
         cancelButton.setVisible(true);
         setVisible(true);
-        revalidate();
-        repaint();
+        repackWindow();
     }
 
     private void updateProgressOnEdt(UUID transferId, long bytesTransferred, long totalBytes) {
@@ -178,8 +178,7 @@ public final class FileTransferProgressView extends JPanel {
         statusLabel.setText(message != null && !message.isBlank() ? message : (success ? "Concluído" : "Falhou"));
         statusLabel.setForeground(success ? SUCCESS : FAILURE);
         setVisible(true);
-        revalidate();
-        repaint();
+        repackWindow();
         stopHideTimer();
         hideTimer = new Timer(FINISH_VISIBLE_MS, e -> hideNowOnEdt());
         hideTimer.setRepeats(false);
@@ -190,8 +189,26 @@ public final class FileTransferProgressView extends JPanel {
         stopHideTimer();
         activeTransferId = null;
         setVisible(false);
-        revalidate();
-        repaint();
+        repackWindow();
+    }
+
+    // The overlay frame was pack()ed while this panel was hidden, so the
+    // window has no room for the progress area: setVisible(true) +
+    // revalidate() alone lays the panel out with ~0 height inside the
+    // unchanged window and the bar never appears. Re-pack the window
+    // ancestor so it grows/shrinks with the panel, keeping the right edge
+    // anchored (the overlay sits at the top-right of the screen).
+    private void repackWindow() {
+        Window window = SwingUtilities.getWindowAncestor(this);
+        if (window == null) {
+            revalidate();
+            repaint();
+            return;
+        }
+        int rightEdge = window.getX() + window.getWidth();
+        int y = window.getY();
+        window.pack();
+        window.setLocation(rightEdge - window.getWidth(), y);
     }
 
     private void stopHideTimer() {
