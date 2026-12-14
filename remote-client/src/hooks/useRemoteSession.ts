@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { API_BASE, expireSession, getValidAccessToken } from "../api/http";
+import { API_BASE, expireSession } from "../api/http";
+import { requestWsTicket } from "../api/wsTicket";
 import { paintTilesToCanvas, parseTileFrame } from "../utils/tileFrame";
 
 // Janela usada para calcular o FPS exibido ao vivo.
@@ -82,7 +83,7 @@ export function useRemoteSession(): RemoteSessionState {
   const frameTimestampsRef = useRef<number[]>([]);
   const socketRef = useRef<WebSocket | null>(null);
   // Cada conexão ganha um número; se outra começar (ou o usuário cancelar)
-  // enquanto esta espera o token, ela é descartada.
+  // enquanto esta espera o ticket, ela é descartada.
   const attemptRef = useRef(0);
 
   // Fecha o socket atual. Zerar a ref antes faz os handlers antigos
@@ -133,13 +134,14 @@ export function useRemoteSession(): RemoteSessionState {
     setStatus("connecting");
     setStatusMessage("Conectando ao servidor...");
 
-    // O navegador não envia headers no WebSocket, então o token vai na URL.
-    // Ele só é conferido no momento da conexão; por isso pedimos um token
-    // sempre válido antes de abrir.
-    let token: string | null;
+    // O navegador não envia headers no WebSocket, então a autenticação
+    // usa um ticket de uso único: pede um em POST /ws/ticket e o envia
+    // na URL do handshake. O ticket vale 10s e é descartado pelo servidor
+    // no handshake — o access token não vai mais na URL.
+    let ticket: string | null;
 
     try {
-      token = await getValidAccessToken();
+      ticket = await requestWsTicket();
     } catch {
       if (attempt !== attemptRef.current) return;
 
@@ -150,156 +152,189 @@ export function useRemoteSession(): RemoteSessionState {
 
     if (attempt !== attemptRef.current) return;
 
-    if (!token) {
+    if (!ticket) {
       expireSession();
       return;
     }
 
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/client`);
-    url.searchParams.set("access_token", token);
+    openSocket(ticket, 0);
 
-    const socket = new WebSocket(url);
+    // Abre o WebSocket com um ticket. Se o handshake falhar antes de
+    // abrir (o ticket pode expirar nos segundos entre pedir e conectar),
+    // tenta uma única vez com um ticket novo.
+    function openSocket(ticketValue: string, retry: number) {
+      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/client`);
+      url.searchParams.set("ticket", ticketValue);
 
-    socket.binaryType = "arraybuffer";
-    socketRef.current = socket;
+      const socket = new WebSocket(url);
 
-    socket.onopen = () => {
-      if (socketRef.current !== socket) return;
+      socket.binaryType = "arraybuffer";
+      socketRef.current = socket;
 
-      setStatusMessage("Servidor conectado. Solicitando acesso...");
+      // Verdadeiro depois do primeiro onopen: distingue falha de
+      // handshake de uma queda no meio da sessão.
+      let opened = false;
 
-      socket.send(
-        JSON.stringify({
-          type: "CONNECT",
-          computerId: id,
-          ...(trimmedPin ? { pin: trimmedPin } : {}),
-        })
-      );
-    };
+      socket.onopen = () => {
+        if (socketRef.current !== socket) return;
 
-    socket.onmessage = (event: MessageEvent) => {
-      if (socketRef.current !== socket) return;
+        opened = true;
+        setStatusMessage("Servidor conectado. Solicitando acesso...");
 
-      // Mensagem binária: quadro de dirty tiles enviado pelo Agent.
-      if (typeof event.data !== "string") {
-        const buffer =
-          event.data instanceof ArrayBuffer ? event.data : null;
-        if (!buffer) return;
-
-        const frame = parseTileFrame(buffer);
-        if (!frame) return;
-
-        paintQueueRef.current = paintQueueRef.current
-          .then(async () => {
-            if (socketRef.current !== socket) return;
-            const canvas = canvasRef.current;
-            if (!canvas) return;
-            const ctx = canvas.getContext("2d");
-            if (!ctx) return;
-
-            await paintTilesToCanvas(canvas, ctx, frame);
-            if (socketRef.current === socket) {
-              setHasFrame(true);
-            }
+        socket.send(
+          JSON.stringify({
+            type: "CONNECT",
+            computerId: id,
+            ...(trimmedPin ? { pin: trimmedPin } : {}),
           })
-          .catch((err) => {
-            console.error("Erro ao pintar tiles no canvas:", err);
-          });
+        );
+      };
 
-        // Math.max(0, ...) porque o relógio do Agent e o do navegador não são
-        // o mesmo: uma pequena diferença de ajuste entre eles pode dar um
-        // número negativo, que não existe como latência.
-        const now = Date.now();
-        setLatencyMs(Math.max(0, now - frame.captureTimestamp));
+      socket.onmessage = (event: MessageEvent) => {
+        if (socketRef.current !== socket) return;
 
-        const timestamps = frameTimestampsRef.current;
-        timestamps.push(now);
-        const cutoff = now - FPS_WINDOW_MS;
-        while (timestamps.length > 0 && timestamps[0] < cutoff) {
-          timestamps.shift();
+        // Mensagem binária: quadro de dirty tiles enviado pelo Agent.
+        if (typeof event.data !== "string") {
+          const buffer =
+            event.data instanceof ArrayBuffer ? event.data : null;
+          if (!buffer) return;
+
+          const frame = parseTileFrame(buffer);
+          if (!frame) return;
+
+          paintQueueRef.current = paintQueueRef.current
+            .then(async () => {
+              if (socketRef.current !== socket) return;
+              const canvas = canvasRef.current;
+              if (!canvas) return;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return;
+
+              await paintTilesToCanvas(canvas, ctx, frame);
+              if (socketRef.current === socket) {
+                setHasFrame(true);
+              }
+            })
+            .catch((err) => {
+              console.error("Erro ao pintar tiles no canvas:", err);
+            });
+
+          // Math.max(0, ...) porque o relógio do Agent e o do navegador não são
+          // o mesmo: uma pequena diferença de ajuste entre eles pode dar um
+          // número negativo, que não existe como latência.
+          const now = Date.now();
+          setLatencyMs(Math.max(0, now - frame.captureTimestamp));
+
+          const timestamps = frameTimestampsRef.current;
+          timestamps.push(now);
+          const cutoff = now - FPS_WINDOW_MS;
+          while (timestamps.length > 0 && timestamps[0] < cutoff) {
+            timestamps.shift();
+          }
+          setFps(timestamps.length);
+
+          return;
         }
-        setFps(timestamps.length);
 
-        return;
-      }
+        // A partir daqui continua o tratamento de mensagens JSON.
+        let data: ServerMessage;
 
-      // A partir daqui continua o tratamento de mensagens JSON.
-      let data: ServerMessage;
+        try {
+          data = JSON.parse(event.data) as ServerMessage;
+        } catch {
+          console.error("Mensagem inválida recebida:", event.data);
+          return;
+        }
 
-      try {
-        data = JSON.parse(event.data) as ServerMessage;
-      } catch {
-        console.error("Mensagem inválida recebida:", event.data);
-        return;
-      }
+        switch (data.type) {
+          case "CONNECTING":
+            setStatus("connecting");
+            setStatusMessage(
+              "Solicitação enviada. Aguardando resposta do Agent..."
+            );
 
-      switch (data.type) {
-        case "CONNECTING":
-          setStatus("connecting");
-          setStatusMessage(
-            "Solicitação enviada. Aguardando resposta do Agent..."
-          );
+            if (data.remoteSessionId) {
+              setRemoteSessionId(data.remoteSessionId);
+            }
+            break;
 
-          if (data.remoteSessionId) {
-            setRemoteSessionId(data.remoteSessionId);
-          }
-          break;
+          case "CONNECTION_ACCEPTED":
+            setStatus("connected");
+            setStatusMessage("Conectado ao computador remoto.");
 
-        case "CONNECTION_ACCEPTED":
-          setStatus("connected");
-          setStatusMessage("Conectado ao computador remoto.");
+            if (data.remoteSessionId) {
+              setRemoteSessionId(data.remoteSessionId);
+            }
+            if (
+              data.screenWidth &&
+              data.screenHeight &&
+              data.screenWidth > 0 &&
+              data.screenHeight > 0
+            ) {
+              setRemoteScreenWidth(data.screenWidth);
+              setRemoteScreenHeight(data.screenHeight);
+            }
+            break;
 
-          if (data.remoteSessionId) {
-            setRemoteSessionId(data.remoteSessionId);
-          }
-          if (
-            data.screenWidth &&
-            data.screenHeight &&
-            data.screenWidth > 0 &&
-            data.screenHeight > 0
-          ) {
-            setRemoteScreenWidth(data.screenWidth);
-            setRemoteScreenHeight(data.screenHeight);
-          }
-          break;
+          case "ERROR":
+            // Todo erro do servidor inutiliza a sessão: encerra a conexão.
+            closeSocket("Server error");
+            resetSession();
+            setStatus("error");
+            setStatusMessage(translateServerError(data.message));
+            break;
 
-        case "ERROR":
-          // Todo erro do servidor inutiliza a sessão: encerra a conexão.
-          closeSocket("Server error");
-          resetSession();
-          setStatus("error");
-          setStatusMessage(translateServerError(data.message));
-          break;
+          default:
+            console.log("Mensagem recebida do servidor:", data);
+        }
+      };
 
-        default:
-          console.log("Mensagem recebida do servidor:", data);
-      }
-    };
+      socket.onerror = () => {
+        if (socketRef.current !== socket) return;
 
-    socket.onerror = () => {
-      if (socketRef.current !== socket) return;
+        if (!opened && retry === 0) {
+          // Fecha o socket falhado antes de pedir outro ticket: assim o
+          // onclose dele é ignorado (socketRef já é null) e não marca a
+          // sessão como desconectada.
+          closeSocket("Retrying with fresh ticket");
+          void requestWsTicket()
+            .then((freshTicket) => {
+              if (attempt !== attemptRef.current) return;
+              openSocket(freshTicket, 1);
+            })
+            .catch(() => {
+              if (attempt !== attemptRef.current) return;
+              resetSession();
+              setStatus("error");
+              setStatusMessage(
+                "Não foi possível abrir a conexão. Verifique se o servidor está em execução e tente novamente."
+              );
+            });
+          return;
+        }
 
-      closeSocket("Socket error");
-      resetSession();
-      setStatus("error");
-      setStatusMessage(
-        "Não foi possível abrir a conexão. Verifique se o servidor está em execução e tente novamente."
-      );
-    };
+        closeSocket("Socket error");
+        resetSession();
+        setStatus("error");
+        setStatusMessage(
+          "Não foi possível abrir a conexão. Verifique se o servidor está em execução e tente novamente."
+        );
+      };
 
-    socket.onclose = (event: CloseEvent) => {
-      if (socketRef.current !== socket) return;
+      socket.onclose = (event: CloseEvent) => {
+        if (socketRef.current !== socket) return;
 
-      socketRef.current = null;
-      resetSession();
-      setStatus("disconnected");
-      setStatusMessage(
-        event.wasClean
-          ? "Conexão encerrada."
-          : "Conexão interrompida pelo servidor."
-      );
-    };
+        socketRef.current = null;
+        resetSession();
+        setStatus("disconnected");
+        setStatusMessage(
+          event.wasClean
+            ? "Conexão encerrada."
+            : "Conexão interrompida pelo servidor."
+        );
+      };
+    }
   }
 
   function disconnect() {
@@ -312,7 +347,7 @@ export function useRemoteSession(): RemoteSessionState {
 
   useEffect(() => {
     return () => {
-      // Invalida uma conexão que ainda esteja esperando o token.
+      // Invalida uma conexão que ainda esteja esperando o ticket.
       attemptRef.current = -1;
 
       const socket = socketRef.current;

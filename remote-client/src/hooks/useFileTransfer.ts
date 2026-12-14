@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { API_BASE, getValidAccessToken } from "../api/http";
+import { API_BASE } from "../api/http";
+import { requestWsTicket } from "../api/wsTicket";
 import { Sha256, calculateFileSha256 } from "../utils/sha256";
 
 const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB
@@ -97,20 +98,29 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
     let cancelled = false;
 
-    async function connectFileChannel() {
-      const token = await getValidAccessToken().catch(() => null);
-      if (!token || cancelled) return;
+    // Abre o canal de arquivos com um ticket de uso único (POST /ws/ticket).
+    // Se o handshake falhar antes de abrir (o ticket pode expirar nos
+    // segundos entre pedir e conectar), tenta uma única vez com um ticket
+    // novo. Cada conexão precisa do seu próprio ticket.
+    async function openChannel(retry: number) {
+      const ticket = await requestWsTicket().catch(() => null);
+      if (!ticket || cancelled) return;
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/files/client`);
-      url.searchParams.set("access_token", token);
+      url.searchParams.set("ticket", ticket);
 
       const socket = new WebSocket(url);
       socket.binaryType = "arraybuffer";
       socketRef.current = socket;
 
+      // Verdadeiro depois do primeiro onopen: distingue falha de handshake
+      // de uma queda no meio da sessão.
+      let opened = false;
+
       socket.onopen = () => {
         if (socketRef.current !== socket) return;
+        opened = true;
         socket.send(
           JSON.stringify({
             type: "FILE_CHANNEL_REGISTER",
@@ -264,10 +274,13 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
           socketRef.current = null;
           setChannelReady(false);
         }
+        if (!opened && retry === 0 && !cancelled) {
+          void openChannel(1);
+        }
       };
     }
 
-    void connectFileChannel();
+    void openChannel(0);
 
     return () => {
       cancelled = true;
