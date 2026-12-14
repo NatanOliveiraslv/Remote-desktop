@@ -31,6 +31,8 @@ public class SecurityConfigurations {
     private CustomOidcUserService customOidcUserService;
     @Autowired
     private OAuth2AuthenticationSuccessHandler successHandler;
+    @Autowired
+    private AgentOAuthRedirectFilter agentOAuthRedirectFilter;
     @Value("${cors.allowedOrigin}")
     private String allowedOrigin;
 
@@ -56,6 +58,7 @@ public class SecurityConfigurations {
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(securityFilter, UsernamePasswordAuthenticationFilter.class) // Adiciona o filtro de autenticação
+                .addFilterBefore(agentOAuthRedirectFilter, UsernamePasswordAuthenticationFilter.class)
                 .oauth2Login(oauth2 -> oauth2
                         .successHandler(successHandler)
                         .userInfoEndpoint(userInfo -> userInfo

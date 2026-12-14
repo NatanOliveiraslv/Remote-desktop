@@ -1,0 +1,279 @@
+package com.br.remote_agent.ui;
+
+import java.awt.BorderLayout;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.FlowLayout;
+import java.util.function.Consumer;
+
+import javax.swing.Box;
+import javax.swing.BoxLayout;
+import javax.swing.JButton;
+import javax.swing.JDialog;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JOptionPane;
+import javax.swing.JPanel;
+import javax.swing.JPasswordField;
+import javax.swing.JTextField;
+import javax.swing.SwingUtilities;
+
+import com.br.remote_agent.config.AgentSettings;
+import com.br.remote_agent.config.QualityPreset;
+import com.br.remote_agent.security.SessionSecurityGuard;
+
+/**
+ * Settings screen (issue #9): Geral / Transmissão / Segurança, in the
+ * approved model and without any server field. Edits a copy of the values
+ * and only persists on Salvar (through the controller).
+ *
+ * Notes: the computer name is read-only here because renaming on the server
+ * is issue #21; "Iniciar com o Windows" (#18) and "Atualizar
+ * automaticamente" (#27) are stored preferences whose implementation lands
+ * with those issues.
+ */
+public final class SettingsWindow {
+
+    /** Values edited on screen, handed to the controller on save. */
+    public record EditedSettings(
+            boolean startWithSystem,
+            boolean autoUpdate,
+            QualityPreset qualityPreset,
+            boolean unattendedEnabled,
+            String unattendedPinHash,
+            int consentTimeoutSeconds,
+            int inactivityTimeoutSeconds) {
+    }
+
+    private final JFrame frame;
+    private final Theme.ToggleSwitch startWithSystemToggle;
+    private final Theme.ToggleSwitch autoUpdateToggle;
+    private final Theme.SegmentedControl qualityControl;
+    private final Theme.ToggleSwitch unattendedToggle;
+    private final JTextField consentTimeoutField;
+    private final JTextField inactivityTimeoutField;
+    private String pinHash;
+
+    public SettingsWindow(AgentSettings settings, Consumer<EditedSettings> onSave, Runnable onClose) {
+        frame = Theme.window("Configurações — Remote Agent", 460);
+        frame.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                frame.dispose();
+                onClose.run();
+            }
+        });
+
+        JPanel content = Theme.panel();
+        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+        content.setBorder(javax.swing.BorderFactory.createEmptyBorder(22, 22, 22, 22));
+
+        // --- Geral ---
+        content.add(left(Theme.section("Geral")));
+        content.add(Box.createVerticalStrut(12));
+        content.add(left(Theme.fieldLabel("Nome do computador")));
+        content.add(Box.createVerticalStrut(6));
+        JTextField nameField = Theme.textField(settings.computerName());
+        nameField.setEditable(false);
+        nameField.setForeground(Theme.MUTED);
+        content.add(stretch(nameField));
+        content.add(Box.createVerticalStrut(6));
+        content.add(left(Theme.muted("Para renomear, em breve pelo client (issue #21).")));
+
+        startWithSystemToggle = new Theme.ToggleSwitch(settings.startWithSystem());
+        content.add(optionRow("Iniciar com o Windows",
+                "Abre o agent sozinho ao ligar o PC", startWithSystemToggle));
+        autoUpdateToggle = new Theme.ToggleSwitch(settings.autoUpdate());
+        content.add(optionRow("Atualizar automaticamente",
+                "Baixa e instala novas versões do agent", autoUpdateToggle));
+
+        // --- Transmissão ---
+        content.add(Box.createVerticalStrut(20));
+        content.add(left(Theme.section("Transmissão")));
+        QualityPreset current = settings.qualityPreset();
+        qualityControl = new Theme.SegmentedControl(
+                new String[] {"Baixa", "Média", "Alta"}, current.ordinal());
+        content.add(optionRow("Qualidade da tela",
+                "Ajusta resolução e fluidez da transmissão", qualityControl));
+
+        // --- Segurança ---
+        content.add(Box.createVerticalStrut(20));
+        content.add(left(Theme.section("Segurança")));
+        unattendedToggle = new Theme.ToggleSwitch(settings.unattendedEnabled());
+        content.add(optionRow("Acesso sem aprovação (PIN)",
+                "Conecta sem pedir permissão, digitando o PIN no client", unattendedToggle));
+        pinHash = settings.unattendedPinHash();
+        JButton changePinButton = Theme.ghostButton("Alterar PIN");
+        changePinButton.addActionListener(e -> promptNewPin());
+        content.add(optionRow("PIN de acesso",
+                pinHash.isBlank() ? "Nenhum PIN definido" : "Usado no acesso sem aprovação",
+                changePinButton));
+
+        consentTimeoutField = Theme.textField(settings.consentTimeoutSeconds() + " segundos");
+        consentTimeoutField.setPreferredSize(new Dimension(120, consentTimeoutField.getPreferredSize().height));
+        content.add(optionRow("Tempo para aceitar conexão",
+                "Depois disso, o pedido é recusado", consentTimeoutField));
+        inactivityTimeoutField = Theme.textField((settings.inactivityTimeoutSeconds() / 60) + " minutos");
+        inactivityTimeoutField.setPreferredSize(new Dimension(120, inactivityTimeoutField.getPreferredSize().height));
+        content.add(optionRow("Encerrar sessão inativa",
+                "Sem uso, a sessão é encerrada", inactivityTimeoutField));
+
+        content.add(Box.createVerticalStrut(22));
+        JPanel buttons = Theme.panel();
+        buttons.setLayout(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        JButton cancelButton = Theme.ghostButton("Cancelar");
+        cancelButton.addActionListener(e -> {
+            frame.dispose();
+            onClose.run();
+        });
+        JButton saveButton = Theme.primaryButton("Salvar");
+        saveButton.addActionListener(e -> {
+            EditedSettings edited = collectEdited();
+            if (edited != null) {
+                frame.dispose();
+                onSave.accept(edited);
+            }
+        });
+        buttons.add(cancelButton);
+        buttons.add(saveButton);
+        buttons.setAlignmentX(Component.LEFT_ALIGNMENT);
+        buttons.setMaximumSize(new Dimension(Integer.MAX_VALUE, 44));
+        content.add(buttons);
+
+        frame.setContentPane(content);
+        Theme.fit(frame);
+    }
+
+    public void show() {
+        SwingUtilities.invokeLater(() -> frame.setVisible(true));
+    }
+
+    public void disposeWindow() {
+        SwingUtilities.invokeLater(frame::dispose);
+    }
+
+    private EditedSettings collectEdited() {
+        Integer consent = parseLeadingInt(consentTimeoutField.getText());
+        Integer inactivityMinutes = parseLeadingInt(inactivityTimeoutField.getText());
+        if (consent == null || consent < 5 || consent > 120) {
+            error("Tempo para aceitar conexão deve ser entre 5 e 120 segundos.");
+            return null;
+        }
+        if (inactivityMinutes == null || inactivityMinutes < 1 || inactivityMinutes > 1440) {
+            error("Encerrar sessão inativa deve ser entre 1 e 1440 minutos.");
+            return null;
+        }
+        if (unattendedToggle.isSelected() && pinHash.isBlank()) {
+            error("Defina um PIN antes de ligar o acesso sem aprovação.");
+            return null;
+        }
+        return new EditedSettings(
+                startWithSystemToggle.isSelected(),
+                autoUpdateToggle.isSelected(),
+                QualityPreset.values()[qualityControl.selectedIndex()],
+                unattendedToggle.isSelected(),
+                pinHash,
+                consent,
+                inactivityMinutes * 60);
+    }
+
+    private void promptNewPin() {
+        JPasswordField pinField = Theme.passwordField();
+        JPasswordField confirmField = Theme.passwordField();
+        JPanel panel = Theme.panel();
+        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+        panel.add(left(Theme.fieldLabel("Novo PIN (4 a 8 dígitos)")));
+        panel.add(Box.createVerticalStrut(6));
+        panel.add(stretch(pinField));
+        panel.add(Box.createVerticalStrut(12));
+        panel.add(left(Theme.fieldLabel("Repita o PIN")));
+        panel.add(Box.createVerticalStrut(6));
+        panel.add(stretch(confirmField));
+
+        JDialog dialog = new JDialog(frame, "Alterar PIN", true);
+        dialog.getContentPane().setBackground(Theme.BG);
+        JPanel wrapper = Theme.panel();
+        wrapper.setLayout(new BoxLayout(wrapper, BoxLayout.Y_AXIS));
+        wrapper.setBorder(javax.swing.BorderFactory.createEmptyBorder(20, 20, 20, 20));
+        wrapper.add(panel);
+        wrapper.add(Box.createVerticalStrut(18));
+        JPanel buttons = Theme.panel();
+        buttons.setLayout(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        JButton cancel = Theme.ghostButton("Cancelar");
+        cancel.addActionListener(e -> dialog.dispose());
+        JButton save = Theme.primaryButton("Salvar PIN");
+        save.addActionListener(e -> {
+            String pin = new String(pinField.getPassword());
+            String confirm = new String(confirmField.getPassword());
+            if (!pin.matches("\\d{4,8}")) {
+                error(dialog, "O PIN deve ter de 4 a 8 dígitos.");
+                return;
+            }
+            if (!pin.equals(confirm)) {
+                error(dialog, "Os PINs não conferem.");
+                return;
+            }
+            pinHash = SessionSecurityGuard.hashPin(pin);
+            dialog.dispose();
+        });
+        buttons.add(cancel);
+        buttons.add(save);
+        wrapper.add(buttons);
+        dialog.setContentPane(wrapper);
+        dialog.pack();
+        dialog.setLocationRelativeTo(frame);
+        dialog.setVisible(true);
+    }
+
+    private void error(String message) {
+        error(frame, message);
+    }
+
+    private void error(Component parent, String message) {
+        JOptionPane.showMessageDialog(parent, message, "Configurações", JOptionPane.WARNING_MESSAGE);
+    }
+
+    private JPanel optionRow(String title, String description, Component control) {
+        JPanel row = Theme.panel();
+        row.setLayout(new BorderLayout(14, 0));
+        row.setBorder(javax.swing.BorderFactory.createCompoundBorder(
+                javax.swing.BorderFactory.createMatteBorder(0, 0, 1, 0, new java.awt.Color(34, 42, 51)),
+                javax.swing.BorderFactory.createEmptyBorder(12, 0, 12, 0)));
+        JPanel lines = Theme.panel();
+        lines.setLayout(new BoxLayout(lines, BoxLayout.Y_AXIS));
+        JLabel titleLabel = Theme.label(title);
+        titleLabel.setFont(Theme.FONT_BOLD);
+        lines.add(titleLabel);
+        lines.add(Theme.muted(description));
+        row.add(lines, BorderLayout.CENTER);
+        row.add(control, BorderLayout.EAST);
+        row.setAlignmentX(Component.LEFT_ALIGNMENT);
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 68));
+        return row;
+    }
+
+    private static Integer parseLeadingInt(String text) {
+        if (text == null) {
+            return null;
+        }
+        String digits = text.trim().replaceAll("^(\\d+).*$", "$1");
+        try {
+            return Integer.parseInt(digits);
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static Component left(Component component) {
+        if (component instanceof javax.swing.JComponent jc) {
+            jc.setAlignmentX(Component.LEFT_ALIGNMENT);
+        }
+        return component;
+    }
+
+    private static Component stretch(javax.swing.JComponent component) {
+        component.setAlignmentX(Component.LEFT_ALIGNMENT);
+        component.setMaximumSize(new Dimension(Integer.MAX_VALUE, component.getPreferredSize().height));
+        return component;
+    }
+}
