@@ -50,8 +50,8 @@ public final class SettingsWindow {
     private final Theme.ToggleSwitch autoUpdateToggle;
     private final Theme.SegmentedControl qualityControl;
     private final Theme.ToggleSwitch unattendedToggle;
-    private final JTextField consentTimeoutField;
-    private final JTextField inactivityTimeoutField;
+    private final DurationField consentTimeoutField;
+    private final DurationField inactivityTimeoutField;
     private String pinHash;
 
     public SettingsWindow(AgentSettings settings, Consumer<EditedSettings> onSave, Runnable onClose) {
@@ -109,12 +109,10 @@ public final class SettingsWindow {
                 pinHash.isBlank() ? "Nenhum PIN definido" : "Usado no acesso sem aprovação",
                 changePinButton));
 
-        consentTimeoutField = Theme.textField(settings.consentTimeoutSeconds() + " segundos");
-        consentTimeoutField.setPreferredSize(new Dimension(120, consentTimeoutField.getPreferredSize().height));
+        consentTimeoutField = new DurationField(settings.consentTimeoutSeconds());
         content.add(optionRow("Tempo para aceitar conexão",
                 "Depois disso, o pedido é recusado", consentTimeoutField));
-        inactivityTimeoutField = Theme.textField((settings.inactivityTimeoutSeconds() / 60) + " minutos");
-        inactivityTimeoutField.setPreferredSize(new Dimension(120, inactivityTimeoutField.getPreferredSize().height));
+        inactivityTimeoutField = new DurationField(settings.inactivityTimeoutSeconds());
         content.add(optionRow("Encerrar sessão inativa",
                 "Sem uso, a sessão é encerrada", inactivityTimeoutField));
 
@@ -153,14 +151,14 @@ public final class SettingsWindow {
     }
 
     private EditedSettings collectEdited() {
-        Integer consent = parseLeadingInt(consentTimeoutField.getText());
-        Integer inactivityMinutes = parseLeadingInt(inactivityTimeoutField.getText());
+        Integer consent = consentTimeoutField.totalSeconds();
+        Integer inactivity = inactivityTimeoutField.totalSeconds();
         if (consent == null || consent < 5 || consent > 120) {
-            error("Tempo para aceitar conexão deve ser entre 5 e 120 segundos.");
+            error("Tempo para aceitar conexão deve ser entre 5 segundos e 2 minutos.");
             return null;
         }
-        if (inactivityMinutes == null || inactivityMinutes < 1 || inactivityMinutes > 1440) {
-            error("Encerrar sessão inativa deve ser entre 1 e 1440 minutos.");
+        if (inactivity == null || inactivity < 60 || inactivity > 86400) {
+            error("Encerrar sessão inativa deve ser entre 1 minuto e 24 horas.");
             return null;
         }
         if (unattendedToggle.isSelected() && pinHash.isBlank()) {
@@ -174,7 +172,7 @@ public final class SettingsWindow {
                 unattendedToggle.isSelected(),
                 pinHash,
                 consent,
-                inactivityMinutes * 60);
+                inactivity);
     }
 
     private void promptNewPin() {
@@ -252,15 +250,53 @@ public final class SettingsWindow {
         return row;
     }
 
-    private static Integer parseLeadingInt(String text) {
-        if (text == null) {
-            return null;
+    /**
+     * Number + unit selector (segundos / minutos / horas), so the user
+     * never types the unit. Shows the current value in the largest unit
+     * that divides it evenly.
+     */
+    private static final class DurationField extends JPanel {
+        private static final String[] UNITS = {"segundos", "minutos", "horas"};
+        private static final int[] FACTORS = {1, 60, 3600};
+
+        private final JTextField numberField;
+        private final javax.swing.JComboBox<String> unitBox;
+
+        DurationField(int totalSeconds) {
+            setLayout(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+            setBackground(Theme.BG);
+            int unit = 0;
+            int value = totalSeconds;
+            for (int i = FACTORS.length - 1; i > 0; i--) {
+                if (totalSeconds >= FACTORS[i] && totalSeconds % FACTORS[i] == 0) {
+                    unit = i;
+                    value = totalSeconds / FACTORS[i];
+                    break;
+                }
+            }
+            numberField = Theme.textField(String.valueOf(value));
+            numberField.setPreferredSize(new Dimension(64, numberField.getPreferredSize().height));
+            numberField.setHorizontalAlignment(JTextField.RIGHT);
+            unitBox = new javax.swing.JComboBox<>(UNITS);
+            unitBox.setSelectedIndex(unit);
+            unitBox.setFont(Theme.FONT);
+            unitBox.setBackground(Theme.SURFACE);
+            unitBox.setForeground(Theme.TEXT);
+            add(numberField);
+            add(unitBox);
         }
-        String digits = text.trim().replaceAll("^(\\d+).*$", "$1");
-        try {
-            return Integer.parseInt(digits);
-        } catch (NumberFormatException e) {
-            return null;
+
+        /** Total in seconds, or null when the number is not a positive integer. */
+        Integer totalSeconds() {
+            try {
+                int value = Integer.parseInt(numberField.getText().trim());
+                if (value <= 0) {
+                    return null;
+                }
+                return value * FACTORS[unitBox.getSelectedIndex()];
+            } catch (NumberFormatException e) {
+                return null;
+            }
         }
     }
 

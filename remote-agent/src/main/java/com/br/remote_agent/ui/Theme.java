@@ -62,7 +62,13 @@ public final class Theme {
      * standard Swing components are square and the Windows look-and-feel
      * overrides button colors.
      */
-    public static void install() {
+    private static boolean installed;
+
+    public static synchronized void install() {
+        if (installed) {
+            return;
+        }
+        installed = true;
         com.formdev.flatlaf.FlatDarkLaf.setup();
         javax.swing.JFrame.setDefaultLookAndFeelDecorated(true);
         javax.swing.JDialog.setDefaultLookAndFeelDecorated(true);
@@ -99,10 +105,7 @@ public final class Theme {
     /** Packs height to content, forces the design width, centers on screen. */
     public static void fit(JFrame frame) {
         frame.pack();
-        Object width = frame.getRootPane().getClientProperty("agent.window.width");
-        if (width instanceof Integer w) {
-            frame.setSize(w, frame.getHeight());
-        }
+        applyDesignWidth(frame);
         frame.setLocationRelativeTo(null);
     }
 
@@ -110,11 +113,18 @@ public final class Theme {
     public static void refit(JFrame frame) {
         java.awt.Point location = frame.getLocation();
         frame.pack();
+        applyDesignWidth(frame);
+        frame.setLocation(location);
+    }
+
+    // The design width is the content width; window decorations (borders)
+    // come on top, otherwise labels get clipped at the right edge.
+    private static void applyDesignWidth(JFrame frame) {
         Object width = frame.getRootPane().getClientProperty("agent.window.width");
         if (width instanceof Integer w) {
-            frame.setSize(w, frame.getHeight());
+            java.awt.Insets insets = frame.getInsets();
+            frame.setSize(w + insets.left + insets.right, frame.getHeight());
         }
-        frame.setLocation(location);
     }
 
     public static JPanel panel() {
@@ -203,6 +213,74 @@ public final class Theme {
 
     public static JButton dangerButton(String text) {
         return button(text, DANGER, Color.WHITE);
+    }
+
+    public static JButton acceptButton(String text) {
+        return button(text, new Color(34, 150, 96), Color.WHITE);
+    }
+
+    /** Round avatar with the requester's initial, as in the approved layout. */
+    public static JPanel avatarCircle(String name) {
+        String initial = (name != null && !name.isBlank())
+                ? name.trim().substring(0, 1).toUpperCase() : "?";
+        JPanel panel = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                        RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(ACCENT_DARK);
+                g2.fillOval(0, 0, getWidth(), getHeight());
+                g2.setColor(Color.WHITE);
+                g2.setFont(new Font(fontFamily(), Font.BOLD, 18));
+                java.awt.FontMetrics fm = g2.getFontMetrics();
+                g2.drawString(initial,
+                        (getWidth() - fm.stringWidth(initial)) / 2,
+                        (getHeight() + fm.getAscent() - fm.getDescent()) / 2);
+                g2.dispose();
+            }
+        };
+        panel.setPreferredSize(new Dimension(44, 44));
+        panel.setOpaque(false);
+        return panel;
+    }
+
+    /** Blue rounded mark with a drawn file icon (receive-file dialog). */
+    public static JPanel fileMark() {
+        JPanel panel = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                        RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(ACCENT_DARK);
+                g2.fillRoundRect(0, 0, getWidth(), getHeight(), 12, 12);
+                g2.setColor(Color.WHITE);
+                g2.setStroke(new java.awt.BasicStroke(2f));
+                int cx = getWidth() / 2;
+                int cy = getHeight() / 2;
+                g2.drawRoundRect(cx - 8, cy - 11, 16, 22, 3, 3);
+                g2.drawLine(cx - 4, cy - 4, cx + 4, cy - 4);
+                g2.drawLine(cx - 4, cy + 1, cx + 4, cy + 1);
+                g2.drawLine(cx - 4, cy + 6, cx + 1, cy + 6);
+                g2.dispose();
+            }
+        };
+        panel.setPreferredSize(new Dimension(44, 44));
+        panel.setOpaque(false);
+        return panel;
+    }
+
+    /** Thin countdown bar (consent dialogs), yellow as in the layout. */
+    public static javax.swing.JProgressBar countdownBar(int totalSeconds) {
+        javax.swing.JProgressBar bar = new javax.swing.JProgressBar(0, Math.max(1, totalSeconds));
+        bar.setValue(Math.max(1, totalSeconds));
+        bar.setForeground(WARN);
+        bar.setBackground(SURFACE_2);
+        bar.setBorderPainted(false);
+        bar.setStringPainted(false);
+        bar.setPreferredSize(new Dimension(280, 6));
+        return bar;
     }
 
     public static JButton googleButton() {

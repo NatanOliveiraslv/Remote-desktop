@@ -1,14 +1,10 @@
 package com.br.remote_agent.ui;
 
 import java.awt.BorderLayout;
-import java.awt.Color;
+import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
-import java.awt.Font;
 import java.awt.GraphicsEnvironment;
-import java.awt.GridBagConstraints;
-import java.awt.GridBagLayout;
-import java.awt.Insets;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.util.concurrent.CompletableFuture;
@@ -16,26 +12,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import javax.swing.BorderFactory;
+import javax.swing.Box;
+import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
-import javax.swing.SwingConstants;
+import javax.swing.JProgressBar;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 
 /**
- * Specific consent prompt displayed on the remote PC when a client requests to send a file.
+ * Specific consent prompt displayed on the remote PC when a client requests
+ * to send a file. Visual follows the approved layout v2: file icon,
+ * Arquivo/Tamanho/Salvar em rows, countdown bar, Recusar / Aceitar e baixar.
  */
 public final class FileTransferConsentDialog {
-
-    private static final Color BG = new Color(18, 22, 27);
-    private static final Color SURFACE = new Color(28, 34, 42);
-    private static final Color BORDER = new Color(54, 64, 77);
-    private static final Color TEXT = new Color(236, 240, 244);
-    private static final Color MUTED = new Color(154, 166, 178);
-    private static final Color ACCEPT_BG = new Color(34, 150, 96);
-    private static final Color REJECT_BG = new Color(185, 58, 58);
 
     private FileTransferConsentDialog() {
     }
@@ -67,8 +59,10 @@ public final class FileTransferConsentDialog {
             int timeoutSeconds,
             CompletableFuture<Boolean> future) {
 
+        Theme.install();
         AtomicBoolean resolved = new AtomicBoolean(false);
-        AtomicInteger remaining = new AtomicInteger(Math.max(5, timeoutSeconds));
+        int total = Math.max(5, timeoutSeconds);
+        AtomicInteger remaining = new AtomicInteger(total);
 
         JFrame frame = new JFrame("Receber Arquivo");
         frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
@@ -76,78 +70,58 @@ public final class FileTransferConsentDialog {
         frame.setResizable(false);
         frame.setType(JFrame.Type.UTILITY);
 
-        JPanel root = new JPanel(new BorderLayout(14, 14));
-        root.setBackground(BG);
-        root.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(BORDER, 1),
-                BorderFactory.createEmptyBorder(18, 20, 18, 20)));
+        JPanel content = Theme.panel();
+        content.setLayout(new BoxLayout(content, BoxLayout.Y_AXIS));
+        content.setBorder(BorderFactory.createEmptyBorder(22, 22, 22, 22));
 
-        JLabel title = new JLabel("Solicitação de Envio de Arquivo");
-        title.setForeground(TEXT);
-        title.setFont(new Font("SansSerif", Font.BOLD, 16));
+        JPanel header = Theme.panel();
+        header.setLayout(new FlowLayout(FlowLayout.LEFT, 12, 0));
+        JPanel titles = Theme.panel();
+        titles.setLayout(new BoxLayout(titles, BoxLayout.Y_AXIS));
+        titles.add(Theme.title("Receber arquivo?"));
+        titles.add(Theme.muted("Um arquivo foi enviado para este computador"));
+        header.add(Theme.fileMark());
+        header.add(titles);
+        header.setAlignmentX(Component.LEFT_ALIGNMENT);
+        content.add(header);
+        content.add(Box.createVerticalStrut(18));
 
-        JPanel infoCard = new JPanel(new GridBagLayout());
-        infoCard.setBackground(SURFACE);
-        infoCard.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(BORDER, 1),
-                BorderFactory.createEmptyBorder(12, 14, 12, 14)));
-
-        GridBagConstraints gbc = new GridBagConstraints();
-        gbc.gridx = 0;
-        gbc.gridy = 0;
-        gbc.anchor = GridBagConstraints.WEST;
-        gbc.insets = new Insets(2, 0, 2, 0);
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-        gbc.weightx = 1.0;
-
-        JLabel fileLabel = new JLabel("Arquivo: " + fileName);
-        fileLabel.setForeground(TEXT);
-        fileLabel.setFont(new Font("SansSerif", Font.BOLD, 14));
-        infoCard.add(fileLabel, gbc);
-
-        gbc.gridy++;
-        JLabel sizeLabel = new JLabel("Tamanho: " + formatBytes(fileSizeBytes));
-        sizeLabel.setForeground(MUTED);
-        sizeLabel.setFont(new Font("SansSerif", Font.PLAIN, 13));
-        infoCard.add(sizeLabel, gbc);
-
-        gbc.gridy++;
-        JLabel destLabel = new JLabel("Destino: " + destinationFolder);
-        destLabel.setForeground(MUTED);
-        destLabel.setFont(new Font("SansSerif", Font.PLAIN, 12));
-        infoCard.add(destLabel, gbc);
-
+        content.add(infoRow("Arquivo", fileName));
+        content.add(infoRow("Tamanho", formatBytes(fileSizeBytes)));
+        content.add(infoRow("Salvar em", destinationFolder));
         if (sha256 != null && !sha256.isBlank()) {
-            gbc.gridy++;
-            String shortHash = sha256.length() > 16 ? sha256.substring(0, 16) + "..." : sha256;
-            JLabel hashLabel = new JLabel("SHA-256: " + shortHash);
-            hashLabel.setForeground(MUTED);
-            hashLabel.setFont(new Font("Monospaced", Font.PLAIN, 11));
-            infoCard.add(hashLabel, gbc);
+            String shortHash = sha256.length() > 16 ? sha256.substring(0, 16) + "…" : sha256;
+            JLabel hash = Theme.muted("Verificação SHA-256: " + shortHash);
+            hash.setAlignmentX(Component.LEFT_ALIGNMENT);
+            content.add(Box.createVerticalStrut(8));
+            content.add(hash);
         }
+        content.add(Box.createVerticalStrut(18));
 
-        gbc.gridy++;
-        JLabel timerLabel = new JLabel("Tempo restante: " + remaining.get() + "s", SwingConstants.LEFT);
-        timerLabel.setForeground(new Color(90, 169, 255));
-        timerLabel.setFont(new Font("SansSerif", Font.BOLD, 13));
-        gbc.insets = new Insets(8, 0, 0, 0);
-        infoCard.add(timerLabel, gbc);
+        JProgressBar countdownBar = Theme.countdownBar(total);
+        countdownBar.setAlignmentX(Component.LEFT_ALIGNMENT);
+        countdownBar.setMaximumSize(new Dimension(Integer.MAX_VALUE, 6));
+        content.add(countdownBar);
+        content.add(Box.createVerticalStrut(8));
+        JLabel timerLabel = Theme.muted("Recusa automática em " + remaining.get() + "s");
+        timerLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        content.add(timerLabel);
+        content.add(Box.createVerticalStrut(18));
 
-        JButton acceptBtn = createButton("Aceitar", ACCEPT_BG);
-        JButton rejectBtn = createButton("Recusar", REJECT_BG);
-
-        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 0));
-        buttons.setBackground(BG);
+        JButton rejectBtn = Theme.ghostButton("Recusar");
+        JButton acceptBtn = Theme.acceptButton("Aceitar e baixar");
+        JPanel buttons = Theme.panel();
+        buttons.setLayout(new java.awt.GridLayout(1, 2, 10, 0));
         buttons.add(rejectBtn);
         buttons.add(acceptBtn);
+        buttons.setAlignmentX(Component.LEFT_ALIGNMENT);
+        buttons.setMaximumSize(new Dimension(Integer.MAX_VALUE, 44));
+        content.add(buttons);
 
-        root.add(title, BorderLayout.NORTH);
-        root.add(infoCard, BorderLayout.CENTER);
-        root.add(buttons, BorderLayout.SOUTH);
-
-        frame.setContentPane(root);
-        frame.setPreferredSize(new Dimension(450, 260));
+        frame.setContentPane(content);
         frame.pack();
+        java.awt.Insets insets = frame.getInsets();
+        frame.setSize(420 + insets.left + insets.right, frame.getHeight());
         frame.setLocationRelativeTo(null);
 
         Timer countdown = new Timer(1000, null);
@@ -164,7 +138,8 @@ public final class FileTransferConsentDialog {
             if (next <= 0) {
                 finishReject.run();
             } else {
-                timerLabel.setText("Tempo restante: " + next + "s");
+                timerLabel.setText("Recusa automática em " + next + "s");
+                countdownBar.setValue(next);
             }
         });
 
@@ -191,16 +166,19 @@ public final class FileTransferConsentDialog {
         frame.requestFocus();
     }
 
-    private static JButton createButton(String text, Color background) {
-        JButton button = new JButton(text);
-        button.setBackground(background);
-        button.setForeground(Color.WHITE);
-        button.setFocusPainted(false);
-        button.setBorderPainted(false);
-        button.setOpaque(true);
-        button.setFont(new Font("SansSerif", Font.BOLD, 13));
-        button.setPreferredSize(new Dimension(110, 36));
-        return button;
+    private static JPanel infoRow(String label, String value) {
+        JPanel row = Theme.panel();
+        row.setLayout(new BorderLayout(14, 0));
+        row.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, new java.awt.Color(34, 42, 51)),
+                BorderFactory.createEmptyBorder(10, 0, 10, 0)));
+        row.add(Theme.muted(label), BorderLayout.WEST);
+        JLabel valueLabel = Theme.label(value != null ? value : "—");
+        valueLabel.setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
+        row.add(valueLabel, BorderLayout.EAST);
+        row.setAlignmentX(Component.LEFT_ALIGNMENT);
+        row.setMaximumSize(new Dimension(Integer.MAX_VALUE, 40));
+        return row;
     }
 
     public static String formatBytes(long bytes) {

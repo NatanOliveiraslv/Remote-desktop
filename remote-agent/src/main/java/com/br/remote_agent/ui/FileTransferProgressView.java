@@ -55,26 +55,25 @@ public final class FileTransferProgressView extends JPanel {
                 BorderFactory.createEmptyBorder(8, 10, 8, 10)));
 
         titleLabel.setForeground(TEXT);
-        titleLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+        titleLabel.setFont(Theme.FONT_BOLD);
         bytesLabel.setForeground(MUTED);
-        bytesLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        bytesLabel.setFont(Theme.FONT_SMALL);
         statusLabel.setForeground(MUTED);
-        statusLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        statusLabel.setFont(Theme.FONT_SMALL);
 
         progressBar.setStringPainted(true);
         progressBar.setForeground(ACCENT);
         progressBar.setBackground(SURFACE);
         progressBar.setBorderPainted(false);
         progressBar.setPreferredSize(new Dimension(280, 14));
-        progressBar.setFont(new Font("SansSerif", Font.BOLD, 10));
+        progressBar.setFont(Theme.FONT_SMALL);
 
         cancelButton.setBackground(CANCEL_BG);
         cancelButton.setForeground(Color.WHITE);
         cancelButton.setFocusPainted(false);
-        cancelButton.setBorderPainted(false);
         cancelButton.setOpaque(true);
-        cancelButton.setFont(new Font("SansSerif", Font.BOLD, 11));
-        cancelButton.setPreferredSize(new Dimension(84, 24));
+        cancelButton.setFont(Theme.FONT_SMALL);
+        cancelButton.putClientProperty("FlatLaf.style", "margin: 2,10,2,10");
         cancelButton.addActionListener(e -> {
             UUID id = activeTransferId;
             Consumer<UUID> handler = onCancel;
