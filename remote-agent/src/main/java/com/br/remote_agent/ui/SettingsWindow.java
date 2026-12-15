@@ -103,6 +103,16 @@ public final class SettingsWindow {
         content.add(optionRow("Acesso sem aprovação (PIN)",
                 "Conecta sem pedir permissão, digitando o PIN no client", unattendedToggle));
         pinHash = settings.unattendedPinHash();
+        // Unattended access without a PIN would let anyone connect: turning
+        // it on with no PIN defined forces defining one right away, and
+        // cancelling turns the option back off.
+        unattendedToggle.addChangeListener(e -> {
+            if (unattendedToggle.isSelected() && pinHash.isBlank()) {
+                if (!promptNewPin()) {
+                    unattendedToggle.setSelected(false);
+                }
+            }
+        });
         JButton changePinButton = Theme.ghostButton("Alterar PIN");
         changePinButton.addActionListener(e -> promptNewPin());
         content.add(optionRow("PIN de acesso",
@@ -175,28 +185,32 @@ public final class SettingsWindow {
                 inactivity);
     }
 
-    private void promptNewPin() {
+    /** Returns true when a PIN was defined. */
+    private boolean promptNewPin() {
         JPasswordField pinField = Theme.passwordField();
         JPasswordField confirmField = Theme.passwordField();
-        JPanel panel = Theme.panel();
-        panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
-        panel.add(left(Theme.fieldLabel("Novo PIN (4 a 8 dígitos)")));
-        panel.add(Box.createVerticalStrut(6));
-        panel.add(stretch(pinField));
-        panel.add(Box.createVerticalStrut(12));
-        panel.add(left(Theme.fieldLabel("Repita o PIN")));
-        panel.add(Box.createVerticalStrut(6));
-        panel.add(stretch(confirmField));
 
         JDialog dialog = new JDialog(frame, "Alterar PIN", true);
         dialog.getContentPane().setBackground(Theme.BG);
+        dialog.setResizable(false);
+
         JPanel wrapper = Theme.panel();
         wrapper.setLayout(new BoxLayout(wrapper, BoxLayout.Y_AXIS));
         wrapper.setBorder(javax.swing.BorderFactory.createEmptyBorder(20, 20, 20, 20));
-        wrapper.add(panel);
+        wrapper.setPreferredSize(new Dimension(340, wrapper.getPreferredSize().height));
+
+        wrapper.add(left(Theme.fieldLabel("Novo PIN (4 a 8 dígitos)")));
+        wrapper.add(Box.createVerticalStrut(6));
+        wrapper.add(stretch(pinField));
+        wrapper.add(Box.createVerticalStrut(12));
+        wrapper.add(left(Theme.fieldLabel("Repita o PIN")));
+        wrapper.add(Box.createVerticalStrut(6));
+        wrapper.add(stretch(confirmField));
         wrapper.add(Box.createVerticalStrut(18));
+
+        boolean[] defined = {false};
         JPanel buttons = Theme.panel();
-        buttons.setLayout(new FlowLayout(FlowLayout.RIGHT, 10, 0));
+        buttons.setLayout(new java.awt.GridLayout(1, 2, 10, 0));
         JButton cancel = Theme.ghostButton("Cancelar");
         cancel.addActionListener(e -> dialog.dispose());
         JButton save = Theme.primaryButton("Salvar PIN");
@@ -212,15 +226,20 @@ public final class SettingsWindow {
                 return;
             }
             pinHash = SessionSecurityGuard.hashPin(pin);
+            defined[0] = true;
             dialog.dispose();
         });
         buttons.add(cancel);
         buttons.add(save);
+        buttons.setAlignmentX(Component.LEFT_ALIGNMENT);
+        buttons.setMaximumSize(new Dimension(Integer.MAX_VALUE, 44));
         wrapper.add(buttons);
+
         dialog.setContentPane(wrapper);
         dialog.pack();
         dialog.setLocationRelativeTo(frame);
         dialog.setVisible(true);
+        return defined[0];
     }
 
     private void error(String message) {
