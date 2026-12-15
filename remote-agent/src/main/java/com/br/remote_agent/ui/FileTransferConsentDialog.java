@@ -25,7 +25,7 @@ import javax.swing.Timer;
 /**
  * Specific consent prompt displayed on the remote PC when a client requests
  * to send a file. Visual follows the approved layout v2: file icon,
- * Arquivo/Tamanho/Salvar em rows, countdown bar, Recusar / Aceitar e baixar.
+ * Arquivo/Tamanho/Salvar em rows, Recusar / Aceitar e baixar. The acceptance timeout is only shown in Settings, not here.
  */
 public final class FileTransferConsentDialog {
 
@@ -98,15 +98,6 @@ public final class FileTransferConsentDialog {
         }
         content.add(Box.createVerticalStrut(18));
 
-        JProgressBar countdownBar = Theme.countdownBar(total);
-        countdownBar.setAlignmentX(Component.LEFT_ALIGNMENT);
-        countdownBar.setMaximumSize(new Dimension(Integer.MAX_VALUE, 6));
-        content.add(countdownBar);
-        content.add(Box.createVerticalStrut(8));
-        JLabel timerLabel = Theme.muted("Recusa automática em " + remaining.get() + "s");
-        timerLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        content.add(timerLabel);
-        content.add(Box.createVerticalStrut(18));
 
         JButton rejectBtn = Theme.ghostButton("Recusar");
         JButton acceptBtn = Theme.acceptButton("Aceitar e baixar");
@@ -137,9 +128,6 @@ public final class FileTransferConsentDialog {
             int next = remaining.decrementAndGet();
             if (next <= 0) {
                 finishReject.run();
-            } else {
-                timerLabel.setText("Recusa automática em " + next + "s");
-                countdownBar.setValue(next);
             }
         });
 

@@ -26,7 +26,7 @@ import javax.swing.Timer;
 /**
  * Always-on-top consent prompt displayed on the remote host when a client
  * requests access. Visual follows the approved layout v2: avatar with the
- * requester's initial, countdown bar, Recusar / Aceitar.
+ * requester's initial, Recusar / Aceitar. The acceptance timeout is only shown in Settings, not here.
  */
 public final class ConsentDialog {
 
@@ -92,15 +92,6 @@ public final class ConsentDialog {
         content.add(header);
         content.add(Box.createVerticalStrut(18));
 
-        JProgressBar countdownBar = Theme.countdownBar(total);
-        countdownBar.setAlignmentX(Component.LEFT_ALIGNMENT);
-        countdownBar.setMaximumSize(new Dimension(Integer.MAX_VALUE, 6));
-        content.add(countdownBar);
-        content.add(Box.createVerticalStrut(8));
-        JLabel timerLabel = Theme.muted("Recusa automática em " + remaining.get() + "s");
-        timerLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
-        content.add(timerLabel);
-        content.add(Box.createVerticalStrut(18));
 
         JButton rejectBtn = Theme.ghostButton("Recusar");
         JButton acceptBtn = Theme.acceptButton("Aceitar");
@@ -131,9 +122,6 @@ public final class ConsentDialog {
             int next = remaining.decrementAndGet();
             if (next <= 0) {
                 finishReject.run();
-            } else {
-                timerLabel.setText("Recusa automática em " + next + "s");
-                countdownBar.setValue(next);
             }
         });
 
