@@ -57,7 +57,7 @@ public final class LoginWindow {
         titles.setLayout(new BoxLayout(titles, BoxLayout.Y_AXIS));
         titles.add(Theme.title("Remote Agent"));
         titles.add(Theme.muted("Entre para cadastrar este computador"));
-        header.add(Theme.logoMark("🖥"));
+        header.add(Theme.logoMark(Theme.LogoKind.MONITOR));
         header.add(titles);
         header.setAlignmentX(Component.LEFT_ALIGNMENT);
         content.add(header);

@@ -74,7 +74,7 @@ public final class MainWindow {
         titles.setLayout(new BoxLayout(titles, BoxLayout.Y_AXIS));
         titles.add(computerNameLabel);
         titles.add(accountLabel);
-        header.add(Theme.logoMark("💻"));
+        header.add(Theme.logoMark(Theme.LogoKind.COMPUTER));
         header.add(titles);
         header.setAlignmentX(Component.LEFT_ALIGNMENT);
         content.add(header);

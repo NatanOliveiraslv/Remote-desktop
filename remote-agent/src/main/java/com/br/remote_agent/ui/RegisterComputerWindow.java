@@ -56,7 +56,7 @@ public final class RegisterComputerWindow {
         titles.setLayout(new BoxLayout(titles, BoxLayout.Y_AXIS));
         titles.add(Theme.title("Cadastrar computador"));
         titles.add(Theme.muted("Conta: " + accountEmail));
-        header.add(Theme.logoMark("💻"));
+        header.add(Theme.logoMark(Theme.LogoKind.COMPUTER));
         header.add(titles);
         header.setAlignmentX(Component.LEFT_ALIGNMENT);
         content.add(header);

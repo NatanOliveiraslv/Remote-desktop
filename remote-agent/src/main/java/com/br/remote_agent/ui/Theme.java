@@ -17,8 +17,6 @@ import javax.swing.JPanel;
 import javax.swing.JPasswordField;
 import javax.swing.JTextField;
 import javax.swing.JToggleButton;
-import javax.swing.SwingConstants;
-import javax.swing.border.Border;
 
 /**
  * Shared dark theme for the Agent windows — same palette the session overlay
@@ -38,13 +36,55 @@ public final class Theme {
     public static final Color DANGER = new Color(195, 55, 55);
     public static final Color WARN = new Color(245, 184, 76);
 
-    public static final Font FONT = new Font("SansSerif", Font.PLAIN, 13);
-    public static final Font FONT_BOLD = new Font("SansSerif", Font.BOLD, 13);
-    public static final Font FONT_TITLE = new Font("SansSerif", Font.BOLD, 17);
-    public static final Font FONT_SMALL = new Font("SansSerif", Font.PLAIN, 12);
-    public static final Font FONT_SECTION = new Font("SansSerif", Font.BOLD, 11);
+    public static final Font FONT = new Font(fontFamily(), Font.PLAIN, 13);
+    public static final Font FONT_BOLD = new Font(fontFamily(), Font.BOLD, 13);
+    public static final Font FONT_TITLE = new Font(fontFamily(), Font.BOLD, 17);
+    public static final Font FONT_SMALL = new Font(fontFamily(), Font.PLAIN, 12);
+    public static final Font FONT_SECTION = new Font(fontFamily(), Font.BOLD, 11);
 
     private Theme() {
+    }
+
+    private static String fontFamily() {
+        for (String family : java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment()
+                .getAvailableFontFamilyNames()) {
+            if ("Segoe UI".equals(family)) {
+                return "Segoe UI";
+            }
+        }
+        return "SansSerif";
+    }
+
+    /**
+     * Installs FlatLaf (dark) tuned to the approved layout: rounded corners,
+     * the palette above, dark title bar. Must run before any window is
+     * created. This is what makes the Swing UI match the HTML mockup —
+     * standard Swing components are square and the Windows look-and-feel
+     * overrides button colors.
+     */
+    public static void install() {
+        com.formdev.flatlaf.FlatDarkLaf.setup();
+        javax.swing.JFrame.setDefaultLookAndFeelDecorated(true);
+        javax.swing.JDialog.setDefaultLookAndFeelDecorated(true);
+        com.formdev.flatlaf.FlatLaf.setGlobalExtraDefaults(
+                java.util.Map.of("@accentColor", "#5AA9FF"));
+        javax.swing.UIManager.put("defaultFont", FONT);
+        javax.swing.UIManager.put("Component.arc", 10);
+        javax.swing.UIManager.put("Button.arc", 10);
+        javax.swing.UIManager.put("TextComponent.arc", 10);
+        javax.swing.UIManager.put("Panel.arc", 12);
+        javax.swing.UIManager.put("Component.focusWidth", 1);
+        javax.swing.UIManager.put("Component.innerFocusWidth", 0);
+        javax.swing.UIManager.put("Panel.background", BG);
+        javax.swing.UIManager.put("Label.foreground", TEXT);
+        javax.swing.UIManager.put("TextField.background", SURFACE);
+        javax.swing.UIManager.put("TextField.foreground", TEXT);
+        javax.swing.UIManager.put("PasswordField.background", SURFACE);
+        javax.swing.UIManager.put("PasswordField.foreground", TEXT);
+        javax.swing.UIManager.put("TitlePane.background", SURFACE);
+        javax.swing.UIManager.put("TitlePane.foreground", TEXT);
+        javax.swing.UIManager.put("TitlePane.inactiveBackground", SURFACE);
+        javax.swing.UIManager.put("TitlePane.inactiveForeground", MUTED);
     }
 
     public static JFrame window(String title, int width) {
@@ -149,56 +189,74 @@ public final class Theme {
         field.setForeground(TEXT);
         field.setCaretColor(TEXT);
         field.setFont(FONT);
-        field.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createLineBorder(BORDER, 1),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)));
+        // FlatLaf paints the rounded border; only padding is set here.
+        field.putClientProperty("FlatLaf.style", "margin: 4,6,4,6");
     }
 
     public static JButton primaryButton(String text) {
-        return button(text, ACCENT_DARK, Color.WHITE, null);
+        return button(text, ACCENT_DARK, Color.WHITE);
     }
 
     public static JButton ghostButton(String text) {
-        return button(text, BG, TEXT, BorderFactory.createLineBorder(BORDER, 1));
+        return button(text, SURFACE, TEXT);
     }
 
     public static JButton dangerButton(String text) {
-        return button(text, DANGER, Color.WHITE, null);
+        return button(text, DANGER, Color.WHITE);
     }
 
     public static JButton googleButton() {
-        JButton button = button("Entrar com Google", Color.WHITE, new Color(31, 31, 31), null);
+        JButton button = button("Entrar com Google", Color.WHITE, new Color(31, 31, 31));
         button.setIcon(new GoogleIcon(18));
         button.setIconTextGap(10);
         return button;
     }
 
-    private static JButton button(String text, Color bg, Color fg, Border border) {
+    private static JButton button(String text, Color bg, Color fg) {
         JButton button = new JButton(text);
         button.setBackground(bg);
         button.setForeground(fg);
         button.setFont(FONT_BOLD);
         button.setFocusPainted(false);
         button.setOpaque(true);
-        button.setBorder(border != null ? border : BorderFactory.createEmptyBorder(10, 14, 10, 14));
-        if (border != null) {
-            button.setBorder(BorderFactory.createCompoundBorder(border,
-                    BorderFactory.createEmptyBorder(9, 14, 9, 14)));
-        }
+        button.putClientProperty("FlatLaf.style", "margin: 6,14,6,14");
         button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
         return button;
     }
 
-    /** Blue rounded logo mark with a glyph, as in the approved layout. */
-    public static JLabel logoMark(String glyph) {
-        JLabel label = new JLabel(glyph, SwingConstants.CENTER);
-        label.setFont(new Font("SansSerif", Font.PLAIN, 22));
-        label.setOpaque(true);
-        label.setBackground(ACCENT_DARK);
-        label.setForeground(Color.WHITE);
-        label.setPreferredSize(new Dimension(44, 44));
-        label.setBorder(BorderFactory.createLineBorder(ACCENT_DARK, 1));
-        return label;
+    public enum LogoKind {
+        MONITOR, COMPUTER
+    }
+
+    /** Blue rounded logo mark with a drawn icon, as in the approved layout. */
+    public static JPanel logoMark(LogoKind kind) {
+        JPanel panel = new JPanel() {
+            @Override
+            protected void paintComponent(Graphics g) {
+                Graphics2D g2 = (Graphics2D) g.create();
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING,
+                        RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setColor(ACCENT_DARK);
+                g2.fillRoundRect(0, 0, getWidth(), getHeight(), 12, 12);
+                g2.setColor(Color.WHITE);
+                g2.setStroke(new java.awt.BasicStroke(2f));
+                int cx = getWidth() / 2;
+                int cy = getHeight() / 2;
+                if (kind == LogoKind.MONITOR) {
+                    g2.drawRoundRect(cx - 11, cy - 9, 22, 15, 3, 3);
+                    g2.drawLine(cx, cy + 6, cx, cy + 10);
+                    g2.drawLine(cx - 6, cy + 11, cx + 6, cy + 11);
+                } else {
+                    g2.drawRoundRect(cx - 7, cy - 11, 14, 22, 3, 3);
+                    g2.fillOval(cx - 2, cy + 5, 4, 4);
+                    g2.drawLine(cx - 7, cy - 4, cx + 7, cy - 4);
+                }
+                g2.dispose();
+            }
+        };
+        panel.setPreferredSize(new Dimension(44, 44));
+        panel.setOpaque(false);
+        return panel;
     }
 
     /** iOS-style on/off switch used by the settings and main window. */
@@ -252,6 +310,7 @@ public final class Theme {
                 button.setBorderPainted(false);
                 button.setOpaque(true);
                 button.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                button.putClientProperty("FlatLaf.style", "arc: 0; margin: 4,10,4,10");
                 final int index = i;
                 button.addActionListener(e -> select(index, true));
                 buttons[i] = button;

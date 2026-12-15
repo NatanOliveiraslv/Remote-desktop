@@ -9,7 +9,6 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 
 import javax.swing.SwingUtilities;
-import javax.swing.UIManager;
 
 import com.br.remote_agent.app.AgentController;
 import com.br.remote_agent.config.AgentConfig;
@@ -47,11 +46,7 @@ public final class AgentApplication {
     }
 
     private static void runWithUi(String[] args, AgentConfig config, Path credentialsPath) {
-        try {
-            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-        } catch (Exception ignored) {
-            // default look and feel is fine
-        }
+        com.br.remote_agent.ui.Theme.install();
         AgentSettings settings = AgentSettings.load(Path.of(AgentConfig.DEFAULT_CONFIG_FILE));
         AgentCredentials existing = resolveExistingCredentials(args, credentialsPath);
         AgentController controller = new AgentController(args, settings, credentialsPath);
