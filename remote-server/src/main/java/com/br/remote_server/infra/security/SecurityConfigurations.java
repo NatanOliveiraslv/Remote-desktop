@@ -15,6 +15,7 @@ import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.oauth2.client.web.OAuth2AuthorizationRequestRedirectFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
@@ -58,7 +59,11 @@ public class SecurityConfigurations {
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(securityFilter, UsernamePasswordAuthenticationFilter.class) // Adiciona o filtro de autenticação
-                .addFilterBefore(agentOAuthRedirectFilter, UsernamePasswordAuthenticationFilter.class)
+                // Must run before the OAuth2 redirect filter, which answers
+                // /oauth2/authorization/** with a 302 to Google and never
+                // continues the chain — otherwise the agent redirect cookie
+                // is never set and login falls back to the web frontend.
+                .addFilterBefore(agentOAuthRedirectFilter, OAuth2AuthorizationRequestRedirectFilter.class)
                 .oauth2Login(oauth2 -> oauth2
                         .successHandler(successHandler)
                         .userInfoEndpoint(userInfo -> userInfo
