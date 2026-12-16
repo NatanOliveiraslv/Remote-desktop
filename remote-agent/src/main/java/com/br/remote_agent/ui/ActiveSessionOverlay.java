@@ -58,6 +58,7 @@ public final class ActiveSessionOverlay {
         }
 
         SwingUtilities.invokeLater(() -> {
+            Theme.install();
             closeOnEdt();
 
             JFrame overlay = new JFrame("Sessão Remota Ativa");
@@ -85,25 +86,25 @@ public final class ActiveSessionOverlay {
             statusLines.setBackground(BG);
 
             String labelText = (requestedBy != null && !requestedBy.isBlank())
-                    ? "Acesso remoto: " + requestedBy
+                    ? requestedBy + " está conectado"
                     : "Acesso remoto ativo";
             JLabel statusLabel = new JLabel(labelText);
             statusLabel.setForeground(TEXT);
-            statusLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+            statusLabel.setFont(Theme.FONT_BOLD);
 
             String destText = destinationDir != null
                     ? "Arquivos recebidos em: " + destinationDir.toAbsolutePath()
                     : "Arquivos recebidos em: Downloads/RemoteDesktop";
             JLabel destLabel = new JLabel(destText);
             destLabel.setForeground(MUTED);
-            destLabel.setFont(new Font("SansSerif", Font.PLAIN, 11));
+            destLabel.setFont(Theme.FONT_SMALL);
 
             statusLines.add(statusLabel);
             statusLines.add(destLabel);
 
             elapsedLabel = new JLabel("00:00");
             elapsedLabel.setForeground(MUTED);
-            elapsedLabel.setFont(new Font("Monospaced", Font.BOLD, 12));
+            elapsedLabel.setFont(Theme.FONT_BOLD);
             elapsedLabel.setToolTipText("Tempo de sessão");
 
             topRow.add(dot);
@@ -111,14 +112,8 @@ public final class ActiveSessionOverlay {
             topRow.add(elapsedLabel);
 
             if (onSendFile != null) {
-                JButton sendFileButton = new JButton("Enviar arquivo");
-                sendFileButton.setBackground(SEND_BG);
-                sendFileButton.setForeground(Color.WHITE);
-                sendFileButton.setFocusPainted(false);
-                sendFileButton.setBorderPainted(false);
-                sendFileButton.setOpaque(true);
-                sendFileButton.setFont(new Font("SansSerif", Font.BOLD, 12));
-                sendFileButton.setPreferredSize(new Dimension(118, 28));
+                JButton sendFileButton = Theme.primaryButton("Enviar arquivo");
+                sendFileButton.setFont(Theme.FONT_BOLD);
                 sendFileButton.addActionListener(e -> {
                     JFileChooser chooser = new JFileChooser();
                     chooser.setDialogTitle("Selecionar arquivo para enviar ao Client");
@@ -130,14 +125,7 @@ public final class ActiveSessionOverlay {
                 topRow.add(sendFileButton);
             }
 
-            JButton stopButton = new JButton("Encerrar agora");
-            stopButton.setBackground(DANGER_BG);
-            stopButton.setForeground(Color.WHITE);
-            stopButton.setFocusPainted(false);
-            stopButton.setBorderPainted(false);
-            stopButton.setOpaque(true);
-            stopButton.setFont(new Font("SansSerif", Font.BOLD, 12));
-            stopButton.setPreferredSize(new Dimension(122, 28));
+            JButton stopButton = Theme.dangerButton("Encerrar");
             stopButton.addActionListener(e -> {
                 closeOnEdt();
                 if (onTerminate != null) {

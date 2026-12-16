@@ -55,6 +55,18 @@ public class OAuth2AuthenticationSuccessHandler implements AuthenticationSuccess
 
         response.setHeader(HttpHeaders.SET_COOKIE, refreshCookie.toString());
 
+        // Desktop Agent flow: when the authorization request carried a
+        // loopback redirect_uri (kept in a cookie by AgentOAuthRedirectFilter),
+        // send the browser back to the Agent instead of the web frontend.
+        String agentRedirect = AgentOAuthRedirectFilter.readLoopbackRedirect(request);
+        if (agentRedirect != null) {
+            response.addHeader(HttpHeaders.SET_COOKIE,
+                    AgentOAuthRedirectFilter.clearCookie().toString());
+            String separator = agentRedirect.contains("?") ? "&" : "?";
+            response.sendRedirect(agentRedirect + separator + "accessToken=" + token);
+            return;
+        }
+
         String redirectUrl = FRONTEND_URL + "/login-success?accessToken=" + token;
 
         response.sendRedirect(redirectUrl);

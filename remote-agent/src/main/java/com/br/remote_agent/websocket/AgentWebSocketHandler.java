@@ -141,6 +141,39 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         return credentials;
     }
 
+    /** Notified (true/false) when the server connection opens/closes. */
+    public interface ConnectionListener {
+        void onConnectionChanged(boolean connected);
+    }
+
+    /** Notified when a remote session is accepted, with who requested it. */
+    public interface SessionListener {
+        void onSessionAccepted(String requestedBy);
+    }
+
+    private volatile ConnectionListener connectionListener;
+    private volatile SessionListener sessionListener;
+
+    public void setConnectionListener(ConnectionListener listener) {
+        this.connectionListener = listener;
+    }
+
+    public void setSessionListener(SessionListener listener) {
+        this.sessionListener = listener;
+    }
+
+    public boolean isConnected() {
+        WebSocket socket = this.webSocket;
+        return socket != null && !socket.isInputClosed() && !socket.isOutputClosed();
+    }
+
+    private void notifyConnectionChanged(boolean connected) {
+        ConnectionListener listener = this.connectionListener;
+        if (listener != null) {
+            listener.onConnectionChanged(connected);
+        }
+    }
+
     public synchronized void connect() {
         if (isClosed) {
             return;
@@ -202,6 +235,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     @Override
     public void onOpen(WebSocket socket) {
         this.webSocket = socket;
+        notifyConnectionChanged(true);
         System.out.println("Connected and authenticated with remote-server for computer: " + credentials.computerId());
         // Registration is performed at handshake time by AgentHandshakeInterceptor
         sendJson(Map.of(
@@ -317,6 +351,10 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         stopInactivityMonitor();
         activeRemoteSessionId = requestedSessionId;
         touchActivity();
+        SessionListener listener = this.sessionListener;
+        if (listener != null) {
+            listener.onSessionAccepted(requestedBy);
+        }
 
         Rectangle screenBounds = desktopController.getPrimaryScreenBounds();
         double hidpiScale = desktopController.getPrimaryScreenScale();
@@ -829,6 +867,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
 
     @Override
     public CompletionStage<?> onClose(WebSocket socket, int statusCode, String reason) {
+        notifyConnectionChanged(false);
         activeRemoteSessionId = null;
         stopScreenCapture();
         stopInactivityMonitor();
