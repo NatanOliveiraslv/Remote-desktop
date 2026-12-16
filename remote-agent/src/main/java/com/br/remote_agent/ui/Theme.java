@@ -114,6 +114,7 @@ public final class Theme {
         java.awt.Point location = frame.getLocation();
         frame.pack();
         applyDesignWidth(frame);
+        frame.validate();
         frame.setLocation(location);
     }
 

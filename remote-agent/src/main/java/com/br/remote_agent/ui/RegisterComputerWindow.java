@@ -67,7 +67,7 @@ public final class RegisterComputerWindow {
         nameField = Theme.textField(AgentInfo.defaultComputerName());
         content.add(stretch(nameField));
         content.add(Box.createVerticalStrut(8));
-        content.add(left(Theme.muted("É assim que ele aparece na sua lista de computadores.")));
+        content.add(left(Theme.muted("<html><body style='width:330px'>É assim que ele aparece na sua lista de computadores.</body></html>")));
         content.add(Box.createVerticalStrut(18));
 
         content.add(infoRow("Sistema operacional", AgentInfo.operatingSystem()));
@@ -81,11 +81,12 @@ public final class RegisterComputerWindow {
         content.add(Box.createVerticalStrut(18));
         content.add(stretch(registerButton));
         content.add(Box.createVerticalStrut(12));
-        statusLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        statusLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        statusLabel.setMaximumSize(new java.awt.Dimension(336, 40));
         content.add(statusLabel);
         content.add(Box.createVerticalStrut(6));
         JLabel another = Theme.link("Não é você? Usar outra conta", listener::onUseAnotherAccount);
-        another.setAlignmentX(Component.CENTER_ALIGNMENT);
+        another.setAlignmentX(Component.LEFT_ALIGNMENT);
         content.add(another);
 
         registerButton.addActionListener(e -> listener.onRegister(nameField.getText().trim()));
@@ -111,7 +112,8 @@ public final class RegisterComputerWindow {
         SwingUtilities.invokeLater(() -> {
             registerButton.setEnabled(!busy);
             nameField.setEnabled(!busy);
-            statusLabel.setText(status != null ? status : "");
+            statusLabel.setText(status != null && !status.isBlank()
+                    ? "<html><body style='width:330px'>" + status + "</body></html>" : "");
             if (busy) {
                 errorLabel.setVisible(false);
             }

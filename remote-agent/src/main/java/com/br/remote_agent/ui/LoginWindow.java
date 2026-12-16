@@ -27,6 +27,8 @@ public final class LoginWindow {
 
         void onGoogleSignIn();
 
+        void onCreateAccount();
+
         void onClose();
     }
 
@@ -83,8 +85,13 @@ public final class LoginWindow {
         content.add(Box.createVerticalStrut(14));
         content.add(stretch(googleButton));
         content.add(Box.createVerticalStrut(12));
-        statusLabel.setAlignmentX(Component.CENTER_ALIGNMENT);
+        statusLabel.setAlignmentX(Component.LEFT_ALIGNMENT);
+        statusLabel.setMaximumSize(new Dimension(336, 40));
         content.add(statusLabel);
+        content.add(Box.createVerticalStrut(6));
+        JLabel createAccount = Theme.link("Não tem conta? Criar conta", listener::onCreateAccount);
+        createAccount.setAlignmentX(Component.LEFT_ALIGNMENT);
+        content.add(createAccount);
 
         signInButton.addActionListener(e -> listener.onSignIn(
                 emailField.getText().trim(), new String(passwordField.getPassword())));
@@ -116,7 +123,8 @@ public final class LoginWindow {
             googleButton.setEnabled(!busy);
             emailField.setEnabled(!busy);
             passwordField.setEnabled(!busy);
-            statusLabel.setText(status != null ? status : "");
+            statusLabel.setText(status != null && !status.isBlank()
+                    ? "<html><body style='width:330px'>" + escape(status) + "</body></html>" : "");
             if (busy) {
                 errorLabel.setVisible(false);
             }

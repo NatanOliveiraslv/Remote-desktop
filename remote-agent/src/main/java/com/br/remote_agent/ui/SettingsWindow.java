@@ -197,7 +197,6 @@ public final class SettingsWindow {
         JPanel wrapper = Theme.panel();
         wrapper.setLayout(new BoxLayout(wrapper, BoxLayout.Y_AXIS));
         wrapper.setBorder(javax.swing.BorderFactory.createEmptyBorder(20, 20, 20, 20));
-        wrapper.setPreferredSize(new Dimension(340, wrapper.getPreferredSize().height));
 
         wrapper.add(left(Theme.fieldLabel("Novo PIN (4 a 8 dígitos)")));
         wrapper.add(Box.createVerticalStrut(6));
@@ -237,7 +236,10 @@ public final class SettingsWindow {
 
         dialog.setContentPane(wrapper);
         dialog.pack();
+        java.awt.Insets insets = dialog.getInsets();
+        dialog.setSize(340 + insets.left + insets.right, dialog.getHeight());
         dialog.setLocationRelativeTo(frame);
+        javax.swing.SwingUtilities.invokeLater(pinField::requestFocusInWindow);
         dialog.setVisible(true);
         return defined[0];
     }

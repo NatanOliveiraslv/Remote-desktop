@@ -19,6 +19,7 @@ import com.br.remote_agent.config.AgentInfo;
 import com.br.remote_agent.config.AgentSettings;
 import com.br.remote_agent.security.AgentCredentials;
 import com.br.remote_agent.security.SecureCredentialStore;
+import com.br.remote_agent.ui.CreateAccountWindow;
 import com.br.remote_agent.ui.LoginWindow;
 import com.br.remote_agent.ui.MainWindow;
 import com.br.remote_agent.ui.RegisterComputerWindow;
@@ -53,6 +54,8 @@ public final class AgentController {
     private AgentCredentials credentials;
     private AgentWebSocketHandler handler;
     private LoginWindow loginWindow;
+    private CreateAccountWindow createAccountWindow;
+    private String pendingFirstName = "";
     private RegisterComputerWindow registerWindow;
     private MainWindow mainWindow;
     private SettingsWindow settingsWindow;
@@ -107,6 +110,11 @@ public final class AgentController {
                 }
 
                 @Override
+                public void onCreateAccount() {
+                    showCreateAccountWindow();
+                }
+
+                @Override
                 public void onClose() {
                     exitApplication();
                 }
@@ -129,6 +137,57 @@ public final class AgentController {
             } catch (AgentApiClient.ApiException e) {
                 loginWindow.setBusy(false, "");
                 loginWindow.showError(e.getMessage());
+            }
+        });
+    }
+
+    private void showCreateAccountWindow() {
+        if (loginWindow != null) {
+            loginWindow.hide();
+        }
+        if (createAccountWindow == null) {
+            createAccountWindow = new CreateAccountWindow(new CreateAccountWindow.Listener() {
+                @Override
+                public void onCreateAccount(String firstName, String lastName,
+                                            String email, String password) {
+                    createAccount(firstName, lastName, email, password);
+                }
+
+                @Override
+                public void onBackToLogin() {
+                    createAccountWindow.hide();
+                    showLoginWindow();
+                }
+
+                @Override
+                public void onClose() {
+                    exitApplication();
+                }
+            });
+        }
+        createAccountWindow.setBusy(false, "");
+        createAccountWindow.show();
+    }
+
+    private void createAccount(String firstName, String lastName, String email, String password) {
+        if (firstName.isBlank() || lastName.isBlank() || email.isBlank() || password.isBlank()) {
+            createAccountWindow.showError("Preencha nome, sobrenome, e-mail e senha.");
+            return;
+        }
+        createAccountWindow.setBusy(true, "Criando sua conta…");
+        executor.execute(() -> {
+            try {
+                apiClient.createAccount(firstName, lastName, email, password);
+                String accessToken = apiClient.signIn(email, password);
+                pendingFirstName = firstName;
+                if (createAccountWindow != null) {
+                    createAccountWindow.setBusy(false, "");
+                    createAccountWindow.hide();
+                }
+                onLoginSuccess(accessToken, email);
+            } catch (AgentApiClient.ApiException e) {
+                createAccountWindow.setBusy(false, "");
+                createAccountWindow.showError(e.getMessage());
             }
         });
     }
@@ -174,6 +233,14 @@ public final class AgentController {
     private void onLoginSuccess(String accessToken, String email) {
         pendingAccessToken = accessToken;
         pendingEmail = email != null ? email : "";
+        if (pendingFirstName == null || pendingFirstName.isBlank()) {
+            executor.execute(() -> {
+                String firstName = apiClient.fetchFirstName(accessToken);
+                if (!firstName.isBlank()) {
+                    pendingFirstName = firstName;
+                }
+            });
+        }
         if (loginWindow != null) {
             loginWindow.setBusy(false, "");
             loginWindow.hide();
@@ -222,6 +289,10 @@ public final class AgentController {
                 credentialStore.saveCredentials(credentialsPath, credentials);
                 settings.setComputerName(registered.nameComputer());
                 settings.setAccountEmail(pendingEmail);
+                if (pendingFirstName == null || pendingFirstName.isBlank()) {
+                    pendingFirstName = apiClient.fetchFirstName(pendingAccessToken);
+                }
+                settings.setAccountFirstName(pendingFirstName != null ? pendingFirstName : "");
                 settings.setAllowRemoteAccess(true);
                 saveSettingsQuietly();
                 pendingAccessToken = null;
@@ -232,6 +303,10 @@ public final class AgentController {
                 if (loginWindow != null) {
                     loginWindow.dispose();
                     loginWindow = null;
+                }
+                if (createAccountWindow != null) {
+                    createAccountWindow.dispose();
+                    createAccountWindow = null;
                 }
                 showMainWindow();
                 connect();
@@ -281,8 +356,17 @@ public final class AgentController {
         }
         mainWindow.setIdentity(settings.computerName(), settings.accountEmail());
         mainWindow.setAllowRemoteAccess(settings.allowRemoteAccess());
-        mainWindow.setLastAccess(settings.lastAccessBy(), settings.lastAccessAt());
+        mainWindow.setLastAccess(displayNameFor(settings.lastAccessBy()), settings.lastAccessAt());
         mainWindow.show();
+    }
+
+    /** Shows the account first name instead of the e-mail when it is the owner. */
+    private String displayNameFor(String requestedBy) {
+        if (requestedBy != null && requestedBy.equalsIgnoreCase(settings.accountEmail())
+                && !settings.accountFirstName().isBlank()) {
+            return settings.accountFirstName();
+        }
+        return requestedBy;
     }
 
     private synchronized void connect() {
@@ -309,7 +393,7 @@ public final class AgentController {
                 settings.recordLastAccess(requestedBy, System.currentTimeMillis());
                 saveSettingsQuietly();
                 if (mainWindow != null) {
-                    mainWindow.setLastAccess(settings.lastAccessBy(), settings.lastAccessAt());
+                    mainWindow.setLastAccess(displayNameFor(settings.lastAccessBy()), settings.lastAccessAt());
                 }
             });
             handler = newHandler;

@@ -26,6 +26,7 @@ public final class AgentSettings {
     // UI / account state
     static final String KEY_COMPUTER_NAME = "agent.computer-name";
     static final String KEY_ACCOUNT_EMAIL = "agent.account-email";
+    static final String KEY_ACCOUNT_FIRST_NAME = "agent.account-first-name";
     static final String KEY_ALLOW_REMOTE_ACCESS = "agent.ui.allow-remote-access";
     static final String KEY_START_WITH_SYSTEM = "agent.ui.start-with-system";
     static final String KEY_AUTO_UPDATE = "agent.ui.auto-update";
@@ -80,6 +81,14 @@ public final class AgentSettings {
         setOrRemove(KEY_ACCOUNT_EMAIL, email);
     }
 
+    public String accountFirstName() {
+        return properties.getProperty(KEY_ACCOUNT_FIRST_NAME, "").trim();
+    }
+
+    public void setAccountFirstName(String firstName) {
+        setOrRemove(KEY_ACCOUNT_FIRST_NAME, firstName);
+    }
+
     public String lastAccessBy() {
         return properties.getProperty(KEY_LAST_ACCESS_BY, "").trim();
     }
@@ -101,6 +110,7 @@ public final class AgentSettings {
     public void clearAccountState() {
         properties.remove(KEY_COMPUTER_NAME);
         properties.remove(KEY_ACCOUNT_EMAIL);
+        properties.remove(KEY_ACCOUNT_FIRST_NAME);
         properties.remove(KEY_LAST_ACCESS_BY);
         properties.remove(KEY_LAST_ACCESS_AT);
     }

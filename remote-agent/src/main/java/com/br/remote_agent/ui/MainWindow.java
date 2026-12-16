@@ -89,11 +89,12 @@ public final class MainWindow {
                 "Desligado, o computador some da sua lista.", allowToggle));
 
         JPanel lastAccess = Theme.panel();
-        lastAccess.setLayout(new BorderLayout());
+        lastAccess.setLayout(new BorderLayout(14, 0));
         lastAccess.setBorder(javax.swing.BorderFactory.createCompoundBorder(
                 javax.swing.BorderFactory.createMatteBorder(0, 0, 1, 0, new java.awt.Color(34, 42, 51)),
                 javax.swing.BorderFactory.createEmptyBorder(12, 0, 12, 0)));
         lastAccess.add(Theme.muted("Último acesso"), BorderLayout.WEST);
+        lastAccessValue.setHorizontalAlignment(javax.swing.SwingConstants.RIGHT);
         lastAccess.add(lastAccessValue, BorderLayout.EAST);
         lastAccess.setAlignmentX(Component.LEFT_ALIGNMENT);
         lastAccess.setMaximumSize(new Dimension(Integer.MAX_VALUE, 44));

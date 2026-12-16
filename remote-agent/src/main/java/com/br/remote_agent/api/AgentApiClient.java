@@ -102,6 +102,42 @@ public final class AgentApiClient {
     }
 
     /**
+     * POST /auth/register. Creates the account; the caller signs in right
+     * after to continue the first-access flow.
+     */
+    public void createAccount(String firstName, String lastName,
+                              String email, String password) throws ApiException {
+        postJson("/auth/register", Map.of(
+                "firstName", firstName,
+                "lastName", lastName,
+                "email", email,
+                "password", password), null);
+    }
+
+    /**
+     * GET /user/me. Returns the account first name for display, or an empty
+     * string when it cannot be read (display only, never blocks the flow).
+     */
+    public String fetchFirstName(String accessToken) {
+        try {
+            HttpRequest request = HttpRequest.newBuilder()
+                    .uri(URI.create(baseUrl + "/user/me"))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .GET()
+                    .build();
+            HttpResponse<String> response = httpClient.send(request,
+                    HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            if (response.statusCode() >= 200 && response.statusCode() < 300) {
+                return objectMapper.readTree(response.body()).path("firstName").asText("");
+            }
+        } catch (Exception ignored) {
+            // display name is optional
+        }
+        return "";
+    }
+
+    /**
      * Extracts the account e-mail from the JWT subject, for display only
      * (no signature check — the token came straight from the server).
      * Returns an empty string when it cannot be read.
@@ -156,6 +192,15 @@ public final class AgentApiClient {
     private String friendlyError(String path, int status, String responseBody) {
         if (path.endsWith("/auth/sign-in") && (status == 401 || status == 403)) {
             return "E-mail ou senha incorretos.";
+        }
+        if (path.endsWith("/auth/register") && status == 409) {
+            return "Este e-mail já tem uma conta. Volte e entre com ele.";
+        }
+        if (path.endsWith("/auth/register") && status == 400) {
+            String serverMessage = extractServerMessage(responseBody);
+            return !serverMessage.isBlank() ? serverMessage
+                    : "Confira os dados: a senha precisa de 8+ caracteres, com maiúscula, "
+                            + "minúscula, número e caractere especial.";
         }
         if (status == 401 || status == 403) {
             return "Sessão expirada. Entre novamente.";
