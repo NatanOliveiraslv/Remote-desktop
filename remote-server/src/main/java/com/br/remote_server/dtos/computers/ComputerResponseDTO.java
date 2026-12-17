@@ -1,5 +1,6 @@
 package com.br.remote_server.dtos.computers;
 
+import java.time.Instant;
 import java.util.UUID;
 
 import com.br.remote_server.models.Computer;
@@ -10,7 +11,8 @@ public record ComputerResponseDTO (
     String operatingSystem, 
     String agentVersion,
     boolean online,
-    boolean unattendedEnabled
+    boolean unattendedEnabled,
+    Instant lastSeenAt
 ){
     public ComputerResponseDTO(Computer computer, boolean online) {
         this(
@@ -19,7 +21,8 @@ public record ComputerResponseDTO (
             computer.getOperatingSystem(),
             computer.getAgentVersion(),
             online,
-            computer.isUnattendedEnabled()
+            computer.isUnattendedEnabled(),
+            computer.getLastSeenAt()
         );
     }
 }

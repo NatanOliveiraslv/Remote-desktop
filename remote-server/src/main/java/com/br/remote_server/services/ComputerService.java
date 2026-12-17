@@ -19,6 +19,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.WebSocketSession;
 
 import com.br.remote_server.dtos.computers.ComputerCreatedResponseDTO;
+import com.br.remote_server.dtos.computers.ComputerRenameRequestDTO;
 import com.br.remote_server.dtos.computers.ComputerRequestDTO;
 import com.br.remote_server.dtos.computers.ComputerResponseDTO;
 import com.br.remote_server.exceptions.ObjectNotFound;
@@ -92,6 +93,37 @@ public class ComputerService {
         String tokenHash = agentTokenService.hashToken(rawToken);
         computer.setAgentTokenHash(tokenHash);
         return new ComputerCreatedResponseDTO(computer, rawToken);
+    }
+
+    /** Renames a computer. Only the owner can rename; others get not-found. */
+    @Transactional
+    public ComputerResponseDTO renameComputer(UUID computerId, User user,
+                                              ComputerRenameRequestDTO request) {
+        Computer computer = computerRepository.findByIdAndOwnerUserId(computerId, user.getId())
+                .orElseThrow(() -> new ObjectNotFound("Computer not found"));
+        computer.setNameComputer(request.nameComputer().trim());
+        return new ComputerResponseDTO(computer, connectionRegistry.isOnline(computerId));
+    }
+
+    /**
+     * Removes a computer registration. Only the owner can remove; the row
+     * deletion revokes the agent token, and any live agent connection is
+     * dropped immediately.
+     */
+    @Transactional
+    public void deleteComputer(UUID computerId, User user) throws IOException {
+        Computer computer = computerRepository.findByIdAndOwnerUserId(computerId, user.getId())
+                .orElseThrow(() -> new ObjectNotFound("Computer not found"));
+
+        WebSocketSession activeSession = connectionRegistry.get(computerId);
+        if (activeSession != null) {
+            connectionRegistry.remove(computerId, activeSession);
+            if (activeSession.isOpen()) {
+                activeSession.close(CloseStatus.POLICY_VIOLATION);
+            }
+        }
+
+        computerRepository.delete(computer);
     }
 
     @Transactional
