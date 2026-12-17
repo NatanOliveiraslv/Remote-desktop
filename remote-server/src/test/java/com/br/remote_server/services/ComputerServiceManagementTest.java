@@ -26,6 +26,7 @@ import com.br.remote_server.infra.security.AgentTokenService;
 import com.br.remote_server.models.Computer;
 import com.br.remote_server.models.User;
 import com.br.remote_server.repositorys.ComputerRepository;
+import com.br.remote_server.repositorys.RemoteSessionRepository;
 import com.br.remote_server.websocket.registry.ComputerConnectionRegistry;
 
 /**
@@ -41,6 +42,8 @@ class ComputerServiceManagementTest {
     private ComputerConnectionRegistry connectionRegistry;
     @Mock
     private AgentTokenService agentTokenService;
+    @Mock
+    private RemoteSessionRepository remoteSessionRepository;
 
     @InjectMocks
     private ComputerService computerService;
@@ -100,6 +103,7 @@ class ComputerServiceManagementTest {
 
         verify(connectionRegistry).remove(computerId, session);
         verify(session).close(CloseStatus.POLICY_VIOLATION);
+        verify(remoteSessionRepository).deleteByComputerId(computerId);
         verify(computerRepository).delete(computer);
     }
 
