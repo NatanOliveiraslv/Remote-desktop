@@ -5,6 +5,7 @@ export interface Computer {
   agentVersion: string;
   online: boolean;
   unattendedEnabled?: boolean;
+  lastSeenAt?: string | null;
 }
 
 export interface PageMetadata {
@@ -111,4 +112,22 @@ export async function fetchComputers(
     content: [...content].sort(byStatusThenName),
     page: pageMetadata,
   };
+}
+
+export async function renameComputer(id: string, nameComputer: string): Promise<void> {
+  const response = await apiFetch(`/computers/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ nameComputer }),
+  });
+  if (!response.ok) {
+    throw new Error(`Não foi possível renomear (erro ${response.status}).`);
+  }
+}
+
+export async function deleteComputer(id: string): Promise<void> {
+  const response = await apiFetch(`/computers/${id}`, { method: "DELETE" });
+  if (!response.ok) {
+    throw new Error(`Não foi possível remover (erro ${response.status}).`);
+  }
 }
