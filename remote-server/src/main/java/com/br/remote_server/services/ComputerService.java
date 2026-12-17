@@ -12,6 +12,7 @@ import org.springframework.stereotype.Service;
 import com.br.remote_server.models.Computer;
 import com.br.remote_server.models.User;
 import com.br.remote_server.repositorys.ComputerRepository;
+import com.br.remote_server.repositorys.FileTransferAuditRepository;
 import com.br.remote_server.repositorys.RemoteSessionRepository;
 import com.br.remote_server.websocket.registry.ComputerConnectionRegistry;
 
@@ -37,6 +38,8 @@ public class ComputerService {
     private AgentTokenService agentTokenService;
     @Autowired
     private RemoteSessionRepository remoteSessionRepository;
+    @Autowired
+    private FileTransferAuditRepository fileTransferAuditRepository;
 
     @Transactional
     public ComputerCreatedResponseDTO createComputer(ComputerRequestDTO request, User user) {
@@ -126,7 +129,9 @@ public class ComputerService {
             }
         }
 
-        // Session history references the computer (FK), so it goes first.
+        // Transfer audit and session history reference the computer (FK),
+        // so they go first, audit before sessions (it references both).
+        fileTransferAuditRepository.deleteByComputerId(computerId);
         remoteSessionRepository.deleteByComputerId(computerId);
         computerRepository.delete(computer);
     }
