@@ -9,5 +9,7 @@ import com.br.remote_server.models.FileTransferAudit;
 
 @Repository 
 public interface FileTransferAuditRepository extends JpaRepository<FileTransferAudit, UUID> {
-    
+
+    /** Removes the transfer audit of a computer being deleted (FK). */
+    long deleteByComputerId(UUID computerId);
 }

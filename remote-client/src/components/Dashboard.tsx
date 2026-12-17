@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import type { Computer } from "../api/computers";
+import { deleteComputer, renameComputer } from "../api/computers";
 import { useAuth } from "../auth/auth-context";
 import { useComputers } from "../hooks/useComputers";
 import { useRemoteSession } from "../hooks/useRemoteSession";
@@ -113,6 +114,14 @@ export function Dashboard() {
             error={error}
             onSelect={handleSelect}
             onRetry={refresh}
+            onRename={async (computer, name) => {
+              await renameComputer(computer.id, name);
+              refresh();
+            }}
+            onDelete={async (computer) => {
+              await deleteComputer(computer.id);
+              refresh();
+            }}
           />
         </main>
       </div>

@@ -78,7 +78,7 @@ public final class SettingsWindow {
         nameField.setForeground(Theme.MUTED);
         content.add(stretch(nameField));
         content.add(Box.createVerticalStrut(6));
-        content.add(left(Theme.muted("Para renomear, em breve pelo client (issue #21).")));
+        content.add(left(Theme.muted("Para renomear, use o menu do computador no client.")));
 
         startWithSystemToggle = new Theme.ToggleSwitch(settings.startWithSystem());
         content.add(optionRow("Iniciar com o Windows",

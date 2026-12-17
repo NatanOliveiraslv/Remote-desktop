@@ -14,4 +14,7 @@ public interface RemoteSessionRepository extends JpaRepository<RemoteSession, UU
 
     Page<RemoteSession> findByUserAccessingId(UUID userId, Pageable pageable);
 
+    /** Removes the session history of a computer being deleted (FK). */
+    long deleteByComputerId(UUID computerId);
+
 }
