@@ -4,121 +4,366 @@
 <meta charset="UTF-8" />
 <title>Remote Agent</title>
 <style>
-  :root {
-    --bg: #12161b; --surface: #1c222a; --border: #36404d;
-    --text: #ecf0f4; --muted: #9aa6b2; --accent: #5aa9ff;
-    --accent-dark: #2d6ebe; --danger: #ff8a8a; --success: #3ddc97;
-  }
-  * { box-sizing: border-box; margin: 0; font-family: "Segoe UI", system-ui, sans-serif; }
-  body {
-    background: var(--bg); color: var(--text); min-height: 100vh;
-    display: flex; align-items: center; justify-content: center; padding: 24px;
-  }
-  .card { width: 100%; max-width: 340px; display: flex; flex-direction: column; gap: 14px; }
-  .logo {
-    width: 64px; height: 64px; border-radius: 16px; margin: 0 auto;
-    background: linear-gradient(145deg, var(--accent), var(--accent-dark));
-    display: flex; align-items: center; justify-content: center;
-  }
-  h1 { font-size: 20px; text-align: center; }
-  .subtitle { color: var(--muted); font-size: 14px; text-align: center; margin-top: -8px; }
-  label { font-size: 13px; color: var(--muted); display: block; margin-bottom: 6px; }
-  input {
-    width: 100%; padding: 11px 12px; border-radius: 10px; font-size: 15px;
-    border: 1px solid var(--border); background: var(--surface); color: var(--text);
-  }
-  input:focus { outline: none; border-color: var(--accent); }
-  button {
-    width: 100%; padding: 12px; border-radius: 10px; border: none;
-    font-size: 15px; font-weight: 600; cursor: pointer;
-  }
-  .btn-primary { background: var(--accent-dark); color: #fff; }
-  .btn-primary:hover:not(:disabled) { background: var(--accent); }
-  .btn-primary:disabled { opacity: .55; cursor: wait; }
-  .btn-google {
-    background: #fff; color: #1f1f1f; display: flex; gap: 10px;
-    align-items: center; justify-content: center;
-  }
-  .divider { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 13px; }
-  .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--border); }
-  .link { color: var(--accent); text-align: center; font-size: 14px; cursor: pointer; }
-  .error { color: var(--danger); font-size: 14px; text-align: center; min-height: 18px; }
-  .success { color: var(--success); font-size: 14px; text-align: center; line-height: 1.5; }
+  :root{--bg:#12161b;--surface:#1c222a;--surface2:#232b35;--border:#36404d;--text:#ecf0f4;--muted:#9aa6b2;--accent:#5aa9ff;--accent-dark:#2d6ebe;--danger:#ff8a8a;--success:#3ddc97}
+  *{box-sizing:border-box;margin:0;font-family:"Segoe UI",system-ui,sans-serif}
+  body{background:var(--bg);color:var(--text);min-height:100vh;padding:24px}
+  .view{display:none;flex-direction:column;gap:14px;max-width:380px;margin:0 auto}
+  .view.active{display:flex}
+  .logo{width:64px;height:64px;border-radius:16px;margin:8px auto 0;background:linear-gradient(145deg,var(--accent),var(--accent-dark));display:flex;align-items:center;justify-content:center}
+  h1{font-size:20px;text-align:center}
+  .subtitle{color:var(--muted);font-size:14px;text-align:center;margin-top:-8px}
+  label{font-size:13px;color:var(--muted);display:block;margin-bottom:6px}
+  input,select{width:100%;padding:11px 12px;border-radius:10px;font-size:15px;border:1px solid var(--border);background:var(--surface);color:var(--text)}
+  input:focus,select:focus{outline:none;border-color:var(--accent)}
+  button{width:100%;padding:12px;border-radius:10px;border:none;font-size:15px;font-weight:600;cursor:pointer}
+  .btn-primary{background:var(--accent-dark);color:#fff}
+  .btn-primary:hover:not(:disabled){background:var(--accent)}
+  .btn-primary:disabled{opacity:.55;cursor:wait}
+  .btn-ghost{background:var(--surface);color:var(--text);border:1px solid var(--border)}
+  .btn-google{background:#fff;color:#1f1f1f;display:flex;gap:10px;align-items:center;justify-content:center}
+  .divider{display:flex;align-items:center;gap:12px;color:var(--muted);font-size:13px}
+  .divider::before,.divider::after{content:"";flex:1;height:1px;background:var(--border)}
+  .link{color:var(--accent);text-align:center;font-size:14px;cursor:pointer}
+  .error{color:var(--danger);font-size:14px;text-align:center;min-height:18px}
+  .hint{color:var(--muted);font-size:13px}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:6px}
+  .row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  .row .label{font-size:15px}
+  .row .desc{color:var(--muted);font-size:13px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--muted);display:inline-block}
+  .dot.online{background:var(--success)}
+  .switch{position:relative;width:48px;height:28px;flex:none}
+  .switch input{opacity:0;width:0;height:0}
+  .track{position:absolute;inset:0;border-radius:999px;background:var(--border);transition:.2s;cursor:pointer}
+  .track::after{content:"";position:absolute;width:22px;height:22px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.2s}
+  .switch input:checked + .track{background:var(--accent-dark)}
+  .switch input:checked + .track::after{transform:translateX(20px)}
+  .segmented{display:flex;background:var(--surface);border:1px solid var(--border);border-radius:10px;overflow:hidden}
+  .segmented button{background:transparent;color:var(--muted);border-radius:0;padding:10px}
+  .segmented button.selected{background:var(--accent-dark);color:#fff}
+  .section{color:var(--muted);font-size:12px;letter-spacing:.08em;margin-top:10px}
+  .duration{display:flex;gap:8px}
+  .duration input{flex:1}
+  .duration select{width:130px}
+  .footer{display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:13px}
+  .footer .link{text-align:left}
+  .modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.65);display:none;align-items:center;justify-content:center;padding:20px}
+  .modal-backdrop.open{display:flex}
+  .modal{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:22px;width:100%;max-width:340px;display:flex;flex-direction:column;gap:12px}
+  .modal h2{font-size:17px;text-align:center}
 </style>
 </head>
 <body>
-  <form class="card" id="login-form">
-    <div class="logo" aria-hidden="true">
-      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8">
-        <rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>
-      </svg>
-    </div>
-    <h1>Remote Agent</h1>
-    <p class="subtitle">Entre para cadastrar este computador</p>
 
+<!-- LOGIN -->
+<form class="view" id="view-login">
+  <div class="logo"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg></div>
+  <h1>Remote Agent</h1>
+  <p class="subtitle">Entre para cadastrar este computador</p>
+  <div><label for="login-email">E-mail</label><input id="login-email" type="email" autocomplete="username" required /></div>
+  <div><label for="login-password">Senha</label><input id="login-password" type="password" autocomplete="current-password" required /></div>
+  <p class="error" id="login-error" role="alert"></p>
+  <button type="submit" class="btn-primary" id="login-submit">Entrar</button>
+  <div class="divider">ou</div>
+  <button type="button" class="btn-google" id="login-google">
+    <svg width="18" height="18" viewBox="0 0 48 48"><path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/><path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/><path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16 44 24 44z"/><path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/></svg>
+    Entrar com Google
+  </button>
+  <p class="link" id="goto-create">Não tem conta? Criar conta</p>
+</form>
+
+<!-- CRIAR CONTA -->
+<form class="view" id="view-create">
+  <div class="logo"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg></div>
+  <h1>Criar conta</h1>
+  <div><label for="create-first">Nome</label><input id="create-first" required /></div>
+  <div><label for="create-last">Sobrenome</label><input id="create-last" required /></div>
+  <div><label for="create-email">E-mail</label><input id="create-email" type="email" autocomplete="username" required /></div>
+  <div><label for="create-password">Senha</label><input id="create-password" type="password" autocomplete="new-password" required />
+  <p class="hint">8+ caracteres, com maiúscula, minúscula, número e caractere especial.</p></div>
+  <p class="error" id="create-error" role="alert"></p>
+  <button type="submit" class="btn-primary" id="create-submit">Criar conta e continuar</button>
+  <p class="link" id="goto-login">Já tem conta? Entrar</p>
+</form>
+
+<!-- CADASTRAR COMPUTADOR -->
+<form class="view" id="view-register">
+  <div class="logo"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg></div>
+  <h1>Cadastrar computador</h1>
+  <p class="subtitle" id="register-account"></p>
+  <div><label for="register-name">Nome deste computador</label><input id="register-name" required />
+  <p class="hint">É assim que ele aparece na sua lista de computadores.</p></div>
+  <p class="error" id="register-error" role="alert"></p>
+  <button type="submit" class="btn-primary" id="register-submit">Cadastrar e conectar</button>
+  <p class="link" id="register-cancel">Não é você? Usar outra conta</p>
+</form>
+
+<!-- JANELA PRINCIPAL -->
+<div class="view" id="view-main">
+  <div class="row" style="justify-content:flex-start">
+    <div class="logo" style="margin:0;width:52px;height:52px;border-radius:14px"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg></div>
     <div>
-      <label for="email">E-mail</label>
-      <input id="email" type="email" autocomplete="username" required />
+      <div id="main-name" style="font-size:17px;font-weight:600"></div>
+      <div class="desc" id="main-email" style="color:var(--muted);font-size:13px"></div>
     </div>
+  </div>
+  <div class="card">
+    <div class="row" style="justify-content:flex-start">
+      <span class="dot" id="status-dot"></span>
+      <span id="status-text">Conectando…</span>
+    </div>
+  </div>
+  <div class="row">
     <div>
-      <label for="password">Senha</label>
-      <input id="password" type="password" autocomplete="current-password" required />
+      <div class="label">Permitir acesso remoto</div>
+      <div class="desc">Desligado, o computador some da sua lista.</div>
     </div>
+    <label class="switch"><input type="checkbox" id="allow-access" /><span class="track"></span></label>
+  </div>
+  <button class="btn-ghost" id="goto-settings">Configurações</button>
+  <div class="footer">
+    <span class="link" id="sign-out">Sair da conta</span>
+    <span id="main-version"></span>
+  </div>
+</div>
 
-    <p class="error" id="error" role="alert"></p>
-    <p class="success" id="success"></p>
+<!-- CONFIGURAÇÕES -->
+<form class="view" id="view-settings">
+  <h1 style="text-align:left">Configurações</h1>
+  <p class="section">GERAL</p>
+  <div><label>Nome do computador</label><input id="settings-name" readonly />
+  <p class="hint">Para renomear, use o menu do computador no client.</p></div>
+  <div class="row"><span class="label">Iniciar com o Windows</span>
+    <label class="switch"><input type="checkbox" id="settings-start" /><span class="track"></span></label></div>
+  <div class="row"><span class="label">Atualizar automaticamente</span>
+    <label class="switch"><input type="checkbox" id="settings-update" /><span class="track"></span></label></div>
 
-    <button type="submit" class="btn-primary" id="submit">Entrar</button>
+  <p class="section">TRANSMISSÃO</p>
+  <div><label>Qualidade da tela</label>
+    <div class="segmented" id="settings-quality">
+      <button type="button" data-value="LOW">Baixa</button>
+      <button type="button" data-value="MEDIUM">Média</button>
+      <button type="button" data-value="HIGH">Alta</button>
+    </div>
+  </div>
 
-    <div class="divider">ou</div>
+  <p class="section">SEGURANÇA</p>
+  <div class="row"><span class="label">Acesso sem aprovação (PIN)</span>
+    <label class="switch"><input type="checkbox" id="settings-unattended" /><span class="track"></span></label></div>
+  <div class="row"><span class="label">PIN de acesso</span>
+    <button type="button" class="btn-ghost" id="change-pin" style="width:auto;padding:8px 14px">Alterar PIN</button></div>
+  <div><label>Tempo para aceitar conexão</label>
+    <div class="duration"><input type="number" id="consent-value" min="1" />
+      <select id="consent-unit"><option value="1">segundos</option><option value="60">minutos</option><option value="3600">horas</option></select></div></div>
+  <div><label>Encerrar sessão inativa</label>
+    <div class="duration"><input type="number" id="inactivity-value" min="1" />
+      <select id="inactivity-unit"><option value="1">segundos</option><option value="60">minutos</option><option value="3600">horas</option></select></div></div>
 
-    <button type="button" class="btn-google" id="google">
-      <svg width="18" height="18" viewBox="0 0 48 48">
-        <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/>
-        <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
-        <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16 44 24 44z"/>
-        <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
-      </svg>
-      Entrar com Google
-    </button>
+  <p class="error" id="settings-error" role="alert"></p>
+  <button type="submit" class="btn-primary">Salvar</button>
+  <button type="button" class="btn-ghost" id="settings-cancel">Cancelar</button>
+</form>
 
-    <p class="link" id="create-account">Não tem conta? Criar conta</p>
+<!-- MODAL PIN -->
+<div class="modal-backdrop" id="pin-modal">
+  <form class="modal" id="pin-form">
+    <h2>Definir PIN</h2>
+    <div><label for="pin-new">Novo PIN (4 a 8 dígitos)</label><input id="pin-new" inputmode="numeric" autocomplete="off" /></div>
+    <div><label for="pin-confirm">Confirmar PIN</label><input id="pin-confirm" inputmode="numeric" autocomplete="off" /></div>
+    <p class="error" id="pin-error" role="alert"></p>
+    <button type="submit" class="btn-primary">Salvar PIN</button>
+    <button type="button" class="btn-ghost" id="pin-cancel">Cancelar</button>
   </form>
+</div>
 
 <script>
-  const form = document.getElementById("login-form");
-  const submit = document.getElementById("submit");
-  const errorBox = document.getElementById("error");
-  const successBox = document.getElementById("success");
+  const invoke = (cmd, args) => window.__TAURI__.core.invoke(cmd, args);
+  const $ = (id) => document.getElementById(id);
+  let state = null;
+  let pendingPin = null;
+  let pinRequired = false;
 
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    errorBox.textContent = "";
-    successBox.textContent = "";
-    submit.disabled = true;
-    submit.textContent = "Entrando…";
-    try {
-      const result = await window.__TAURI__.core.invoke("sign_in_and_register", {
-        email: document.getElementById("email").value.trim(),
-        password: document.getElementById("password").value,
-      });
-      successBox.textContent =
-        `Login OK${result.first_name ? ", " + result.first_name : ""}! ` +
-        `Computador cadastrado (${result.computer_id}), token ${result.masked_token}.`;
-    } catch (error) {
-      errorBox.textContent = String(error);
-    } finally {
-      submit.disabled = false;
-      submit.textContent = "Entrar";
+  function show(view) {
+    document.querySelectorAll(".view").forEach(v => v.classList.toggle("active", v.id === view));
+  }
+
+  function setStatus(kind) {
+    const dot = $("status-dot"), text = $("status-text");
+    if (!state.allow_remote_access) {
+      dot.className = "dot"; text.textContent = "Acesso remoto desativado";
+    } else if (kind === "connected") {
+      dot.className = "dot online"; text.textContent = "Online · pronto para receber acesso";
+    } else if (kind === "disconnected") {
+      dot.className = "dot"; text.textContent = "Offline — tentando reconectar";
+    } else {
+      dot.className = "dot"; text.textContent = "Conectando…";
     }
+  }
+
+  function renderMain() {
+    $("main-name").textContent = state.computer_name || "Meu computador";
+    $("main-email").textContent = state.account_email || "";
+    $("allow-access").checked = state.allow_remote_access;
+    $("main-version").textContent = "v" + state.version;
+    setStatus();
+    show("view-main");
+  }
+
+  function durationToFields(seconds, valueId, unitId) {
+    const units = [3600, 60, 1];
+    const unit = units.find(u => seconds % u === 0) || 1;
+    $(valueId).value = seconds / unit;
+    $(unitId).value = String(unit);
+  }
+  function fieldsToSeconds(valueId, unitId) {
+    return Math.max(1, parseInt($(valueId).value || "1", 10)) * parseInt($(unitId).value, 10);
+  }
+
+  function renderSettings() {
+    $("settings-name").value = state.computer_name || "";
+    $("settings-start").checked = state.start_with_system;
+    $("settings-update").checked = state.auto_update;
+    $("settings-unattended").checked = state.unattended_enabled;
+    document.querySelectorAll("#settings-quality button").forEach(b =>
+      b.classList.toggle("selected", b.dataset.value === state.quality));
+    durationToFields(state.consent_timeout_seconds, "consent-value", "consent-unit");
+    durationToFields(state.inactivity_timeout_seconds, "inactivity-value", "inactivity-unit");
+    pendingPin = null;
+    $("settings-error").textContent = "";
+    show("view-settings");
+  }
+
+  async function init() {
+    state = await invoke("get_state");
+    if (state.registered) renderMain(); else show("view-login");
+    window.__TAURI__.event.listen("agent-event", (event) => setStatus(event.payload));
+  }
+
+  async function afterLogin(pending) {
+    $("register-account").textContent = "Conta: " + pending.email;
+    $("register-name").value = state.default_computer_name;
+    $("register-error").textContent = "";
+    show("view-register");
+  }
+
+  $("view-login").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("login-submit"); btn.disabled = true; btn.textContent = "Entrando…";
+    $("login-error").textContent = "";
+    try {
+      const pending = await invoke("sign_in", {
+        email: $("login-email").value.trim(),
+        password: $("login-password").value,
+      });
+      await afterLogin(pending);
+    } catch (err) { $("login-error").textContent = String(err); }
+    finally { btn.disabled = false; btn.textContent = "Entrar"; }
   });
 
-  document.getElementById("google").addEventListener("click", () => {
-    errorBox.textContent = "Login com Google entra na Fase 2 (protótipo).";
+  $("login-google").addEventListener("click", async () => {
+    $("login-error").textContent = "";
+    try {
+      const pending = await invoke("google_login");
+      await afterLogin(pending);
+    } catch (err) { $("login-error").textContent = String(err); }
   });
-  document.getElementById("create-account").addEventListener("click", () => {
-    errorBox.textContent = "Criar conta entra na Fase 2 (protótipo).";
+
+  $("goto-create").addEventListener("click", () => show("view-create"));
+  $("goto-login").addEventListener("click", () => show("view-login"));
+
+  $("view-create").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("create-submit"); btn.disabled = true;
+    $("create-error").textContent = "";
+    try {
+      const pending = await invoke("create_account", {
+        firstName: $("create-first").value.trim(),
+        lastName: $("create-last").value.trim(),
+        email: $("create-email").value.trim(),
+        password: $("create-password").value,
+      });
+      await afterLogin(pending);
+    } catch (err) { $("create-error").textContent = String(err); }
+    finally { btn.disabled = false; }
   });
+
+  $("view-register").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("register-submit"); btn.disabled = true; btn.textContent = "Cadastrando…";
+    $("register-error").textContent = "";
+    try {
+      state = await invoke("register_computer", { name: $("register-name").value.trim() });
+      renderMain();
+    } catch (err) { $("register-error").textContent = String(err); }
+    finally { btn.disabled = false; btn.textContent = "Cadastrar e conectar"; }
+  });
+
+  $("register-cancel").addEventListener("click", async () => {
+    await invoke("cancel_pending");
+    show("view-login");
+  });
+
+  $("allow-access").addEventListener("change", async (e) => {
+    state = await invoke("set_allow_access", { allow: e.target.checked });
+    setStatus();
+  });
+
+  $("goto-settings").addEventListener("click", renderSettings);
+  $("settings-cancel").addEventListener("click", renderMain);
+
+  $("sign-out").addEventListener("click", async () => {
+    if (!confirm("Sair da conta? O computador fica offline e será preciso cadastrar de novo para voltar.")) return;
+    state = await invoke("sign_out");
+    show("view-login");
+  });
+
+  document.querySelectorAll("#settings-quality button").forEach(b =>
+    b.addEventListener("click", () => {
+      document.querySelectorAll("#settings-quality button").forEach(x => x.classList.remove("selected"));
+      b.classList.add("selected");
+    }));
+
+  function openPinModal(required) {
+    pinRequired = required;
+    $("pin-new").value = ""; $("pin-confirm").value = ""; $("pin-error").textContent = "";
+    $("pin-modal").classList.add("open");
+    $("pin-new").focus();
+  }
+  $("change-pin").addEventListener("click", () => openPinModal(false));
+  $("settings-unattended").addEventListener("change", (e) => {
+    if (e.target.checked && !state.has_pin && !pendingPin) openPinModal(true);
+  });
+  $("pin-cancel").addEventListener("click", () => {
+    $("pin-modal").classList.remove("open");
+    if (pinRequired) $("settings-unattended").checked = false;
+  });
+  $("pin-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const pin = $("pin-new").value.trim();
+    if (!/^\d{4,8}$/.test(pin)) { $("pin-error").textContent = "O PIN precisa ter de 4 a 8 dígitos."; return; }
+    if (pin !== $("pin-confirm").value.trim()) { $("pin-error").textContent = "Os PINs não conferem."; return; }
+    pendingPin = pin;
+    $("pin-modal").classList.remove("open");
+  });
+
+  $("view-settings").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("settings-error").textContent = "";
+    try {
+      state = await invoke("save_settings", { payload: {
+        quality: document.querySelector("#settings-quality button.selected")?.dataset.value || "MEDIUM",
+        start_with_system: $("settings-start").checked,
+        auto_update: $("settings-update").checked,
+        unattended_enabled: $("settings-unattended").checked,
+        new_pin: pendingPin,
+        consent_timeout_seconds: fieldsToSeconds("consent-value", "consent-unit"),
+        inactivity_timeout_seconds: fieldsToSeconds("inactivity-value", "inactivity-unit"),
+      }});
+      renderMain();
+    } catch (err) { $("settings-error").textContent = String(err); }
+  });
+
+  init();
 </script>
 </body>
 </html>
