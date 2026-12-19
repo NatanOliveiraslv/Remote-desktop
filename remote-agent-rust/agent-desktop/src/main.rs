@@ -31,6 +31,7 @@ struct AppState {
     pending_session: Option<(String, String)>, // (session_id, requested_by)
     active_session: Option<String>,
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    connected: bool,
 }
 
 type SharedState = Mutex<AppState>;
@@ -138,9 +139,18 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
             while let Some(event) = events_rx.recv().await {
                 match event {
                     AgentEvent::Connected => {
+                        {
+                            let state = app_handle.state::<SharedState>();
+                            state.lock().unwrap().connected = true;
+                        }
+                        eprintln!("[agent] conectado ao servidor");
                         let _ = app_handle.emit("agent-event", "connected");
                     }
                     AgentEvent::Disconnected => {
+                        {
+                            let state = app_handle.state::<SharedState>();
+                            state.lock().unwrap().connected = false;
+                        }
                         end_session(&app_handle);
                         let _ = app_handle.emit("agent-event", "disconnected");
                     }
@@ -395,6 +405,7 @@ fn send_message(app: &AppHandle, message: AgentMessage) {
 }
 
 fn handle_server_message(app: &AppHandle, message: ServerMessage) {
+    eprintln!("[agent] mensagem do servidor: {message:?}");
     match message {
         ServerMessage::RemoteConnectionRequest {
             requested_by,
@@ -430,6 +441,10 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                             Some((remote_session_id.clone(), requested_by.clone()));
                         guard.settings.consent_timeout_seconds
                     };
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
                     let _ = app.emit(
                         "consent-request",
                         serde_json::json!({

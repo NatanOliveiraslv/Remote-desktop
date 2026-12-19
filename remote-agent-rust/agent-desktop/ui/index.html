@@ -412,6 +412,22 @@
     $("session-bar").style.display = "none";
   });
 
+  // Fallback: se o evento de consentimento se perder, o polling mostra o modal.
+  setInterval(async () => {
+    try {
+      const state = await invoke("get_state");
+      if (state.registered) {
+        setStatus(!state.allowAccess ? "disabled" : state.connected ? "connected" : "disconnected");
+      }
+      if (state.pendingConsent && !$("consent-modal").classList.contains("open")) {
+        $("consent-initial").textContent = state.pendingConsent.charAt(0).toUpperCase();
+        $("consent-title").textContent = state.pendingConsent + " quer acessar este computador";
+        $("consent-subtitle").textContent = "Aceite apenas se você reconhece quem está pedindo.";
+        $("consent-modal").classList.add("open");
+      }
+    } catch (e) { /* janela ainda carregando */ }
+  }, 2000);
+
   init();
 </script>
 </body>

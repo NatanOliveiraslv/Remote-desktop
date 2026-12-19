@@ -107,7 +107,8 @@ pub async fn run_connection(
                 }
                 let _ = events.send(AgentEvent::Disconnected).await;
             }
-            Err(_) => {
+            Err(error) => {
+                eprintln!("[agent] falha ao conectar no servidor: {error:#}");
                 let _ = events.send(AgentEvent::Disconnected).await;
             }
         }
