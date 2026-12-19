@@ -5,11 +5,13 @@
 //! credenciais. Captura de tela, input, bandeja e UI ficam nas camadas de
 //! plataforma (desktop/Android/iOS) atrás de traits.
 
+pub mod api;
 pub mod config;
 pub mod consent;
 pub mod credentials;
 pub mod files;
 pub mod protocol;
+pub mod ws;
 
 /// Traits que cada plataforma implementa (Fase 2 em diante).
 pub mod platform {
