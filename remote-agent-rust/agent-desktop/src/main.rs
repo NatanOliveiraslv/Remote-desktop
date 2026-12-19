@@ -226,8 +226,10 @@ fn close_window(app: &AppHandle, label: &str) {
 /// Navegação entre telas pedida pelo frontend: abre a janela nova e
 /// fecha a atual (configurações abre sem fechar a principal; "close"
 /// só fecha a janela atual, ex.: salvar/cancelar configurações).
+// Async de propósito: criar janela dentro de comando síncrono (thread
+// principal) trava o WebView2 no Windows — janela branca e sem fechar.
 #[tauri::command]
-fn show_window(page: String, app: AppHandle, window: tauri::WebviewWindow) {
+async fn show_window(page: String, app: AppHandle, window: tauri::WebviewWindow) {
     if page == "close" {
         let _ = window.close();
         return;
