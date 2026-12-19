@@ -120,6 +120,12 @@
     </div>
     <label class="switch"><input type="checkbox" id="allow-access" /><span class="track"></span></label>
   </div>
+  <div class="card" id="session-bar" style="display:none">
+    <div class="row">
+      <span id="session-text">Conectado</span>
+      <button class="btn-ghost" id="end-session" style="width:auto;padding:8px 14px;color:var(--danger)">Encerrar</button>
+    </div>
+  </div>
   <button class="btn-ghost" id="goto-settings">Configurações</button>
   <div class="footer">
     <span class="link" id="sign-out">Sair da conta</span>
@@ -174,6 +180,16 @@
     <button type="submit" class="btn-primary">Salvar PIN</button>
     <button type="button" class="btn-ghost" id="pin-cancel">Cancelar</button>
   </form>
+</div>
+
+<div class="modal-backdrop" id="consent-modal">
+  <div class="modal">
+    <div class="logo" style="width:52px;height:52px;border-radius:50%"><span id="consent-initial" style="font-size:22px;font-weight:700;color:#fff">N</span></div>
+    <h2 id="consent-title">Quer acessar este computador</h2>
+    <p class="subtitle" id="consent-subtitle"></p>
+    <button class="btn-primary" id="consent-accept" style="background:#1f9d63">Aceitar</button>
+    <button class="btn-ghost" id="consent-reject">Recusar</button>
+  </div>
 </div>
 
 <script>
@@ -237,6 +253,26 @@
     state = await invoke("get_state");
     if (state.registered) renderMain(); else show("view-login");
     window.__TAURI__.event.listen("agent-event", (event) => setStatus(event.payload));
+    window.__TAURI__.event.listen("consent-request", (event) => {
+      const name = event.payload.requestedBy || "Alguém";
+      $("consent-initial").textContent = name.charAt(0).toUpperCase();
+      $("consent-title").textContent = name + " quer acessar este computador";
+      $("consent-subtitle").textContent = "Aceite apenas se você reconhece quem está pedindo.";
+      $("consent-modal").classList.add("open");
+    });
+    window.__TAURI__.event.listen("consent-expired", () => {
+      $("consent-modal").classList.remove("open");
+    });
+    window.__TAURI__.event.listen("session-started", (event) => {
+      $("consent-modal").classList.remove("open");
+      $("session-text").textContent = (event.payload.requestedBy || "Alguém") + " está conectado";
+      $("session-bar").style.display = "flex";
+      renderMain();
+      $("session-bar").style.display = "flex";
+    });
+    window.__TAURI__.event.listen("session-ended", () => {
+      $("session-bar").style.display = "none";
+    });
   }
 
   async function afterLogin(pending) {
@@ -361,6 +397,19 @@
       }});
       renderMain();
     } catch (err) { $("settings-error").textContent = String(err); }
+  });
+
+  $("consent-accept").addEventListener("click", async () => {
+    $("consent-modal").classList.remove("open");
+    await invoke("consent_response", { accept: true });
+  });
+  $("consent-reject").addEventListener("click", async () => {
+    $("consent-modal").classList.remove("open");
+    await invoke("consent_response", { accept: false });
+  });
+  $("end-session").addEventListener("click", async () => {
+    await invoke("end_active_session");
+    $("session-bar").style.display = "none";
   });
 
   init();

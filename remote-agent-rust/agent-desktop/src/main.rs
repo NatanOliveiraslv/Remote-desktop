@@ -10,7 +10,9 @@ use agent_core::api::{email_from_access_token, ApiClient};
 use agent_core::config::{parse_properties, AgentSettings, QualityPreset};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
-use agent_core::ws::{run_connection, AgentEvent};
+use agent_core::consent::{decide, ConsentDecision};
+use agent_core::protocol::{AgentMessage, ServerMessage};
+use agent_core::ws::{run_connection, AgentCommand, AgentEvent};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
@@ -25,7 +27,10 @@ struct AppState {
     pending_email: Option<String>,
     pending_first_name: String,
     connection: Option<tauri::async_runtime::JoinHandle<()>>,
-    commands: Option<mpsc::Sender<agent_core::protocol::AgentMessage>>,
+    commands: Option<mpsc::Sender<AgentCommand>>,
+    pending_session: Option<(String, String)>, // (session_id, requested_by)
+    active_session: Option<String>,
+    capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 type SharedState = Mutex<AppState>;
@@ -131,13 +136,19 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
     state.connection = Some(tauri::async_runtime::spawn(async move {
         let forward = tauri::async_runtime::spawn(async move {
             while let Some(event) = events_rx.recv().await {
-                let kind = match &event {
-                    AgentEvent::Connected => "connected",
-                    AgentEvent::Disconnected => "disconnected",
-                    AgentEvent::Message(_) => "message",
-                    AgentEvent::Binary(_) => "binary",
-                };
-                let _ = app_handle.emit("agent-event", kind);
+                match event {
+                    AgentEvent::Connected => {
+                        let _ = app_handle.emit("agent-event", "connected");
+                    }
+                    AgentEvent::Disconnected => {
+                        end_session(&app_handle);
+                        let _ = app_handle.emit("agent-event", "disconnected");
+                    }
+                    AgentEvent::Message(message) => {
+                        handle_server_message(&app_handle, message);
+                    }
+                    AgentEvent::Binary(_) => {}
+                }
             }
         });
         run_connection(credentials, unattended, events_tx, commands_rx).await;
@@ -372,6 +383,386 @@ fn save_settings(
     Ok(ui_state(&guard))
 }
 
+fn send_message(app: &AppHandle, message: AgentMessage) {
+    let sender = {
+        let state = app.state::<SharedState>();
+        let guard = state.lock().unwrap();
+        guard.commands.clone()
+    };
+    if let Some(sender) = sender {
+        let _ = sender.try_send(AgentCommand::Message(message));
+    }
+}
+
+fn handle_server_message(app: &AppHandle, message: ServerMessage) {
+    match message {
+        ServerMessage::RemoteConnectionRequest {
+            requested_by,
+            remote_session_id,
+            pin,
+            ..
+        } => {
+            let decision = {
+                let state = app.state::<SharedState>();
+                let guard = state.lock().unwrap();
+                decide(
+                    guard.settings.unattended_enabled,
+                    guard.settings.pin_hash.as_deref(),
+                    pin.as_deref(),
+                )
+            };
+            match decision {
+                ConsentDecision::AcceptUnattended => {
+                    accept_session(app, remote_session_id, requested_by)
+                }
+                ConsentDecision::Reject => send_message(
+                    app,
+                    AgentMessage::ConnectionRejected {
+                        remote_session_id,
+                        reason: Some("PIN incorreto".to_string()),
+                    },
+                ),
+                ConsentDecision::AskUser => {
+                    let timeout = {
+                        let state = app.state::<SharedState>();
+                        let mut guard = state.lock().unwrap();
+                        guard.pending_session =
+                            Some((remote_session_id.clone(), requested_by.clone()));
+                        guard.settings.consent_timeout_seconds
+                    };
+                    let _ = app.emit(
+                        "consent-request",
+                        serde_json::json!({
+                            "sessionId": remote_session_id,
+                            "requestedBy": requested_by,
+                        }),
+                    );
+                    // Recusa automática silenciosa após o tempo configurado.
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(timeout)).await;
+                        let expired = {
+                            let state = app_handle.state::<SharedState>();
+                            let mut guard = state.lock().unwrap();
+                            if guard
+                                .pending_session
+                                .as_ref()
+                                .map(|(id, _)| id == &remote_session_id)
+                                .unwrap_or(false)
+                            {
+                                guard.pending_session = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if expired {
+                            let _ = app_handle.emit("consent-expired", remote_session_id.clone());
+                            send_message(
+                                &app_handle,
+                                AgentMessage::ConnectionRejected {
+                                    remote_session_id,
+                                    reason: Some("Tempo esgotado".to_string()),
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        ServerMessage::RemoteSessionClosed { .. }
+        | ServerMessage::RemoteConnectionClosed { .. } => {
+            end_session(app);
+            let _ = app.emit("session-ended", ());
+        }
+        other => inject_input(other),
+    }
+}
+
+fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
+    let (width, height) = screen_size();
+    let commands = {
+        let state = app.state::<SharedState>();
+        let mut guard = state.lock().unwrap();
+        guard.pending_session = None;
+        guard.active_session = Some(session_id.clone());
+        guard.commands.clone()
+    };
+    send_message(
+        app,
+        AgentMessage::ConnectionAccepted {
+            remote_session_id: session_id,
+            screen_width: width,
+            screen_height: height,
+        },
+    );
+    let _ = app.emit(
+        "session-started",
+        serde_json::json!({ "requestedBy": requested_by }),
+    );
+    if let Some(commands) = commands {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let state = app.state::<SharedState>();
+            let mut guard = state.lock().unwrap();
+            guard.capture_stop = Some(stop.clone());
+        }
+        let quality = {
+            let state = app.state::<SharedState>();
+            let guard = state.lock().unwrap();
+            guard.settings.quality
+        };
+        std::thread::spawn(move || capture_loop(commands, stop, quality));
+    }
+}
+
+fn end_session(app: &AppHandle) {
+    let state = app.state::<SharedState>();
+    let mut guard = state.lock().unwrap();
+    guard.active_session = None;
+    guard.pending_session = None;
+    if let Some(stop) = guard.capture_stop.take() {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>) {
+    let pending = {
+        let mut guard = state.lock().unwrap();
+        guard.pending_session.take()
+    };
+    if let Some((session_id, requested_by)) = pending {
+        if accept {
+            accept_session(&app, session_id, requested_by);
+        } else {
+            send_message(
+                &app,
+                AgentMessage::ConnectionRejected {
+                    remote_session_id: session_id,
+                    reason: Some("Recusado pelo usuário".to_string()),
+                },
+            );
+        }
+    }
+}
+
+#[tauri::command]
+fn end_active_session(app: AppHandle, state: State<'_, SharedState>) {
+    let session_id = {
+        let guard = state.lock().unwrap();
+        guard.active_session.clone()
+    };
+    if let Some(session_id) = session_id {
+        send_message(
+            &app,
+            AgentMessage::RemoteSessionClosed {
+                remote_session_id: session_id,
+            },
+        );
+    }
+    end_session(&app);
+    let _ = app.emit("session-ended", ());
+}
+
+#[cfg(windows)]
+fn screen_size() -> (u32, u32) {
+    xcap::Monitor::all()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .into_iter()
+                .find(|m| m.is_primary())
+                .map(|m| (m.width().unwrap_or(1920), m.height().unwrap_or(1080)))
+        })
+        .unwrap_or((1920, 1080))
+}
+
+#[cfg(not(windows))]
+fn screen_size() -> (u32, u32) {
+    (1920, 1080)
+}
+
+/// Captura e transmite frames no formato de tiles que o client atual
+/// entende (ver DirtyRectEngine.java): header de 16 bytes + tiles JPEG.
+/// Por enquanto todo frame é keyframe com todos os tiles; o diff de
+/// tiles sujos entra como otimização depois.
+#[cfg(windows)]
+fn capture_loop(
+    commands: mpsc::Sender<AgentCommand>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quality: QualityPreset,
+) {
+    use std::io::Cursor;
+
+    let monitors = match xcap::Monitor::all() {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let Some(monitor) = monitors.into_iter().find(|m| m.is_primary()) else {
+        return;
+    };
+    let tile_size: u32 = 256;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let started = std::time::Instant::now();
+        let Ok(frame) = monitor.capture_image() else {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        };
+        let mut image = image::DynamicImage::ImageRgba8(frame);
+        if image.width() > quality.max_width() {
+            let height = image.height() * quality.max_width() / image.width();
+            image = image.resize(
+                quality.max_width(),
+                height,
+                image::imageops::FilterType::Triangle,
+            );
+        }
+        let (width, height) = (image.width(), image.height());
+        let cols = width.div_ceil(tile_size);
+        let rows = height.div_ceil(tile_size);
+        let mut payload = Vec::new();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        payload.extend_from_slice(&timestamp.to_be_bytes());
+        payload.extend_from_slice(&(width as u16).to_be_bytes());
+        payload.extend_from_slice(&(height as u16).to_be_bytes());
+        payload.extend_from_slice(&(tile_size as u16).to_be_bytes());
+        payload.push(1); // flags: keyframe
+        payload.push((cols * rows).min(255) as u8);
+        let jpeg_quality = (quality.base_quality() * 100.0) as u8;
+        for row in 0..rows {
+            for col in 0..cols {
+                let x = col * tile_size;
+                let y = row * tile_size;
+                let w = tile_size.min(width - x);
+                let h = tile_size.min(height - y);
+                let tile = image.crop_imm(x, y, w, h);
+                let mut jpeg = Vec::new();
+                let mut cursor = Cursor::new(&mut jpeg);
+                let encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
+                if tile.write_with_encoder(encoder).is_err() {
+                    continue;
+                }
+                payload.push(col as u8);
+                payload.push(row as u8);
+                payload.extend_from_slice(&(w as u16).to_be_bytes());
+                payload.extend_from_slice(&(h as u16).to_be_bytes());
+                payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+                payload.extend_from_slice(&jpeg);
+            }
+        }
+        if commands.try_send(AgentCommand::Binary(payload)).is_err() {
+            // Canal cheio ou fechado: pula o frame em vez de acumular atraso.
+            if commands.is_closed() {
+                break;
+            }
+        }
+        let elapsed = started.elapsed();
+        let target = std::time::Duration::from_millis(83); // ~12 FPS
+        if elapsed < target {
+            std::thread::sleep(target - elapsed);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn capture_loop(
+    _commands: mpsc::Sender<AgentCommand>,
+    _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _quality: QualityPreset,
+) {
+}
+
+/// Injeção de input no Windows via enigo (mouse/teclado).
+#[cfg(windows)]
+fn inject_input(message: ServerMessage) {
+    use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+
+    let Ok(mut enigo) = Enigo::new(&Settings::default()) else {
+        return;
+    };
+    match message {
+        ServerMessage::MouseMove { x, y } => {
+            let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+        }
+        ServerMessage::MouseButtonDown { button } => {
+            let _ = enigo.button(mouse_button(&button), Direction::Press);
+        }
+        ServerMessage::MouseButtonUp { button } => {
+            let _ = enigo.button(mouse_button(&button), Direction::Release);
+        }
+        ServerMessage::MouseWheel { delta } => {
+            let _ = enigo.scroll(delta, enigo::Axis::Vertical);
+        }
+        ServerMessage::KeyDown { code } => {
+            if let Some(key) = key_from_code(&code) {
+                let _ = enigo.key(key, Direction::Press);
+            }
+        }
+        ServerMessage::KeyUp { code } => {
+            if let Some(key) = key_from_code(&code) {
+                let _ = enigo.key(key, Direction::Release);
+            }
+        }
+        ServerMessage::TypeText { text } => {
+            let _ = enigo.text(&text);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+fn mouse_button(name: &str) -> enigo::Button {
+    match name {
+        "RIGHT" => enigo::Button::Right,
+        "MIDDLE" => enigo::Button::Middle,
+        _ => enigo::Button::Left,
+    }
+}
+
+#[cfg(windows)]
+fn key_from_code(code: &str) -> Option<enigo::Key> {
+    use enigo::Key;
+    Some(match code {
+        "Enter" => Key::Return,
+        "Escape" => Key::Escape,
+        "Backspace" => Key::Backspace,
+        "Tab" => Key::Tab,
+        "Space" => Key::Space,
+        "ShiftLeft" | "ShiftRight" => Key::Shift,
+        "ControlLeft" | "ControlRight" => Key::Control,
+        "AltLeft" | "AltRight" => Key::Alt,
+        "MetaLeft" | "MetaRight" => Key::Meta,
+        "ArrowUp" => Key::UpArrow,
+        "ArrowDown" => Key::DownArrow,
+        "ArrowLeft" => Key::LeftArrow,
+        "ArrowRight" => Key::RightArrow,
+        "Delete" => Key::Delete,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        _ => {
+            // KeyA..KeyZ, Digit0..Digit9
+            if let Some(letter) = code.strip_prefix("Key") {
+                Key::Unicode(letter.chars().next()?.to_ascii_lowercase())
+            } else if let Some(digit) = code.strip_prefix("Digit") {
+                Key::Unicode(digit.chars().next()?)
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn inject_input(_message: ServerMessage) {}
+
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -392,7 +783,9 @@ fn main() {
             cancel_pending,
             sign_out,
             set_allow_access,
-            save_settings
+            save_settings,
+            consent_response,
+            end_active_session
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o agent desktop");

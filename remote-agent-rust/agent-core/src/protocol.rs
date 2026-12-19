@@ -73,6 +73,10 @@ pub enum AgentMessage {
     ConnectionAccepted {
         #[serde(rename = "remoteSessionId")]
         remote_session_id: String,
+        #[serde(rename = "screenWidth")]
+        screen_width: u32,
+        #[serde(rename = "screenHeight")]
+        screen_height: u32,
     },
     #[serde(rename = "CONNECTION_REJECTED")]
     ConnectionRejected {

@@ -17,6 +17,13 @@ use crate::protocol::{parse_server_message, AgentMessage, ServerMessage};
 
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
+/// Comandos da camada de plataforma para o servidor.
+#[derive(Debug)]
+pub enum AgentCommand {
+    Message(AgentMessage),
+    Binary(Vec<u8>),
+}
+
 #[derive(Debug)]
 pub enum AgentEvent {
     Connected,
@@ -43,7 +50,7 @@ pub async fn run_connection(
     credentials: AgentCredentials,
     unattended_enabled: bool,
     events: mpsc::Sender<AgentEvent>,
-    mut commands: mpsc::Receiver<AgentMessage>,
+    mut commands: mpsc::Receiver<AgentCommand>,
 ) {
     loop {
         match connect_once(&credentials).await {
@@ -60,8 +67,13 @@ pub async fn run_connection(
                     tokio::select! {
                         command = commands.recv() => {
                             match command {
-                                Some(message) => {
+                                Some(AgentCommand::Message(message)) => {
                                     if ws.send(Message::Text(message.to_json().into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(AgentCommand::Binary(data)) => {
+                                    if ws.send(Message::Binary(data.into())).await.is_err() {
                                         break;
                                     }
                                 }
