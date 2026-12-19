@@ -468,7 +468,7 @@ fn cancel_pending(state: State<'_, SharedState>) {
 }
 
 #[tauri::command]
-async fn sign_out(app: AppHandle, state: State<'_, SharedState>) -> UiState {
+async fn sign_out(app: AppHandle, state: State<'_, SharedState>) -> Result<UiState, String> {
     let mut guard = state.lock().unwrap();
     stop_connection(&mut guard);
     guard.credentials = None;
@@ -480,7 +480,7 @@ async fn sign_out(app: AppHandle, state: State<'_, SharedState>) -> UiState {
     drop(guard);
     close_window(&app, "settings");
     let guard = state.lock().unwrap();
-    ui_state(&guard)
+    Ok(ui_state(&guard))
 }
 
 #[tauri::command]
@@ -724,7 +724,7 @@ fn end_session(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>) {
+async fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
     let pending = {
         let mut guard = state.lock().unwrap();
         guard.pending_session.take()
@@ -743,10 +743,11 @@ async fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedS
             );
         }
     }
+    Ok(())
 }
 
 #[tauri::command]
-async fn end_active_session(app: AppHandle, state: State<'_, SharedState>) {
+async fn end_active_session(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
     let session_id = {
         let guard = state.lock().unwrap();
         guard.active_session.clone()
@@ -761,6 +762,7 @@ async fn end_active_session(app: AppHandle, state: State<'_, SharedState>) {
     }
     end_session(&app);
     let _ = app.emit("session-ended", ());
+    Ok(())
 }
 
 #[cfg(windows)]
