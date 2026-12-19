@@ -618,6 +618,10 @@ fn capture_loop(
         return;
     };
     let tile_size: u32 = 256;
+    // Diff de tiles: só envia os que mudaram (keyframe no início e a
+    // cada ~5s). Sem isso, todo frame ia completo e ficava muito lento.
+    let mut previous: Vec<Vec<u8>> = Vec::new();
+    let mut frame_count: u64 = 0;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         let started = std::time::Instant::now();
         let Ok(frame) = monitor.capture_image() else {
@@ -636,6 +640,43 @@ fn capture_loop(
         let (width, height) = (image.width(), image.height());
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
+        let keyframe = frame_count % 60 == 0 || previous.len() != (cols * rows) as usize;
+        frame_count += 1;
+
+        // Coleta tiles sujos primeiro (precisa da contagem pro header).
+        let mut dirty: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let mut current: Vec<Vec<u8>> = Vec::with_capacity((cols * rows) as usize);
+        let jpeg_quality = (quality.base_quality() * 100.0) as u8;
+        for row in 0..rows {
+            for col in 0..cols {
+                let x = col * tile_size;
+                let y = row * tile_size;
+                let w = tile_size.min(width - x);
+                let h = tile_size.min(height - y);
+                let tile = image.crop_imm(x, y, w, h);
+                let raw = tile.to_rgba8().into_raw();
+                let index = (row * cols + col) as usize;
+                let changed = keyframe
+                    || previous.get(index).map(|old| old != &raw).unwrap_or(true);
+                current.push(raw);
+                if !changed {
+                    continue;
+                }
+                let mut jpeg = Vec::new();
+                let mut cursor = Cursor::new(&mut jpeg);
+                let encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
+                if tile.write_with_encoder(encoder).is_ok() {
+                    dirty.push((col, row, jpeg));
+                }
+            }
+        }
+        previous = current;
+        if dirty.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            continue;
+        }
+
         let mut payload = Vec::new();
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -645,36 +686,20 @@ fn capture_loop(
         payload.extend_from_slice(&(width as u16).to_be_bytes());
         payload.extend_from_slice(&(height as u16).to_be_bytes());
         payload.extend_from_slice(&(tile_size as u16).to_be_bytes());
-        payload.push(1); // flags: keyframe
-        payload.push((cols * rows).min(255) as u8);
-        let jpeg_quality = (quality.base_quality() * 100.0) as u8;
-        for row in 0..rows {
-            for col in 0..cols {
-                let x = col * tile_size;
-                let y = row * tile_size;
-                let w = tile_size.min(width - x);
-                let h = tile_size.min(height - y);
-                let tile = image.crop_imm(x, y, w, h);
-                let mut jpeg = Vec::new();
-                let mut cursor = Cursor::new(&mut jpeg);
-                let encoder =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
-                if tile.write_with_encoder(encoder).is_err() {
-                    continue;
-                }
-                payload.push(col as u8);
-                payload.push(row as u8);
-                payload.extend_from_slice(&(w as u16).to_be_bytes());
-                payload.extend_from_slice(&(h as u16).to_be_bytes());
-                payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
-                payload.extend_from_slice(&jpeg);
-            }
+        payload.push(if keyframe { 1 } else { 0 });
+        payload.push(dirty.len().min(255) as u8);
+        for (col, row, jpeg) in &dirty {
+            let w = tile_size.min(width - col * tile_size);
+            let h = tile_size.min(height - row * tile_size);
+            payload.push(*col as u8);
+            payload.push(*row as u8);
+            payload.extend_from_slice(&(w as u16).to_be_bytes());
+            payload.extend_from_slice(&(h as u16).to_be_bytes());
+            payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+            payload.extend_from_slice(jpeg);
         }
-        if commands.try_send(AgentCommand::Binary(payload)).is_err() {
-            // Canal cheio ou fechado: pula o frame em vez de acumular atraso.
-            if commands.is_closed() {
-                break;
-            }
+        if commands.try_send(AgentCommand::Binary(payload)).is_err() && commands.is_closed() {
+            break;
         }
         let elapsed = started.elapsed();
         let target = std::time::Duration::from_millis(83); // ~12 FPS
