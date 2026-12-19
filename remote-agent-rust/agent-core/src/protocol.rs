@@ -31,12 +31,34 @@ pub enum ServerMessage {
     },
     #[serde(rename = "MOUSE_MOVE")]
     MouseMove { x: i32, y: i32 },
+    /// O client manda x/y junto (no celular não há MOUSE_MOVE antes do
+    /// toque): o agent move o mouse pra posição antes de clicar, igual
+    /// ao Java. Opcionais pra compatibilidade com clientes antigos.
     #[serde(rename = "MOUSE_BUTTON_DOWN")]
-    MouseButtonDown { button: String },
+    MouseButtonDown {
+        button: String,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
     #[serde(rename = "MOUSE_BUTTON_UP")]
-    MouseButtonUp { button: String },
+    MouseButtonUp {
+        button: String,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
     #[serde(rename = "MOUSE_WHEEL")]
-    MouseWheel { delta: i32 },
+    MouseWheel {
+        #[serde(rename = "deltaY", alias = "delta")]
+        delta: i32,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
     #[serde(rename = "KEY_DOWN")]
     KeyDown { code: String },
     #[serde(rename = "KEY_UP")]
@@ -117,6 +139,41 @@ mod tests {
                 requested_by: "natan@teste.com".into(),
                 remote_session_id: "05aa5b88-9c0f-471b-96d0-0960d977861d".into(),
                 pin: None,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_mouse_button_with_coordinates_from_touch() {
+        // Toque no celular: DOWN/UP chegam com x/y, sem MOUSE_MOVE antes.
+        let down =
+            parse_server_message(r#"{"type":"MOUSE_BUTTON_DOWN","button":"LEFT","x":640,"y":360}"#)
+                .unwrap();
+        assert_eq!(
+            down,
+            ServerMessage::MouseButtonDown {
+                button: "LEFT".into(),
+                x: Some(640),
+                y: Some(360),
+            }
+        );
+        let up = parse_server_message(r#"{"type":"MOUSE_BUTTON_UP","button":"LEFT"}"#).unwrap();
+        assert_eq!(
+            up,
+            ServerMessage::MouseButtonUp {
+                button: "LEFT".into(),
+                x: None,
+                y: None,
+            }
+        );
+        let wheel =
+            parse_server_message(r#"{"type":"MOUSE_WHEEL","x":100,"y":200,"deltaY":-3}"#).unwrap();
+        assert_eq!(
+            wheel,
+            ServerMessage::MouseWheel {
+                delta: -3,
+                x: Some(100),
+                y: Some(200),
             }
         );
     }

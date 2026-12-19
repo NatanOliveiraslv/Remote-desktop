@@ -2,33 +2,31 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8" />
-<style>
-  * { box-sizing: border-box; margin: 0; font-family: "Segoe UI", system-ui, sans-serif; }
-  body { background: #12161b; color: #ecf0f4; display: flex; align-items: center; gap: 12px; padding: 10px 14px; border: 1px solid #36404d; border-radius: 12px; height: 100vh; }
-  .dot { width: 10px; height: 10px; border-radius: 50%; background: #3ddc97; flex: none; }
-  #text { font-size: 14px; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #timer { color: #9aa6b2; font-size: 13px; font-variant-numeric: tabular-nums; }
-  button { background: #c33737; color: #fff; border: 0; border-radius: 8px; padding: 7px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
-</style>
+<title>Sessão remota</title>
+<link rel="stylesheet" href="style.css" />
+<style>body{padding:0;background:transparent}</style>
 </head>
 <body>
-  <span class="dot"></span>
-  <span id="text">Conectado</span>
-  <span id="timer">00:00</span>
-  <button id="end">Encerrar</button>
+<div class="overlay">
+  <div class="top">
+    <span style="color:var(--success)">●</span>
+    <div><div class="who" id="who">Conectado</div><div class="dest">Arquivos recebidos em: Downloads/RemoteDesktop</div></div>
+    <span class="timer" id="timer">00:00</span>
+    <button class="chip send" id="send-file" disabled title="Transferência de arquivos ainda não implementada no agent Rust">Enviar arquivo</button>
+    <button class="chip stop" id="end">Encerrar</button>
+  </div>
+</div>
+<script src="common.js"></script>
 <script>
-  const params = new URLSearchParams(location.search);
-  const who = params.get("who") || "Alguém";
-  document.getElementById("text").textContent = who + " está conectado";
+  const who = new URLSearchParams(location.search).get("who") || "Alguém";
+  $("who").textContent = who + " está conectado";
   const started = Date.now();
   setInterval(() => {
     const s = Math.floor((Date.now() - started) / 1000);
-    document.getElementById("timer").textContent =
+    $("timer").textContent =
       String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
   }, 1000);
-  document.getElementById("end").addEventListener("click", () => {
-    window.__TAURI__.core.invoke("end_active_session");
-  });
+  $("end").addEventListener("click", () => invoke("end_active_session"));
 </script>
 </body>
 </html>

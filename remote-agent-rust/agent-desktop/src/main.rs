@@ -8,9 +8,9 @@ use std::sync::Mutex;
 
 use agent_core::api::{email_from_access_token, ApiClient};
 use agent_core::config::{parse_properties, AgentSettings, QualityPreset};
+use agent_core::consent::{decide, ConsentDecision};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
-use agent_core::consent::{decide, ConsentDecision};
 use agent_core::protocol::{AgentMessage, ServerMessage};
 use agent_core::ws::{run_connection, AgentCommand, AgentEvent};
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,8 @@ struct AppState {
     active_session: Option<String>,
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     connected: bool,
+    connected_since: Option<u64>,
+    last_access: Option<(String, u64)>, // (requested_by, epoch secs)
 }
 
 type SharedState = Mutex<AppState>;
@@ -94,6 +96,14 @@ struct UiState {
     inactivity_timeout_seconds: u64,
     version: String,
     default_computer_name: String,
+    connected: bool,
+    connected_since: Option<u64>,
+    pending_consent: Option<String>,
+    pending_email: Option<String>,
+    account_first_name: Option<String>,
+    last_access_by: Option<String>,
+    last_access_at: Option<u64>,
+    operating_system: String,
 }
 
 fn ui_state(state: &AppState) -> UiState {
@@ -118,6 +128,116 @@ fn ui_state(state: &AppState) -> UiState {
         default_computer_name: std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "Meu computador".to_string()),
+        connected: state.connected,
+        connected_since: state.connected_since,
+        pending_consent: state
+            .pending_session
+            .as_ref()
+            .map(|(_, requested_by)| requested_by.clone()),
+        pending_email: state.pending_email.clone(),
+        account_first_name: state.settings.account_first_name.clone(),
+        last_access_by: state.last_access.as_ref().map(|(by, _)| by.clone()),
+        last_access_at: state.last_access.as_ref().map(|(_, at)| *at),
+        operating_system: match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        }
+        .to_string(),
+    }
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Janelas separadas por tela, como o layout v2 aprovado:
+/// (label, página, título, largura, altura).
+fn window_spec(page: &str) -> Option<(&'static str, &'static str, &'static str, f64, f64)> {
+    Some(match page {
+        "login" => ("login", "login.html", "Remote Agent", 380.0, 560.0),
+        "create-account" => (
+            "create-account",
+            "create-account.html",
+            "Criar conta — Remote Agent",
+            380.0,
+            640.0,
+        ),
+        "register" => ("register", "register.html", "Remote Agent", 380.0, 520.0),
+        "main" => ("main", "main.html", "Remote Agent", 380.0, 540.0),
+        "settings" => (
+            "settings",
+            "settings.html",
+            "Configurações — Remote Agent",
+            460.0,
+            780.0,
+        ),
+        "consent" => (
+            "consent",
+            "consent.html",
+            "Pedido de acesso remoto",
+            460.0,
+            240.0,
+        ),
+        _ => return None,
+    })
+}
+
+/// Cria a janela da tela (ou traz a existente pra frente).
+fn open_window(app: &AppHandle, page: &str) -> Option<tauri::WebviewWindow> {
+    let (label, file, title, width, height) = window_spec(page)?;
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Some(window);
+    }
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App(file.into()))
+            .title(title)
+            .inner_size(width, height)
+            .resizable(page == "settings")
+            .center();
+    if page == "consent" {
+        builder = builder.always_on_top(true);
+    }
+    match builder.build() {
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
+            Some(window)
+        }
+        Err(error) => {
+            eprintln!("[agent] falha ao abrir janela {label}: {error}");
+            None
+        }
+    }
+}
+
+fn close_window(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.close();
+    }
+}
+
+/// Navegação entre telas pedida pelo frontend: abre a janela nova e
+/// fecha a atual (configurações abre sem fechar a principal; "close"
+/// só fecha a janela atual, ex.: salvar/cancelar configurações).
+#[tauri::command]
+fn show_window(page: String, app: AppHandle, window: tauri::WebviewWindow) {
+    if page == "close" {
+        let _ = window.close();
+        return;
+    }
+    let Some((label, ..)) = window_spec(&page) else {
+        return;
+    };
+    open_window(&app, &page);
+    if page != "settings" && window.label() != label {
+        let _ = window.close();
     }
 }
 
@@ -141,7 +261,9 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
                     AgentEvent::Connected => {
                         {
                             let state = app_handle.state::<SharedState>();
-                            state.lock().unwrap().connected = true;
+                            let mut guard = state.lock().unwrap();
+                            guard.connected = true;
+                            guard.connected_since = Some(epoch_secs());
                         }
                         eprintln!("[agent] conectado ao servidor");
                         let _ = app_handle.emit("agent-event", "connected");
@@ -149,7 +271,9 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
                     AgentEvent::Disconnected => {
                         {
                             let state = app_handle.state::<SharedState>();
-                            state.lock().unwrap().connected = false;
+                            let mut guard = state.lock().unwrap();
+                            guard.connected = false;
+                            guard.connected_since = None;
                         }
                         end_session(&app_handle);
                         let _ = app_handle.emit("agent-event", "disconnected");
@@ -171,6 +295,8 @@ fn stop_connection(state: &mut AppState) {
         handle.abort();
     }
     state.commands = None;
+    state.connected = false;
+    state.connected_since = None;
 }
 
 #[tauri::command]
@@ -191,7 +317,10 @@ async fn sign_in(
     state: State<'_, SharedState>,
 ) -> Result<PendingAccount, String> {
     let api = ApiClient::default();
-    let token = api.sign_in(&email, &password).await.map_err(|e| e.to_string())?;
+    let token = api
+        .sign_in(&email, &password)
+        .await
+        .map_err(|e| e.to_string())?;
     let first_name = api.fetch_first_name(&token).await;
     let mut guard = state.lock().unwrap();
     guard.pending_token = Some(token);
@@ -333,15 +462,14 @@ fn sign_out(app: AppHandle, state: State<'_, SharedState>) -> UiState {
     guard.settings.account_first_name = None;
     let _ = std::fs::remove_file(credentials_path(&app));
     persist_settings(&app, &guard.settings);
+    drop(guard);
+    close_window(&app, "settings");
+    let guard = state.lock().unwrap();
     ui_state(&guard)
 }
 
 #[tauri::command]
-fn set_allow_access(
-    allow: bool,
-    app: AppHandle,
-    state: State<'_, SharedState>,
-) -> UiState {
+fn set_allow_access(allow: bool, app: AppHandle, state: State<'_, SharedState>) -> UiState {
     let mut guard = state.lock().unwrap();
     guard.settings.allow_remote_access = allow;
     persist_settings(&app, &guard.settings);
@@ -441,10 +569,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                             Some((remote_session_id.clone(), requested_by.clone()));
                         guard.settings.consent_timeout_seconds
                     };
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                    }
+                    open_window(app, "consent");
                     let _ = app.emit(
                         "consent-request",
                         serde_json::json!({
@@ -472,6 +597,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                             }
                         };
                         if expired {
+                            close_window(&app_handle, "consent");
                             let _ = app_handle.emit("consent-expired", remote_session_id.clone());
                             send_message(
                                 &app_handle,
@@ -501,6 +627,7 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
         let mut guard = state.lock().unwrap();
         guard.pending_session = None;
         guard.active_session = Some(session_id.clone());
+        guard.last_access = Some((requested_by.clone(), epoch_secs()));
         guard.commands.clone()
     };
     send_message(
@@ -511,6 +638,7 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
             screen_height: height,
         },
     );
+    close_window(app, "consent");
     open_overlay(app, &requested_by);
     let _ = app.emit(
         "session-started",
@@ -543,7 +671,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
     .title("Sessão remota")
-    .inner_size(380.0, 56.0)
+    .inner_size(520.0, 64.0)
     .resizable(false)
     .decorations(false)
     .always_on_top(true)
@@ -553,7 +681,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let x = (size.width as f64 / scale) - 380.0 - 16.0;
+            let x = (size.width as f64 / scale) - 520.0 - 16.0;
             let _ = window.set_position(tauri::LogicalPosition::new(x, 16.0));
         }
         let _ = window.show();
@@ -568,6 +696,7 @@ fn close_overlay(app: &AppHandle) {
 
 fn end_session(app: &AppHandle) {
     close_overlay(app);
+    close_window(app, "consent");
     let state = app.state::<SharedState>();
     let mut guard = state.lock().unwrap();
     guard.active_session = None;
@@ -583,6 +712,7 @@ fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>)
         let mut guard = state.lock().unwrap();
         guard.pending_session.take()
     };
+    close_window(&app, "consent");
     if let Some((session_id, requested_by)) = pending {
         if accept {
             accept_session(&app, session_id, requested_by);
@@ -692,8 +822,8 @@ fn capture_loop(
                 let tile = image.crop_imm(x, y, w, h);
                 let raw = tile.to_rgba8().into_raw();
                 let index = (row * cols + col) as usize;
-                let changed = keyframe
-                    || previous.get(index).map(|old| old != &raw).unwrap_or(true);
+                let changed =
+                    keyframe || previous.get(index).map(|old| old != &raw).unwrap_or(true);
                 current.push(raw);
                 if !changed {
                     continue;
@@ -765,13 +895,24 @@ fn inject_input(message: ServerMessage) {
         ServerMessage::MouseMove { x, y } => {
             let _ = enigo.move_mouse(x, y, Coordinate::Abs);
         }
-        ServerMessage::MouseButtonDown { button } => {
+        ServerMessage::MouseButtonDown { button, x, y } => {
+            // Toque no celular não manda MOUSE_MOVE antes: posiciona
+            // o mouse no ponto do clique antes de pressionar.
+            if let (Some(x), Some(y)) = (x, y) {
+                let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+            }
             let _ = enigo.button(mouse_button(&button), Direction::Press);
         }
-        ServerMessage::MouseButtonUp { button } => {
+        ServerMessage::MouseButtonUp { button, x, y } => {
+            if let (Some(x), Some(y)) = (x, y) {
+                let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+            }
             let _ = enigo.button(mouse_button(&button), Direction::Release);
         }
-        ServerMessage::MouseWheel { delta } => {
+        ServerMessage::MouseWheel { delta, x, y } => {
+            if let (Some(x), Some(y)) = (x, y) {
+                let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+            }
             let _ = enigo.scroll(delta, enigo::Axis::Vertical);
         }
         ServerMessage::KeyDown { code } => {
@@ -838,7 +979,6 @@ fn key_from_code(code: &str) -> Option<enigo::Key> {
 #[cfg(not(windows))]
 fn inject_input(_message: ServerMessage) {}
 
-
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
@@ -847,7 +987,9 @@ fn main() {
             if state.credentials.is_some() && state.settings.allow_remote_access {
                 start_connection(&handle, &mut state);
             }
+            let registered = state.credentials.is_some();
             app.manage(Mutex::new(state));
+            open_window(&handle, if registered { "main" } else { "login" });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -861,7 +1003,8 @@ fn main() {
             set_allow_access,
             save_settings,
             consent_response,
-            end_active_session
+            end_active_session,
+            show_window
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o agent desktop");

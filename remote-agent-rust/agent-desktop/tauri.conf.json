@@ -7,15 +7,7 @@
     "frontendDist": "ui"
   },
   "app": {
-    "windows": [
-      {
-        "title": "Remote Agent",
-        "width": 460,
-        "height": 720,
-        "resizable": true,
-        "center": true
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
     },

@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<title>Remote Agent</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="logo"><div class="mark">💻</div><div><div class="name" id="main-name"></div><div class="muted small" id="main-email"></div></div></div>
+  <div class="status"><div class="pulse off" id="status-dot"></div><div><div style="font-weight:700" id="status-text">Conectando…</div><div class="muted small" id="status-sub"></div></div></div>
+  <div class="opt" style="margin-top:8px"><div><div class="t">Permitir acesso remoto</div><div class="d">Desligado, o computador some da sua lista.</div></div><button type="button" class="toggle" id="allow-access" aria-label="Permitir acesso remoto"></button></div>
+  <div class="kv"><span class="k">Último acesso</span><span id="last-access">—</span></div>
+  <button class="btn ghost" id="goto-settings" style="margin-top:26px">Configurações</button>
+  <div style="display:flex;justify-content:space-between;align-items:center;margin-top:18px">
+    <span class="link small" id="sign-out">Sair da conta</span><span class="muted small" id="main-version"></span>
+  </div>
+<script src="common.js"></script>
+<script>
+  let state = null;
+
+  function connectedFor(since) {
+    if (!since) return "";
+    const secs = Math.max(0, Math.floor(Date.now() / 1000) - since);
+    const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60);
+    return h > 0 ? `Conectado há ${h}h ${m}min` : `Conectado há ${m}min`;
+  }
+
+  function lastAccessText() {
+    if (!state.last_access_at) return "Nenhum acesso ainda";
+    const when = new Date(state.last_access_at * 1000);
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const day = new Date(when); day.setHours(0, 0, 0, 0);
+    const diffDays = Math.round((today - day) / 86400000);
+    const datePart = diffDays === 0 ? "hoje" : diffDays === 1 ? "ontem"
+      : when.toLocaleDateString("pt-BR");
+    const timePart = when.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+    const who = state.last_access_by === state.account_email && state.account_first_name
+      ? state.account_first_name : state.last_access_by;
+    return `${datePart}, ${timePart} · ${who} (Web)`;
+  }
+
+  function render() {
+    $("main-name").textContent = state.computer_name || "Meu computador";
+    $("main-email").textContent = state.account_email || "";
+    $("allow-access").classList.toggle("on", state.allow_remote_access);
+    $("main-version").textContent = "v" + state.version;
+    $("last-access").textContent = lastAccessText();
+    const dot = $("status-dot"), text = $("status-text"), sub = $("status-sub");
+    if (!state.allow_remote_access) {
+      dot.className = "pulse off"; text.textContent = "Acesso remoto desativado"; sub.textContent = "";
+    } else if (state.connected) {
+      dot.className = "pulse"; text.textContent = "Online · pronto para receber acesso";
+      sub.textContent = connectedFor(state.connected_since);
+    } else {
+      dot.className = "pulse off"; text.textContent = "Offline — tentando reconectar"; sub.textContent = "";
+    }
+  }
+
+  async function refresh() {
+    try { state = await invoke("get_state"); render(); } catch (e) { /* carregando */ }
+  }
+
+  $("allow-access").addEventListener("click", async () => {
+    state = await invoke("set_allow_access", { allow: !state.allow_remote_access });
+    render();
+  });
+  $("goto-settings").addEventListener("click", () => showWindow("settings"));
+  $("sign-out").addEventListener("click", async () => {
+    if (!confirm("Sair da conta? O computador fica offline e será preciso cadastrar de novo para voltar.")) return;
+    await invoke("sign_out");
+    await showWindow("login");
+  });
+
+  window.__TAURI__.event.listen("agent-event", refresh);
+  window.__TAURI__.event.listen("session-started", refresh);
+  window.__TAURI__.event.listen("session-ended", refresh);
+  // Polling de fallback: status/último acesso sempre do estado real.
+  setInterval(refresh, 2000);
+  refresh();
+</script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<title>Criar conta — Remote Agent</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<form id="create-form">
+  <div class="logo"><div class="mark">🖥️</div><div><div class="name">Criar conta</div><div class="muted small">Entre para cadastrar este computador</div></div></div>
+  <label for="create-first">Nome</label>
+  <input class="input" id="create-first" required />
+  <label for="create-last">Sobrenome</label>
+  <input class="input" id="create-last" required />
+  <label for="create-email">E-mail</label>
+  <input class="input" id="create-email" type="email" autocomplete="username" required />
+  <label for="create-password">Senha</label>
+  <input class="input" id="create-password" type="password" autocomplete="new-password" required />
+  <p class="hint">8+ caracteres, com maiúscula, minúscula, número e caractere especial.</p>
+  <p class="error" id="create-error" role="alert"></p>
+  <button type="submit" class="btn primary" id="create-submit" style="margin-top:6px">Criar conta e continuar</button>
+  <p class="muted small" style="text-align:center;margin-top:16px">Já tem conta? <span class="link" id="goto-login">Entrar</span></p>
+</form>
+<script src="common.js"></script>
+<script>
+  $("create-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("create-submit"); btn.disabled = true;
+    $("create-error").textContent = "";
+    try {
+      await invoke("create_account", {
+        firstName: $("create-first").value.trim(),
+        lastName: $("create-last").value.trim(),
+        email: $("create-email").value.trim(),
+        password: $("create-password").value,
+      });
+      await showWindow("register");
+    } catch (err) { $("create-error").textContent = String(err); }
+    finally { btn.disabled = false; }
+  });
+  $("goto-login").addEventListener("click", () => showWindow("login"));
+</script>
+</body>
+</html>

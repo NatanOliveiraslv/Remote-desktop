@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<title>Pedido de acesso remoto</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div style="display:flex;gap:16px;align-items:center">
+    <div class="avatar" id="consent-initial">N</div>
+    <div><div style="font-size:17px;font-weight:700" id="consent-title">Quer acessar este computador</div><div class="muted small" style="margin-top:3px" id="consent-subtitle"></div></div>
+  </div>
+  <div class="row"><button class="btn ghost" id="consent-reject">Recusar</button><button class="btn primary" id="consent-accept">Aceitar</button></div>
+<script src="common.js"></script>
+<script>
+  // Sem contagem regressiva (regra do Natan): o tempo de aceitação só
+  // aparece nas configurações; a recusa automática é silenciosa.
+  async function refresh() {
+    try {
+      const state = await invoke("get_state");
+      const who = state.pending_consent;
+      if (!who) return;
+      const name = state.account_first_name && who === state.account_email
+        ? state.account_first_name : who;
+      $("consent-initial").textContent = name.charAt(0).toUpperCase();
+      $("consent-title").textContent = name + " quer acessar este computador";
+      $("consent-subtitle").textContent = who + " · pelo navegador";
+    } catch (e) { /* carregando */ }
+  }
+  $("consent-accept").addEventListener("click", () => invoke("consent_response", { accept: true }));
+  $("consent-reject").addEventListener("click", () => invoke("consent_response", { accept: false }));
+  window.__TAURI__.event.listen("consent-request", refresh);
+  setInterval(refresh, 1000);
+  refresh();
+</script>
+</body>
+</html>

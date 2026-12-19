@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<title>Remote Agent</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<form id="register-form">
+  <div class="logo"><div class="mark">💻</div><div><div class="name">Cadastrar computador</div><div class="muted small" id="register-account"></div></div></div>
+  <label for="register-name">Nome deste computador</label>
+  <input class="input" id="register-name" required />
+  <p class="hint">É assim que ele aparece na sua lista de computadores.</p>
+  <div style="margin-top:18px">
+    <div class="kv"><span class="k">Sistema operacional</span><span id="register-os"></span></div>
+    <div class="kv"><span class="k">Versão do agent</span><span id="register-version"></span></div>
+  </div>
+  <p class="error" id="register-error" role="alert"></p>
+  <button type="submit" class="btn primary" id="register-submit" style="margin-top:14px">Cadastrar e conectar</button>
+  <p class="small" style="text-align:center;margin-top:14px"><span class="link" id="register-cancel">Não é você? Usar outra conta</span></p>
+</form>
+<script src="common.js"></script>
+<script>
+  (async () => {
+    const state = await invoke("get_state");
+    $("register-account").textContent = "Conta: " + (state.pending_email || "");
+    $("register-name").value = state.default_computer_name;
+    $("register-os").textContent = state.operating_system;
+    $("register-version").textContent = state.version;
+  })();
+  $("register-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("register-submit"); btn.disabled = true; btn.textContent = "Cadastrando…";
+    $("register-error").textContent = "";
+    try {
+      await invoke("register_computer", { name: $("register-name").value.trim() });
+      await showWindow("main");
+    } catch (err) { $("register-error").textContent = String(err); }
+    finally { btn.disabled = false; btn.textContent = "Cadastrar e conectar"; }
+  });
+  $("register-cancel").addEventListener("click", async () => {
+    await invoke("cancel_pending");
+    await showWindow("login");
+  });
+</script>
+</body>
+</html>
