@@ -573,7 +573,7 @@ fn screen_size() -> (u32, u32) {
             monitors
                 .into_iter()
                 .find(|m| m.is_primary())
-                .map(|m| (m.width().unwrap_or(1920), m.height().unwrap_or(1080)))
+                .map(|m| (m.width(), m.height()))
         })
         .unwrap_or((1920, 1080))
 }
@@ -680,7 +680,7 @@ fn capture_loop(
 /// Injeção de input no Windows via enigo (mouse/teclado).
 #[cfg(windows)]
 fn inject_input(message: ServerMessage) {
-    use enigo::{Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+    use enigo::{Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 
     let Ok(mut enigo) = Enigo::new(&Settings::default()) else {
         return;
