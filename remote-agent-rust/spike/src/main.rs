@@ -96,7 +96,7 @@ fn capture_frame_and_benchmark() -> Result<()> {
     let monitors = xcap::Monitor::all().context("não foi possível listar os monitores")?;
     let monitor = monitors
         .into_iter()
-        .find(|m| m.is_primary().unwrap_or(false))
+        .find(|m| m.is_primary())
         .context("nenhum monitor primário encontrado")?;
 
     let frame = monitor
