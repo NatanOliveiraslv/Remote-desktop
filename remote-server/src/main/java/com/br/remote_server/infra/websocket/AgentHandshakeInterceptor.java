@@ -2,6 +2,7 @@ package com.br.remote_server.infra.websocket;
 
 import com.br.remote_server.services.ComputerService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.server.ServerHttpRequest;
 import org.springframework.http.server.ServerHttpResponse;
 import org.springframework.stereotype.Component;
@@ -28,18 +29,25 @@ public class AgentHandshakeInterceptor implements HandshakeInterceptor {
         String token = params.getFirst("agentToken");
 
         if (computerIdParam == null || token == null) {
+            System.out.println("AgentHandshakeInterceptor: handshake recusado (computerId/token ausentes)");
+            response.setStatusCode(HttpStatus.FORBIDDEN);
             return false; // rejeita — nem abre a conexão WS
         }
 
         try {
             UUID computerId = UUID.fromString(computerIdParam);
             if (!computerService.validateAgentCredentials(computerId, token)) {
+                System.out.println("AgentHandshakeInterceptor: handshake recusado para computerId="
+                        + computerId + " (computador inexistente ou token não confere)");
+                response.setStatusCode(HttpStatus.FORBIDDEN);
                 return false; // token/id inválido — rejeita
             }
             // Passa o computerId para os atributos da sessão WS
             attributes.put("computerId", computerId);
             return true;
         } catch (IllegalArgumentException e) {
+            System.out.println("AgentHandshakeInterceptor: handshake recusado (computerId malformado)");
+            response.setStatusCode(HttpStatus.FORBIDDEN);
             return false; // UUID malformado — rejeita
      
         }
