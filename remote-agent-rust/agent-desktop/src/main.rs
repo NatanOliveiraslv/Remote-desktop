@@ -511,6 +511,7 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
             screen_height: height,
         },
     );
+    open_overlay(app, &requested_by);
     let _ = app.emit(
         "session-started",
         serde_json::json!({ "requestedBy": requested_by }),
@@ -531,7 +532,42 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     }
 }
 
+fn open_overlay(app: &AppHandle, requested_by: &str) {
+    if app.get_webview_window("overlay").is_some() {
+        return;
+    }
+    let who = requested_by.replace(' ', "%20");
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "overlay",
+        tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
+    )
+    .title("Sessão remota")
+    .inner_size(380.0, 56.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true);
+    if let Ok(window) = builder.build() {
+        // Canto superior direito do monitor principal.
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let size = monitor.size();
+            let scale = monitor.scale_factor();
+            let x = (size.width as f64 / scale) - 380.0 - 16.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, 16.0));
+        }
+        let _ = window.show();
+    }
+}
+
+fn close_overlay(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.close();
+    }
+}
+
 fn end_session(app: &AppHandle) {
+    close_overlay(app);
     let state = app.state::<SharedState>();
     let mut guard = state.lock().unwrap();
     guard.active_session = None;
