@@ -33,6 +33,7 @@ struct AppState {
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     connected: bool,
     connected_since: Option<u64>,
+    last_connection_error: Option<String>,
     last_access: Option<(String, u64)>, // (requested_by, epoch secs)
 }
 
@@ -98,6 +99,7 @@ struct UiState {
     default_computer_name: String,
     connected: bool,
     connected_since: Option<u64>,
+    last_connection_error: Option<String>,
     pending_consent: Option<String>,
     pending_email: Option<String>,
     account_first_name: Option<String>,
@@ -130,6 +132,7 @@ fn ui_state(state: &AppState) -> UiState {
             .unwrap_or_else(|_| "Meu computador".to_string()),
         connected: state.connected,
         connected_since: state.connected_since,
+        last_connection_error: state.last_connection_error.clone(),
         pending_consent: state
             .pending_session
             .as_ref()
@@ -261,18 +264,28 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
             while let Some(event) = events_rx.recv().await {
                 match event {
                     AgentEvent::Connected => {
-                        {
-                            let state = app_handle.state::<SharedState>();
+                        // try_state, não state: se um evento chegar antes
+                        // do manage() no setup, state() entra em panic,
+                        // mata esta tarefa e a UI fica "Offline" para
+                        // sempre, mesmo com a conexão de pé.
+                        if let Some(state) = app_handle.try_state::<SharedState>() {
                             let mut guard = state.lock().unwrap();
                             guard.connected = true;
                             guard.connected_since = Some(epoch_secs());
+                            guard.last_connection_error = None;
                         }
-                        eprintln!("[agent] conectado ao servidor");
+                        eprintln!("[agent] conectado");
                         let _ = app_handle.emit("agent-event", "connected");
                     }
+                    AgentEvent::ConnectionFailed(kind) => {
+                        if let Some(state) = app_handle.try_state::<SharedState>() {
+                            let mut guard = state.lock().unwrap();
+                            guard.last_connection_error = Some(kind.to_string());
+                        }
+                        let _ = app_handle.emit("agent-event", "connection-failed");
+                    }
                     AgentEvent::Disconnected => {
-                        {
-                            let state = app_handle.state::<SharedState>();
+                        if let Some(state) = app_handle.try_state::<SharedState>() {
                             let mut guard = state.lock().unwrap();
                             guard.connected = false;
                             guard.connected_since = None;
@@ -699,7 +712,9 @@ fn close_overlay(app: &AppHandle) {
 fn end_session(app: &AppHandle) {
     close_overlay(app);
     close_window(app, "consent");
-    let state = app.state::<SharedState>();
+    let Some(state) = app.try_state::<SharedState>() else {
+        return;
+    };
     let mut guard = state.lock().unwrap();
     guard.active_session = None;
     guard.pending_session = None;
@@ -985,12 +1000,20 @@ fn main() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
-            let mut state = load_state(&handle);
-            if state.credentials.is_some() && state.settings.allow_remote_access {
-                start_connection(&handle, &mut state);
-            }
+            let state = load_state(&handle);
             let registered = state.credentials.is_some();
+            // manage() ANTES de conectar: os eventos da conexão acessam
+            // o estado gerenciado; conectar antes abria uma corrida em
+            // que o primeiro evento derrubava a tarefa de eventos e a
+            // UI ficava "Offline — tentando reconectar" para sempre.
             app.manage(Mutex::new(state));
+            {
+                let managed = app.state::<SharedState>();
+                let mut guard = managed.lock().unwrap();
+                if guard.credentials.is_some() && guard.settings.allow_remote_access {
+                    start_connection(&handle, &mut guard);
+                }
+            }
             open_window(&handle, if registered { "main" } else { "login" });
             Ok(())
         })

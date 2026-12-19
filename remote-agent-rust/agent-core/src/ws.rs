@@ -28,6 +28,10 @@ pub enum AgentCommand {
 pub enum AgentEvent {
     Connected,
     Disconnected,
+    /// Falha ao (re)conectar, já categorizada para a UI mostrar o motivo
+    /// sem exibir endereço nem credencial (o erro bruto pode conter a URL
+    /// do handshake, que carrega o token).
+    ConnectionFailed(&'static str),
     Message(ServerMessage),
     /// Frame binário completo (já remontado).
     Binary(Vec<u8>),
@@ -108,11 +112,28 @@ pub async fn run_connection(
                 let _ = events.send(AgentEvent::Disconnected).await;
             }
             Err(error) => {
-                eprintln!("[agent] falha ao conectar no servidor: {error:#}");
+                let kind = connection_error_kind(&format!("{error:#}"));
+                eprintln!("[agent] falha ao conectar: {kind}");
+                let _ = events.send(AgentEvent::ConnectionFailed(kind)).await;
                 let _ = events.send(AgentEvent::Disconnected).await;
             }
         }
         tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
+
+/// Categoriza a falha de conexão num código estável para a UI traduzir.
+/// Nunca devolve o erro bruto: ele pode conter a URL com o token.
+pub fn connection_error_kind(error: &str) -> &'static str {
+    let lower = error.to_lowercase();
+    if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") {
+        "credential_rejected"
+    } else if lower.contains("refused") || lower.contains("10061") {
+        "unreachable"
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        "timeout"
+    } else {
+        "unknown"
     }
 }
 
@@ -141,6 +162,20 @@ async fn connect_once(
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn connection_error_kind_categorizes_without_leaking() {
+        assert_eq!(
+            connection_error_kind("HTTP error: 401 Unauthorized"),
+            "credential_rejected"
+        );
+        assert_eq!(
+            connection_error_kind("IO error: Connection refused (os error 10061)"),
+            "unreachable"
+        );
+        assert_eq!(connection_error_kind("connection timed out"), "timeout");
+        assert_eq!(connection_error_kind("algo inesperado"), "unknown");
+    }
 
     #[test]
     fn handshake_url_matches_java_agent() {

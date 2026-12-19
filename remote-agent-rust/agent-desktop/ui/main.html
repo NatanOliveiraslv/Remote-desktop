@@ -52,7 +52,13 @@
       dot.className = "pulse"; text.textContent = "Online · pronto para receber acesso";
       sub.textContent = connectedFor(state.connected_since);
     } else {
-      dot.className = "pulse off"; text.textContent = "Offline — tentando reconectar"; sub.textContent = "";
+      dot.className = "pulse off"; text.textContent = "Offline — tentando reconectar";
+      // Motivo categorizado pelo núcleo, sem mostrar endereço/servidor.
+      sub.textContent = {
+        unreachable: "Serviço indisponível no momento",
+        credential_rejected: "Credencial recusada — saia da conta e cadastre de novo",
+        timeout: "A conexão demorou demais para responder",
+      }[state.last_connection_error] || "";
     }
   }
 
