@@ -565,6 +565,10 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                     pin.as_deref(),
                 )
             };
+            eprintln!(
+                "[agent] pedido de conexão: pin_informado={} decisão={decision:?}",
+                pin.is_some()
+            );
             match decision {
                 ConsentDecision::AcceptUnattended => {
                     accept_session(app, remote_session_id, requested_by)
@@ -686,7 +690,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
     .title("Sessão remota")
-    .inner_size(520.0, 64.0)
+    .inner_size(660.0, 72.0)
     .resizable(false)
     .decorations(false)
     .always_on_top(true)
@@ -696,7 +700,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let x = (size.width as f64 / scale) - 520.0 - 16.0;
+            let x = (size.width as f64 / scale) - 660.0 - 16.0;
             let _ = window.set_position(tauri::LogicalPosition::new(x, 16.0));
         }
         let _ = window.show();
@@ -803,9 +807,9 @@ fn capture_loop(
         return;
     };
     let tile_size: u32 = 256;
-    // Diff de tiles: só envia os que mudaram (keyframe no início e a
-    // cada ~5s). Sem isso, todo frame ia completo e ficava muito lento.
-    let mut previous: Vec<Vec<u8>> = Vec::new();
+    // Diff de tiles por hash (sem copiar o frame inteiro a cada volta):
+    // só envia os que mudaram; keyframe no início e a cada ~5s.
+    let mut previous_hashes: Vec<u64> = Vec::new();
     let mut frame_count: u64 = 0;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
         let started = std::time::Instant::now();
@@ -819,48 +823,93 @@ fn capture_loop(
             image = image.resize(
                 quality.max_width(),
                 height,
-                image::imageops::FilterType::Triangle,
+                image::imageops::FilterType::Nearest,
             );
         }
-        let (width, height) = (image.width(), image.height());
+        let rgba = image.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
-        let keyframe = frame_count % 60 == 0 || previous.len() != (cols * rows) as usize;
+        let keyframe =
+            frame_count % 60 == 0 || previous_hashes.len() != (cols * rows) as usize;
         frame_count += 1;
 
-        // Coleta tiles sujos primeiro (precisa da contagem pro header).
-        let mut dirty: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        let mut current: Vec<Vec<u8>> = Vec::with_capacity((cols * rows) as usize);
-        let jpeg_quality = (quality.base_quality() * 100.0) as u8;
-        for row in 0..rows {
-            for col in 0..cols {
-                let x = col * tile_size;
-                let y = row * tile_size;
-                let w = tile_size.min(width - x);
-                let h = tile_size.min(height - y);
-                let tile = image.crop_imm(x, y, w, h);
-                let raw = tile.to_rgba8().into_raw();
-                let index = (row * cols + col) as usize;
-                let changed =
-                    keyframe || previous.get(index).map(|old| old != &raw).unwrap_or(true);
-                current.push(raw);
-                if !changed {
-                    continue;
-                }
-                let mut jpeg = Vec::new();
-                let mut cursor = Cursor::new(&mut jpeg);
-                let encoder =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
-                if tile.write_with_encoder(encoder).is_ok() {
-                    dirty.push((col, row, jpeg));
+        let raw = rgba.as_raw();
+        let stride = (width * 4) as usize;
+        let tile_hash = |col: u32, row: u32| -> u64 {
+            // FNV-1a amostrado: lê 1 a cada 16 bytes da tile.
+            let mut hash: u64 = 0xcbf29ce484222325;
+            let x0 = (col * tile_size) as usize;
+            let y0 = (row * tile_size) as usize;
+            let w = tile_size.min(width - col * tile_size) as usize;
+            let h = tile_size.min(height - row * tile_size) as usize;
+            for y in (0..h).step_by(4) {
+                let line = &raw[(y0 + y) * stride + x0 * 4..(y0 + y) * stride + (x0 + w) * 4];
+                for byte in line.iter().step_by(16) {
+                    hash ^= *byte as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
                 }
             }
+            hash
+        };
+
+        let mut hashes: Vec<u64> = Vec::with_capacity((cols * rows) as usize);
+        let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
+        for row in 0..rows {
+            for col in 0..cols {
+                let hash = tile_hash(col, row);
+                let index = (row * cols + col) as usize;
+                if keyframe || previous_hashes.get(index) != Some(&hash) {
+                    dirty_coords.push((col, row));
+                }
+                hashes.push(hash);
+            }
         }
-        previous = current;
-        if dirty.is_empty() {
+        previous_hashes = hashes;
+        if dirty_coords.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(30));
             continue;
         }
+
+        // Encode JPEG das tiles sujas em paralelo (uma thread por núcleo).
+        let jpeg_quality = (quality.base_quality() * 100.0) as u8;
+        let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
+            let x = col * tile_size;
+            let y = row * tile_size;
+            let w = tile_size.min(width - x);
+            let h = tile_size.min(height - y);
+            let tile = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
+            let mut jpeg = Vec::new();
+            let mut cursor = Cursor::new(&mut jpeg);
+            let encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
+            match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
+                Ok(()) => Some((col, row, jpeg)),
+                Err(_) => None,
+            }
+        };
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(dirty_coords.len().max(1));
+        let chunk = dirty_coords.len().div_ceil(threads);
+        let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = dirty_coords
+                .chunks(chunk)
+                .map(|coords| {
+                    scope.spawn(move || {
+                        coords
+                            .iter()
+                            .filter_map(|(col, row)| encode_tile(*col, *row))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
 
         let mut payload = Vec::new();
         let timestamp = std::time::SystemTime::now()
@@ -887,7 +936,7 @@ fn capture_loop(
             break;
         }
         let elapsed = started.elapsed();
-        let target = std::time::Duration::from_millis(83); // ~12 FPS
+        let target = std::time::Duration::from_millis(50); // até ~20 FPS
         if elapsed < target {
             std::thread::sleep(target - elapsed);
         }
