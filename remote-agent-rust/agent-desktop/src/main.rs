@@ -258,6 +258,11 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
     let (commands_tx, commands_rx) = mpsc::channel(64);
     state.commands = Some(commands_tx);
     let unattended = state.settings.unattended_enabled;
+    eprintln!(
+        "[agent] conectando: acesso_sem_aprovacao={} pin_definido={}",
+        unattended,
+        state.settings.pin_hash.is_some()
+    );
     let app_handle = app.clone();
     state.connection = Some(tauri::async_runtime::spawn(async move {
         let forward = tauri::async_runtime::spawn(async move {
@@ -872,7 +877,15 @@ fn capture_loop(
         }
 
         // Encode JPEG das tiles sujas em paralelo (uma thread por núcleo).
-        let jpeg_quality = (quality.base_quality() * 100.0) as u8;
+        let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
+        let quality_factor = if dirty_ratio > 0.7 {
+            0.55
+        } else if dirty_ratio > 0.4 {
+            0.75
+        } else {
+            1.0
+        };
+        let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
         let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
             let x = col * tile_size;
             let y = row * tile_size;
