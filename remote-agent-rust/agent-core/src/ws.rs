@@ -186,3 +186,104 @@ mod tests {
         );
     }
 }
+
+/// Comandos/eventos do canal dedicado de arquivos (`/ws/files/agent`),
+/// separado do canal de tela como no Java: abrir na sessão, fechar no fim.
+#[derive(Debug)]
+pub enum FileCommand {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+#[derive(Debug)]
+pub enum FileEvent {
+    Message(crate::files::FileMessage),
+    Binary(Vec<u8>),
+    Closed,
+}
+
+/// Roda o canal de arquivos de uma sessão: handshake igual ao Java,
+/// registra a sessão (`FILE_CHANNEL_REGISTER`) ao abrir e repassa
+/// mensagens/chunks. Termina quando o canal de comandos fecha ou a
+/// conexão cai (sem reconectar: a sessão manda no ciclo de vida).
+pub async fn run_file_connection(
+    credentials: AgentCredentials,
+    remote_session_id: String,
+    events: mpsc::Sender<FileEvent>,
+    mut commands: mpsc::Receiver<FileCommand>,
+) {
+    let url = handshake_url(crate::config::DEFAULT_FILES_WS, &credentials);
+    let request = match url.into_client_request() {
+        Ok(mut request) => {
+            if let Ok(value) =
+                HeaderValue::from_str(&credentials.computer_id.to_string())
+            {
+                request.headers_mut().insert("X-Computer-Id", value);
+            }
+            if let Ok(value) = HeaderValue::from_str(&credentials.agent_token) {
+                request.headers_mut().insert("X-Agent-Token", value);
+            }
+            request
+        }
+        Err(_) => {
+            let _ = events.send(FileEvent::Closed).await;
+            return;
+        }
+    };
+    let (mut ws, _) = match tokio_tungstenite::connect_async(request).await {
+        Ok(pair) => pair,
+        Err(error) => {
+            eprintln!(
+                "[agent] canal de arquivos não conectou: {}",
+                connection_error_kind(&format!("{error}"))
+            );
+            let _ = events.send(FileEvent::Closed).await;
+            return;
+        }
+    };
+    let register = crate::files::file_message_json(&[
+        ("type", serde_json::json!("FILE_CHANNEL_REGISTER")),
+        ("remoteSessionId", serde_json::json!(remote_session_id)),
+    ]);
+    if ws.send(Message::Text(register.into())).await.is_err() {
+        let _ = events.send(FileEvent::Closed).await;
+        return;
+    }
+    let mut assembler = crate::files::BinaryFrameAssembler::new();
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                match command {
+                    Some(FileCommand::Text(text)) => {
+                        if ws.send(Message::Text(text.into())).await.is_err() { break; }
+                    }
+                    Some(FileCommand::Binary(data)) => {
+                        if ws.send(Message::Binary(data.into())).await.is_err() { break; }
+                    }
+                    None => break,
+                }
+            }
+            incoming = ws.next() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        if let Some(parsed) = crate::files::parse_file_message(&text) {
+                            let _ = events.send(FileEvent::Message(parsed)).await;
+                        }
+                    }
+                    Some(Ok(Message::Binary(data))) => {
+                        if let Some(frame) = assembler.feed(&data, true) {
+                            let _ = events.send(FileEvent::Binary(frame)).await;
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        let _ = ws.send(Message::Pong(payload)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    let _ = events.send(FileEvent::Closed).await;
+}

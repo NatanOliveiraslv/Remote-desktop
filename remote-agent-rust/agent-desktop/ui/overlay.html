@@ -12,8 +12,13 @@
     <span style="color:var(--success)">●</span>
     <div><div class="who" id="who">Conectado</div><div class="dest">Arquivos recebidos em: Downloads/RemoteDesktop</div></div>
     <span class="timer" id="timer">00:00</span>
-    <button class="chip send" id="send-file" disabled title="Transferência de arquivos ainda não implementada no agent Rust">Enviar arquivo</button>
+    <button class="chip send" id="send-file">Enviar arquivo</button>
     <button class="chip stop" id="end">Encerrar</button>
+  </div>
+  <div class="progress" id="progress" style="display:none">
+    <div class="ph"><span id="progress-title">Recebendo arquivo</span><button class="cancel" id="progress-cancel">Cancelar</button></div>
+    <div class="bar" id="progress-bar"><i id="progress-fill" style="width:0%"></i><b id="progress-pct">0%</b></div>
+    <div class="pf"><span id="progress-bytes"></span><span id="progress-status">Em andamento…</span></div>
   </div>
 </div>
 <script src="common.js"></script>
@@ -27,6 +32,35 @@
       String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
   }, 1000);
   $("end").addEventListener("click", () => invoke("end_active_session"));
+  $("send-file").addEventListener("click", () => invoke("pick_and_send_file"));
+  $("progress-cancel").addEventListener("click", () => invoke("cancel_transfer"));
+
+  function formatBytes(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    const units = ["KB", "MB", "GB"];
+    let value = bytes / 1024, unit = units[0];
+    for (let i = 1; i < units.length && value >= 1024; i++) { value /= 1024; unit = units[i]; }
+    return value.toFixed(1).replace(".", ",") + " " + unit;
+  }
+  // Progresso da transferência na própria barra de sessão (layout 7b/7c):
+  // a janela cresce ao mostrar e encolhe ao sumir (backend redimensiona).
+  window.__TAURI__.event.listen("file-progress", (event) => {
+    const p = event.payload;
+    if (!p) { $("progress").style.display = "none"; return; }
+    $("progress").style.display = "block";
+    const verb = p.incoming ? "Recebendo" : "Enviando";
+    $("progress-title").textContent = verb + " " + p.file_name;
+    $("progress-fill").style.width = p.percent + "%";
+    $("progress-pct").textContent = p.percent + "%";
+    $("progress-bar").className = "bar" + (p.finished && p.success ? " done" : "");
+    $("progress-bytes").textContent =
+      formatBytes(p.bytes) + " de " + formatBytes(p.total);
+    $("progress-status").textContent = p.finished
+      ? (p.success ? "Concluído" : (p.message || "Falhou"))
+      : "Em andamento…";
+    $("progress-status").className = p.finished && p.success ? "st" : "";
+    $("progress-cancel").style.display = p.finished ? "none" : "";
+  });
 </script>
 </body>
 </html>

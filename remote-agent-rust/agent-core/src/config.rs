@@ -5,6 +5,8 @@ use std::collections::HashMap;
 
 pub const DEFAULT_SERVER_WS: &str = "ws://localhost:8080/api/v1/ws/agent";
 pub const DEFAULT_HTTP_BASE: &str = "http://localhost:8080/api/v1";
+/// Canal dedicado de transferência de arquivos (mesmo handshake do Java).
+pub const DEFAULT_FILES_WS: &str = "ws://localhost:8080/api/v1/ws/files/agent";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QualityPreset {

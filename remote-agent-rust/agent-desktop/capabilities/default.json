@@ -9,6 +9,7 @@
     "register",
     "settings",
     "consent",
+    "file-consent",
     "overlay"
   ],
   "permissions": [
