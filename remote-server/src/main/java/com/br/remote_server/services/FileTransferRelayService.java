@@ -48,6 +48,7 @@ public class FileTransferRelayService {
         String type = json.path("type").asText();
 
         switch (type) {
+            case "PING" -> sendJson(sender, Map.of("type", "PONG"));
             case "FILE_CHANNEL_REGISTER" -> handleRegister(sender, json, fromClient);
             case "FILE_TRANSFER_REQUEST" -> handleRequest(sender, json, fromClient);
             case "FILE_TRANSFER_ACCEPT" -> handleAccept(sender, json);
@@ -181,7 +182,7 @@ public class FileTransferRelayService {
         }
     }
 
-    // Formato binário: [16 bytes transferId (UUID)] + [bytes do chunk (até 64 KB)]
+    // Formato binário: [16 bytes transferId (UUID)] + [bytes do chunk (até 256 KB)]
     public void handleBinary(WebSocketSession sender, BinaryMessage message) throws IOException {
         ByteBuffer payload = message.getPayload().asReadOnlyBuffer();
         byte[] bytes = new byte[payload.remaining()];

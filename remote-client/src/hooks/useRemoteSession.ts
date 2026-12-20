@@ -6,6 +6,12 @@ import { paintTilesToCanvas, parseTileFrame } from "../utils/tileFrame";
 
 // Janela usada para calcular o FPS exibido ao vivo.
 const FPS_WINDOW_MS = 1000;
+// Keepalive: sem tráfego, navegadores móveis/proxies derrubam o
+// WebSocket ocioso em segundos (ex.: com o seletor de arquivos aberto).
+const KEEPALIVE_MS = 20_000;
+// Reconexão automática após queda inesperada: o servidor segura a
+// sessão por um período de graça aguardando o RECONNECT.
+const RECONNECT_WINDOW_MS = 90_000;
 
 export type ConnectionStatus =
   | "disconnected"
@@ -85,6 +91,10 @@ export function useRemoteSession(): RemoteSessionState {
   // Cada conexão ganha um número; se outra começar (ou o usuário cancelar)
   // enquanto esta espera o ticket, ela é descartada.
   const attemptRef = useRef(0);
+  // Para reconectar na mesma sessão após queda (ex.: página suspensa
+  // no celular): guarda sessão/computador e até quando tentar.
+  const sessionRef = useRef<{ remoteSessionId: string; computerId: string } | null>(null);
+  const userDisconnectedRef = useRef(false);
 
   // Fecha o socket atual. Zerar a ref antes faz os handlers antigos
   // (onclose/onmessage) ignorarem eventos de um socket descartado.
@@ -125,6 +135,7 @@ export function useRemoteSession(): RemoteSessionState {
       return;
     }
 
+    userDisconnectedRef.current = false;
     const attempt = ++attemptRef.current;
 
     // Evita manter uma conexão anterior aberta.
@@ -157,12 +168,14 @@ export function useRemoteSession(): RemoteSessionState {
       return;
     }
 
-    openSocket(ticket, 0);
+    openSocket(ticket, 0, null);
 
     // Abre o WebSocket com um ticket. Se o handshake falhar antes de
     // abrir (o ticket pode expirar nos segundos entre pedir e conectar),
-    // tenta uma única vez com um ticket novo.
-    function openSocket(ticketValue: string, retry: number) {
+    // tenta uma única vez com um ticket novo. Com `reconnectSessionId`,
+    // retoma a sessão existente (período de graça no servidor) em vez
+    // de pedir uma nova conexão (sem novo consentimento).
+    function openSocket(ticketValue: string, retry: number, reconnectSessionId: string | null, reconnectDeadline = 0) {
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/client`);
       url.searchParams.set("ticket", ticketValue);
@@ -175,11 +188,23 @@ export function useRemoteSession(): RemoteSessionState {
       // Verdadeiro depois do primeiro onopen: distingue falha de
       // handshake de uma queda no meio da sessão.
       let opened = false;
+      const keepalive = window.setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "PING" }));
+        }
+      }, KEEPALIVE_MS);
 
       socket.onopen = () => {
         if (socketRef.current !== socket) return;
 
         opened = true;
+        if (reconnectSessionId) {
+          setStatusMessage("Reconectando à sessão...");
+          socket.send(
+            JSON.stringify({ type: "RECONNECT", remoteSessionId: reconnectSessionId })
+          );
+          return;
+        }
         setStatusMessage("Servidor conectado. Solicitando acesso...");
 
         socket.send(
@@ -256,7 +281,11 @@ export function useRemoteSession(): RemoteSessionState {
 
             if (data.remoteSessionId) {
               setRemoteSessionId(data.remoteSessionId);
+              sessionRef.current = { remoteSessionId: data.remoteSessionId, computerId: id };
             }
+            break;
+
+          case "PONG":
             break;
 
           case "CONNECTION_ACCEPTED":
@@ -265,6 +294,7 @@ export function useRemoteSession(): RemoteSessionState {
 
             if (data.remoteSessionId) {
               setRemoteSessionId(data.remoteSessionId);
+              sessionRef.current = { remoteSessionId: data.remoteSessionId, computerId: id };
             }
             if (
               data.screenWidth &&
@@ -279,6 +309,7 @@ export function useRemoteSession(): RemoteSessionState {
 
           case "ERROR":
             // Todo erro do servidor inutiliza a sessão: encerra a conexão.
+            sessionRef.current = null;
             closeSocket("Server error");
             resetSession();
             setStatus("error");
@@ -301,7 +332,7 @@ export function useRemoteSession(): RemoteSessionState {
           void requestWsTicket()
             .then((freshTicket) => {
               if (attempt !== attemptRef.current) return;
-              openSocket(freshTicket, 1);
+              openSocket(freshTicket, 1, reconnectSessionId, reconnectDeadline);
             })
             .catch(() => {
               if (attempt !== attemptRef.current) return;
@@ -314,6 +345,12 @@ export function useRemoteSession(): RemoteSessionState {
           return;
         }
 
+        if (opened && sessionRef.current && !userDisconnectedRef.current) {
+          // Queda no meio da sessão: o onclose seguinte trata a
+          // reconexão automática; não derruba a sessão aqui.
+          return;
+        }
+        sessionRef.current = null;
         closeSocket("Socket error");
         resetSession();
         setStatus("error");
@@ -323,9 +360,44 @@ export function useRemoteSession(): RemoteSessionState {
       };
 
       socket.onclose = (event: CloseEvent) => {
+        window.clearInterval(keepalive);
         if (socketRef.current !== socket) return;
 
         socketRef.current = null;
+
+        // Queda inesperada com sessão ativa (celular suspendeu a página
+        // no seletor de arquivos, rede oscilou): tenta retomar a mesma
+        // sessão dentro do período de graça do servidor.
+        const saved = sessionRef.current;
+        const deadline = reconnectDeadline || Date.now() + RECONNECT_WINDOW_MS;
+        if (
+          saved &&
+          opened &&
+          !userDisconnectedRef.current &&
+          attempt === attemptRef.current &&
+          Date.now() < deadline
+        ) {
+          setStatus("connecting");
+          setStatusMessage("Conexão interrompida. Reconectando...");
+          window.setTimeout(() => {
+            if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
+            void requestWsTicket()
+              .then((freshTicket) => {
+                if (attempt !== attemptRef.current) return;
+                openSocket(freshTicket, 0, saved.remoteSessionId, deadline);
+              })
+              .catch(() => {
+                if (attempt !== attemptRef.current) return;
+                sessionRef.current = null;
+                resetSession();
+                setStatus("disconnected");
+                setStatusMessage("Conexão interrompida.");
+              });
+          }, 1000);
+          return;
+        }
+
+        sessionRef.current = null;
         resetSession();
         setStatus("disconnected");
         setStatusMessage(
@@ -338,6 +410,8 @@ export function useRemoteSession(): RemoteSessionState {
   }
 
   function disconnect() {
+    userDisconnectedRef.current = true;
+    sessionRef.current = null;
     attemptRef.current++;
     closeSocket("Client disconnected");
     resetSession();

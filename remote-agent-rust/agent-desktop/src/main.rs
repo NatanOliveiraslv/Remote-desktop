@@ -12,7 +12,7 @@ use agent_core::consent::{decide, ConsentDecision};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
 use agent_core::files::{
-    chunk_frame, file_message_json, is_valid_file_name, sha256_hex, split_chunk_frame,
+    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher,
     FileMessage, IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
 };
 use agent_core::protocol::{AgentMessage, ServerMessage};
@@ -62,7 +62,6 @@ struct OutgoingFile {
     path: PathBuf,
     file_name: String,
     file_size: u64,
-    sha256: String,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -1126,6 +1125,22 @@ fn send_file_command(app: &AppHandle, command: FileCommand) {
     }
 }
 
+/// Envio bloqueante pro stream de chunks: com try_send, um canal
+/// cheio (rede mais lenta que o ritmo de leitura) descartava chunk
+/// em silêncio e corrompia o arquivo. Bloquear é o backpressure.
+fn send_file_command_blocking(app: &AppHandle, command: FileCommand) {
+    let sender = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let guard = state.lock().unwrap();
+        guard.file_commands.clone()
+    };
+    if let Some(sender) = sender {
+        let _ = sender.blocking_send(command);
+    }
+}
+
 fn send_file_json(app: &AppHandle, fields: &[(&str, serde_json::Value)]) {
     send_file_command(app, FileCommand::Text(file_message_json(fields)));
 }
@@ -1320,12 +1335,11 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                             o.path.clone(),
                             o.file_name.clone(),
                             o.file_size,
-                            o.sha256.clone(),
                             o.cancelled.clone(),
                         )
                     })
             };
-            if let Some((path, file_name, file_size, sha256, cancelled)) = outgoing {
+            if let Some((path, file_name, file_size, cancelled)) = outgoing {
                 let app_handle = app.clone();
                 std::thread::spawn(move || {
                     stream_outgoing_file(
@@ -1334,7 +1348,6 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                         &path,
                         &file_name,
                         file_size,
-                        &sha256,
                         &cancelled,
                     );
                 });
@@ -1368,8 +1381,8 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
         FileEvent::Message(FileMessage::Cancel { transfer_id }) => {
             cancel_transfer_local(app, &transfer_id, false);
         }
-        FileEvent::Message(FileMessage::Complete { transfer_id }) => {
-            finish_incoming_file(app, &transfer_id);
+        FileEvent::Message(FileMessage::Complete { transfer_id, sha256 }) => {
+            finish_incoming_file(app, &transfer_id, &sha256);
         }
         FileEvent::Message(FileMessage::Error { message }) => {
             eprintln!("[agent] erro no canal de arquivos: {message}");
@@ -1437,7 +1450,7 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
     }
 }
 
-fn finish_incoming_file(app: &AppHandle, transfer_id: &str) {
+fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) {
     let incoming = {
         let state = app.state::<SharedState>();
         let mut guard = state.lock().unwrap();
@@ -1459,7 +1472,7 @@ fn finish_incoming_file(app: &AppHandle, transfer_id: &str) {
         let guard = state.lock().unwrap();
         guard.active_session.clone().unwrap_or_default()
     };
-    match writer.finish_and_verify() {
+    match writer.finish_and_verify_with(final_sha256) {
         Ok(saved) => {
             eprintln!("[agent] arquivo salvo: {}", saved.display());
             emit_progress(app, &file_name, true, total, total, true, true, None);
@@ -1568,12 +1581,12 @@ fn stream_outgoing_file(
     path: &std::path::Path,
     file_name: &str,
     file_size: u64,
-    sha256: &str,
     cancelled: &std::sync::atomic::AtomicBool,
 ) {
     use std::io::Read;
     let id_bytes = parse_uuid_bytes(transfer_id).unwrap_or([0u8; 16]);
     let mut sent: u64 = 0;
+    let mut hasher = FileHasher::new();
     let result = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::open(path)?;
         let mut buffer = vec![0u8; CHUNK_SIZE_BYTES];
@@ -1585,7 +1598,8 @@ fn stream_outgoing_file(
             if read == 0 {
                 break;
             }
-            send_file_command(
+            hasher.update(&buffer[..read]);
+            send_file_command_blocking(
                 app,
                 FileCommand::Binary(chunk_frame(&id_bytes, &buffer[..read])),
             );
@@ -1618,7 +1632,7 @@ fn stream_outgoing_file(
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_COMPLETE")),
                     ("transferId", serde_json::json!(transfer_id)),
-                    ("sha256", serde_json::json!(sha256)),
+                    ("sha256", serde_json::json!(hasher.finalize_hex())),
                 ],
             );
             emit_progress(app, file_name, false, sent, file_size, true, true, None);
@@ -1771,12 +1785,14 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
     if !is_valid_file_name(&file_name) {
         return Ok(());
     }
-    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
-    if data.is_empty() {
+    // Pedido imediato: só o tamanho via metadata. O SHA-256 é
+    // calculado durante o stream e vai no FILE_TRANSFER_COMPLETE
+    // (antes o arquivo inteiro era lido pra memória e hashado aqui,
+    // atrasando o aceite em arquivos grandes).
+    let file_size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    if file_size == 0 {
         return Ok(());
     }
-    let file_size = data.len() as u64;
-    let sha256 = sha256_hex(&data);
     let transfer_id = uuid_string(&random_uuid_bytes());
     {
         let mut guard = state.lock().unwrap();
@@ -1785,7 +1801,6 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
             path,
             file_name: file_name.clone(),
             file_size,
-            sha256: sha256.clone(),
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
     }
@@ -1797,7 +1812,7 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
             ("transferId", serde_json::json!(transfer_id)),
             ("fileName", serde_json::json!(file_name)),
             ("fileSize", serde_json::json!(file_size)),
-            ("sha256", serde_json::json!(sha256)),
+            ("sha256", serde_json::json!("")),
         ],
     );
     emit_progress(&app, &file_name, false, 0, file_size, false, false, None);

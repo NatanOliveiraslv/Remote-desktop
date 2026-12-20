@@ -190,10 +190,12 @@ mod tests {
     }
 }
 
-/// Tamanho do chunk binário e ritmo de envio (paridade com o Java:
-/// ~45 chunks/s, abaixo do limite de 64/s do servidor).
-pub const CHUNK_SIZE_BYTES: usize = 64 * 1024;
-pub const CHUNK_PACE_MS: u64 = 22;
+/// Tamanho do chunk binário e ritmo de envio. Chunk de 256 KB com
+/// pausa curta entre envios: a vazão real é limitada pelo canal/
+/// rede (backpressure), não por ritmo fixo baixo como antes
+/// (64 KB a cada 22 ms ≈ 2,9 MB/s).
+pub const CHUNK_SIZE_BYTES: usize = 256 * 1024;
+pub const CHUNK_PACE_MS: u64 = 5;
 
 /// Monta o frame binário de um chunk: [16 bytes UUID][dados].
 pub fn chunk_frame(transfer_id: &[u8; 16], data: &[u8]) -> Vec<u8> {
@@ -201,6 +203,39 @@ pub fn chunk_frame(transfer_id: &[u8; 16], data: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(transfer_id);
     frame.extend_from_slice(data);
     frame
+}
+
+/// SHA-256 incremental para o envio: o hash é calculado chunk a
+/// chunk durante o stream e segue no FILE_TRANSFER_COMPLETE, sem
+/// ler/hashar o arquivo inteiro antes do pedido de transferência.
+pub struct FileHasher {
+    inner: Sha256,
+}
+
+impl Default for FileHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileHasher {
+    pub fn new() -> Self {
+        Self {
+            inner: Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        self.inner
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 }
 
 /// SHA-256 em hexadecimal minúsculo (formato do protocolo).
@@ -246,6 +281,9 @@ pub enum FileMessage {
     },
     Complete {
         transfer_id: String,
+        /// Hash final calculado durante o stream (vazio em peers
+        /// antigos, que mandavam o hash já no REQUEST).
+        sha256: String,
     },
     Error {
         message: String,
@@ -285,7 +323,14 @@ pub fn parse_file_message(json: &str) -> Option<FileMessage> {
                 .map(str::to_string),
         },
         "FILE_TRANSFER_CANCEL" => FileMessage::Cancel { transfer_id },
-        "FILE_TRANSFER_COMPLETE" => FileMessage::Complete { transfer_id },
+        "FILE_TRANSFER_COMPLETE" => FileMessage::Complete {
+            transfer_id,
+            sha256: value
+                .get("sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
         "ERROR" => FileMessage::Error {
             message: value
                 .get("message")
@@ -376,8 +421,22 @@ impl IncomingFileWriter {
     }
 
     /// Confere tamanho + SHA-256 e move o `.part` pro nome final
-    /// (sem sobrescrever: "nome (1).ext", como o Java).
-    pub fn finish_and_verify(mut self) -> Result<std::path::PathBuf, String> {
+    /// (sem sobrescrever: "nome (1).ext", como o Java). O hash
+    /// esperado pode ter vindo no REQUEST (peer antigo) ou chegar
+    /// agora no COMPLETE (`final_sha256`, calculado durante o
+    /// stream); sem nenhum dos dois, a verificação falha.
+    pub fn finish_and_verify(self) -> Result<std::path::PathBuf, String> {
+        self.finish_and_verify_with("")
+    }
+
+    pub fn finish_and_verify_with(
+        mut self,
+        final_sha256: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        let final_sha256 = final_sha256.trim().to_ascii_lowercase();
+        if !final_sha256.is_empty() {
+            self.expected_sha256 = final_sha256;
+        }
         use std::io::Write;
         if let Some(mut out) = self.out.take() {
             out.flush().map_err(|e| e.to_string())?;
@@ -395,7 +454,11 @@ impl IncomingFileWriter {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        if !self.expected_sha256.is_empty() && actual != self.expected_sha256 {
+        if self.expected_sha256.is_empty() {
+            let _ = std::fs::remove_file(&self.temp_path);
+            return Err("SHA-256 não informado".to_string());
+        }
+        if actual != self.expected_sha256 {
             let _ = std::fs::remove_file(&self.temp_path);
             return Err("SHA-256 não confere".to_string());
         }
@@ -496,6 +559,27 @@ mod transfer_tests {
         writer.write_chunk(content).unwrap();
         let saved2 = writer.finish_and_verify().unwrap();
         assert_eq!(saved2.file_name().unwrap(), "doc (1).txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_verifies_hash_arriving_at_complete() {
+        let dir = std::env::temp_dir().join(format!("agent-files-test-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let content = b"hash no complete";
+        // REQUEST sem hash (peer novo): verificação usa o do COMPLETE.
+        let mut writer =
+            IncomingFileWriter::new("t4", "doc.txt", content.len() as u64, "", &dir).unwrap();
+        writer.write_chunk(content).unwrap();
+        let saved = writer.finish_and_verify_with(&sha256_hex(content)).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), content);
+
+        // Sem hash nenhum: falha e limpa o parcial.
+        let mut writer =
+            IncomingFileWriter::new("t5", "doc2.txt", content.len() as u64, "", &dir).unwrap();
+        writer.write_chunk(content).unwrap();
+        assert!(writer.finish_and_verify().is_err());
+        assert!(!dir.join("doc2.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

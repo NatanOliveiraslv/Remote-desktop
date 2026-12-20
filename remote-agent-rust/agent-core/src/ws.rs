@@ -16,6 +16,9 @@ use crate::credentials::AgentCredentials;
 use crate::protocol::{parse_server_message, AgentMessage, ServerMessage};
 
 pub const RECONNECT_DELAY: Duration = Duration::from_secs(5);
+/// Keepalive: ping periódico nos dois canais para a conexão ociosa
+/// não cair (proxy/NAT derrubam socket sem tráfego).
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Comandos da camada de plataforma para o servidor.
 #[derive(Debug)]
@@ -67,8 +70,15 @@ pub async fn run_connection(
                     continue;
                 }
                 let mut assembler = crate::files::BinaryFrameAssembler::new();
+                let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+                keepalive.tick().await; // primeiro tick é imediato
                 loop {
                     tokio::select! {
+                        _ = keepalive.tick() => {
+                            if ws.send(Message::Ping(Vec::new().into())).await.is_err() {
+                                break;
+                            }
+                        }
                         command = commands.recv() => {
                             match command {
                                 Some(AgentCommand::Message(message)) => {
@@ -250,8 +260,13 @@ pub async fn run_file_connection(
         return;
     }
     let mut assembler = crate::files::BinaryFrameAssembler::new();
+    let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+    keepalive.tick().await;
     loop {
         tokio::select! {
+            _ = keepalive.tick() => {
+                if ws.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+            }
             command = commands.recv() => {
                 match command {
                     Some(FileCommand::Text(text)) => {

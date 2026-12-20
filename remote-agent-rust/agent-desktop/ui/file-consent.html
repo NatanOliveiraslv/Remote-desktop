@@ -40,7 +40,7 @@
       $("file-who").textContent = name + " quer enviar um arquivo para este PC";
       $("file-name").textContent = pending.file_name;
       $("file-size").textContent = formatBytes(pending.file_size);
-      $("sha-value").textContent = pending.sha256 || "—";
+      $("sha-value").textContent = pending.sha256 || "Calculado durante o envio e conferido ao final.";
     } catch (e) { /* carregando */ }
   }
   $("sha-toggle").addEventListener("click", () => {

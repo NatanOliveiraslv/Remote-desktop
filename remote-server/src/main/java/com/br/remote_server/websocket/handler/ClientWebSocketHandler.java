@@ -1,9 +1,15 @@
 package com.br.remote_server.websocket.handler;
 
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.core.Authentication;
@@ -60,6 +66,18 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
             "SET_QUALITY",
             "SET_ZOOM");
 
+    // Período de graça: se o WebSocket do client cair com a sessão já
+    // aceita (ex.: navegador do celular suspenso com o seletor de
+    // arquivos aberto), a sessão fica viva aguardando o RECONNECT em
+    // vez de encerrar na hora. Sem reconexão, encerra como antes.
+    private static final long RECONNECT_GRACE_SECONDS = 90;
+    private final ScheduledExecutorService graceScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "client-reconnect-grace");
+        t.setDaemon(true);
+        return t;
+    });
+    private final Map<UUID, ScheduledFuture<?>> graceTasks = new ConcurrentHashMap<>();
+
     // Limites de tamanho de payload para prevenir abusos
     private static final int MAX_CONTROL_PAYLOAD_SIZE = 1024; // 1 KB para mouse/teclado
     private static final int MAX_TEXT_PAYLOAD_SIZE = 8192; // 8 KB para TYPE_TEXT
@@ -87,7 +105,12 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
             String type = json.path("type").asText();
 
             // Validação do tipo de mensagem
-            if (type.equals("CONNECT")) {
+            if (type.equals("PING")) {
+                // Keepalive do client: responde sem encaminhar ao Agent.
+                sendJson(session, Map.of("type", "PONG"));
+            } else if (type.equals("RECONNECT")) {
+                reconnectToSession(session, json.path("remoteSessionId").asText());
+            } else if (type.equals("CONNECT")) {
                 ConnectComputerMessage connectMessage = objectMapper.readValue(message.getPayload(),
                         ConnectComputerMessage.class);
                 String pin = json.path("pin").asText(null);
@@ -194,7 +217,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
         ActiveRemoteSession remoteSession;
 
         try {
-            remoteSession = remoteSessionRegistry.create(computerId, clientSession, agentSession);
+            remoteSession = remoteSessionRegistry.create(computerId, user.getId(), clientSession, agentSession);
 
             // Busca o objeto Computer
             Computer computer = computerRepository.findById(computerId).orElse(null);
@@ -245,6 +268,50 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
 
     }
 
+    /**
+     * Retoma uma sessão aceita cujo client caiu, dentro do período de
+     * graça. Só o mesmo usuário dono da sessão pode retomar, e o Agent
+     * precisa continuar conectado. Sem novo consentimento: a sessão
+     * nunca foi encerrada do lado do Agent.
+     */
+    private void reconnectToSession(WebSocketSession clientSession, String remoteSessionIdValue)
+            throws IOException {
+        User user = getUser(clientSession);
+        UUID remoteSessionId;
+        try {
+            remoteSessionId = UUID.fromString(remoteSessionIdValue);
+        } catch (Exception e) {
+            sendJson(clientSession, Map.of("type", "ERROR", "message", "Invalid or inactive remote session"));
+            return;
+        }
+
+        ActiveRemoteSession remoteSession = remoteSessionRegistry.get(remoteSessionId);
+        if (user == null || remoteSession == null
+                || !remoteSession.userId().equals(user.getId())
+                || !remoteSessionRegistry.isActive(remoteSessionId)
+                || !remoteSession.agentSession().isOpen()) {
+            sendJson(clientSession, Map.of("type", "ERROR", "message", "Invalid or inactive remote session"));
+            return;
+        }
+
+        ScheduledFuture<?> grace = graceTasks.remove(remoteSessionId);
+        if (grace != null) {
+            grace.cancel(false);
+        }
+        remoteSession.rebindClientSession(clientSession);
+
+        Map<String, Object> response = new HashMap<>();
+        response.put("type", "CONNECTION_ACCEPTED");
+        response.put("remoteSessionId", remoteSession.id().toString());
+        response.put("computerId", remoteSession.computerId().toString());
+        if (remoteSession.screenWidth() > 0 && remoteSession.screenHeight() > 0) {
+            response.put("screenWidth", remoteSession.screenWidth());
+            response.put("screenHeight", remoteSession.screenHeight());
+        }
+        sendJson(clientSession, response);
+        System.out.println("Client reconnected to remote session: " + remoteSessionId);
+    }
+
     private void sendJson(WebSocketSession session, Map<String, Object> data) throws IOException {
 
         session.sendMessage(new TextMessage(objectMapper.writeValueAsString(data)));
@@ -271,6 +338,39 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
         try {
             // 1. Busca a sessão do cliente (mesmo se ainda estava pendente de aceite)
             ActiveRemoteSession remoteSession = remoteSessionRegistry.getByClientSession(session);
+
+            if (remoteSession != null && remoteSessionRegistry.isActive(remoteSession.id())) {
+                // Sessão já aceita: segura pelo período de graça
+                // aguardando RECONNECT do mesmo usuário.
+                UUID remoteSessionId = remoteSession.id();
+                ScheduledFuture<?> task = graceScheduler.schedule(() -> {
+                    graceTasks.remove(remoteSessionId);
+                    ActiveRemoteSession current = remoteSessionRegistry.get(remoteSessionId);
+                    if (current == null || current.clientSession().isOpen()) {
+                        return; // reconectou (ou já foi removida)
+                    }
+                    try {
+                        remoteSessionService.endSession(remoteSessionId, SessionEndReason.USER_DISCONNECTED);
+                    } catch (Exception e) {
+                        System.err.println("Error persisting session end in database: " + e.getMessage());
+                    }
+                    WebSocketSession agentSession = current.agentSession();
+                    if (agentSession != null && agentSession.isOpen()) {
+                        try {
+                            sendJson(agentSession, Map.of(
+                                    "type", "REMOTE_CONNECTION_CLOSED",
+                                    "remoteSessionId", remoteSessionId.toString()));
+                        } catch (IOException e) {
+                            System.err.println("Failed to notify Agent about Client disconnect: " + e.getMessage());
+                        }
+                    }
+                    remoteSessionRegistry.remove(remoteSessionId);
+                    System.out.println("Reconnect grace expired, session closed: " + remoteSessionId);
+                }, RECONNECT_GRACE_SECONDS, TimeUnit.SECONDS);
+                graceTasks.put(remoteSessionId, task);
+                System.out.println("Client disconnected, holding session for reconnect: " + remoteSessionId);
+                return;
+            }
 
             if (remoteSession != null) {
                 // Finaliza no banco de dados

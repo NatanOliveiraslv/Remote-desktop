@@ -1,5 +1,6 @@
 // Incremental SHA-256 implementation in pure TypeScript.
-// Works in any browser context (including LAN HTTP) and streams files in 64 KB slices.
+// Works in any browser context (including LAN HTTP). Hash é incremental:
+// update() por chunk durante o envio/recebimento, digestHex() no fim.
 
 const K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -129,12 +130,3 @@ export class Sha256 {
   }
 }
 
-export async function calculateFileSha256(file: File): Promise<string> {
-  const hasher = new Sha256();
-  const sliceSize = 64 * 1024;
-  for (let offset = 0; offset < file.size; offset += sliceSize) {
-    const buffer = await file.slice(offset, offset + sliceSize).arrayBuffer();
-    hasher.update(new Uint8Array(buffer));
-  }
-  return hasher.digestHex();
-}

@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "../api/http";
 import { requestWsTicket } from "../api/wsTicket";
-import { Sha256, calculateFileSha256 } from "../utils/sha256";
+import { Sha256 } from "../utils/sha256";
 
-const CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB
-const CHUNK_PACE_MS = 22;           // ~45 chunks/s (< server 64/s limit)
+const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB (limite do relay)
+const MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // backpressure: não enfileira sem limite
+const KEEPALIVE_MS = 20_000;
 
 export interface IncomingFileRequest {
   transferId: string;
@@ -63,7 +64,6 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   const outgoingRef = useRef<{
     transferId: string;
     file: File;
-    sha256: string;
     cancelled: boolean;
   } | null>(null);
   const incomingDataRef = useRef<{
@@ -117,6 +117,13 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       // Verdadeiro depois do primeiro onopen: distingue falha de handshake
       // de uma queda no meio da sessão.
       let opened = false;
+      // Keepalive: no celular, abrir o seletor de arquivos suspende a
+      // página e conexões ociosas caem em segundos sem tráfego.
+      const keepalive = window.setInterval(() => {
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: "PING" }));
+        }
+      }, KEEPALIVE_MS);
 
       socket.onopen = () => {
         if (socketRef.current !== socket) return;
@@ -170,6 +177,9 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             setChannelReady(true);
             break;
 
+          case "PONG":
+            break;
+
           case "FILE_TRANSFER_REQUEST":
             setIncomingRequest({
               transferId: String(msg.transferId ?? ""),
@@ -182,7 +192,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
           case "FILE_TRANSFER_ACCEPT": {
             const out = outgoingRef.current;
             if (out && out.transferId === msg.transferId) {
-              void streamOutgoingFile(out.transferId, out.file, out.sha256);
+              void streamOutgoingFile(out.transferId, out.file);
             }
             break;
           }
@@ -221,7 +231,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             setActiveTransfer(null);
 
             const actualSha = current.hasher.digestHex();
-            if (current.expectedSha256 && current.expectedSha256.toLowerCase() !== actualSha) {
+            const expectedSha = String(msg.sha256 ?? "") || current.expectedSha256;
+            if (!expectedSha || expectedSha.toLowerCase() !== actualSha) {
               showNotice("Falha de integridade (SHA-256 inválido). Download descartado.");
               break;
             }
@@ -270,13 +281,20 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       };
 
       socket.onclose = () => {
+        window.clearInterval(keepalive);
         if (socketRef.current === socket) {
           socketRef.current = null;
           setChannelReady(false);
         }
-        if (!opened && retry === 0 && !cancelled) {
-          void openChannel(1);
-        }
+        if (cancelled) return;
+        // Falha de handshake (ticket expirado) ou queda no meio da
+        // sessão (ex.: navegador do celular suspenso no seletor de
+        // arquivos): reconecta e registra de novo na mesma sessão
+        // remota, com backoff, sem derrubar a sessão de tela.
+        const delay = opened ? Math.min(1000 * 2 ** retry, 10_000) : 500;
+        window.setTimeout(() => {
+          if (!cancelled) void openChannel(retry + 1);
+        }, delay);
       };
     }
 
@@ -317,18 +335,11 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     }
 
     const transferId = generateUuid();
-    setActiveTransfer({
-      transferId,
-      fileName: file.name,
-      direction: "upload",
-      statusLabel: "Calculando hash...",
-      progressPercent: 0,
-      bytesTransferred: 0,
-      totalBytes: file.size,
-    });
-
-    const sha256 = await calculateFileSha256(file);
-    outgoingRef.current = { transferId, file, sha256, cancelled: false };
+    // O pedido vai imediatamente: o SHA-256 é calculado durante o envio
+    // e segue no FILE_TRANSFER_COMPLETE. Antes o arquivo inteiro era
+    // lido/hashado (JS puro) antes do pedido, e o aceite demorava
+    // proporcionalmente ao tamanho.
+    outgoingRef.current = { transferId, file, cancelled: false };
 
     setActiveTransfer({
       transferId,
@@ -347,13 +358,14 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         transferId,
         fileName: file.name,
         fileSize: file.size,
-        sha256,
+        sha256: "",
       })
     );
   }
 
-  async function streamOutgoingFile(transferId: string, file: File, sha256: string) {
+  async function streamOutgoingFile(transferId: string, file: File) {
     const idBytes = uuidToBytes(transferId);
+    const hasher = new Sha256();
 
     for (let offset = 0; offset < file.size; offset += CHUNK_SIZE_BYTES) {
       const out = outgoingRef.current;
@@ -362,8 +374,17 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         return;
       }
 
+      // Backpressure: espera a fila do socket drenar em vez de ritmo
+      // fixo; em rede rápida isso libera a vazão, no celular não
+      // acumula o arquivo inteiro na memória.
+      while (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+        await sleep(10);
+        if (outgoingRef.current?.transferId !== transferId || outgoingRef.current.cancelled) return;
+      }
+
       const slice = await file.slice(offset, offset + CHUNK_SIZE_BYTES).arrayBuffer();
       const chunkBytes = new Uint8Array(slice);
+      hasher.update(chunkBytes);
       const frame = new Uint8Array(16 + chunkBytes.length);
       frame.set(idBytes, 0);
       frame.set(chunkBytes, 16);
@@ -381,7 +402,6 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         totalBytes: file.size,
       });
 
-      await sleep(CHUNK_PACE_MS);
     }
 
     const socket = socketRef.current;
@@ -390,7 +410,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         JSON.stringify({
           type: "FILE_TRANSFER_COMPLETE",
           transferId,
-          sha256,
+          sha256: hasher.digestHex(),
         })
       );
       // Não marca como "enviado" ainda: o agent confirma com
