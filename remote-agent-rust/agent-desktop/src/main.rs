@@ -591,7 +591,8 @@ fn send_message(app: &AppHandle, message: AgentMessage) {
 }
 
 fn handle_server_message(app: &AppHandle, message: ServerMessage) {
-    eprintln!("[agent] mensagem do servidor: {message:?}");
+    // Sem log da mensagem inteira: ela carrega o PIN e o texto digitado
+    // remotamente (TYPE_TEXT/teclas), que não podem ir pro terminal.
     match message {
         ServerMessage::RemoteConnectionRequest {
             requested_by,
