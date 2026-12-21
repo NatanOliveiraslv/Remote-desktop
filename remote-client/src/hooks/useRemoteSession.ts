@@ -90,9 +90,18 @@ export function useRemoteSession(): RemoteSessionState {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  // Serializa a pintura de frames para que um frame mais rápido não
-  // sobrescreva outro que ainda está decodificando tiles.
-  const paintQueueRef = useRef<Promise<void>>(Promise.resolve());
+  // Pintura de frames limitada: no máximo um frame pintando e um
+  // pendente (o mais recente). Antes era uma fila sem limite: ao
+  // retomar de uma suspensão no celular, os frames acumulados
+  // estouravam a memória e o navegador recarregava a página.
+  // Frame descartado pode conter tiles sujos: nesse caso pedimos
+  // um keyframe completo para recompor a imagem.
+  const paintingRef = useRef(false);
+  const pendingFrameRef = useRef<import("../utils/tileFrame").TileFrame | null>(null);
+  const droppedTilesRef = useRef(false);
+  const hasFrameRef = useRef(false);
+  const lastStatsAtRef = useRef(0);
+  const lastKeyframeRequestAtRef = useRef(0);
   // Instante (Date.now) de cada quadro recebido no último segundo.
   const frameTimestampsRef = useRef<number[]>([]);
   const socketRef = useRef<WebSocket | null>(null);
@@ -147,7 +156,9 @@ export function useRemoteSession(): RemoteSessionState {
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
 
-    paintQueueRef.current = Promise.resolve();
+    pendingFrameRef.current = null;
+    droppedTilesRef.current = false;
+    hasFrameRef.current = false;
     setHasFrame(false);
     setRemoteSessionId(null);
     setRemoteScreenWidth(null);
@@ -277,6 +288,46 @@ export function useRemoteSession(): RemoteSessionState {
         }
       }, KEEPALIVE_MS);
 
+      function requestKeyframe() {
+        const now = Date.now();
+        if (now - lastKeyframeRequestAtRef.current < 2_000) return;
+        if (socket.readyState !== WebSocket.OPEN || !sessionRef.current) return;
+        lastKeyframeRequestAtRef.current = now;
+        socket.send(
+          JSON.stringify({
+            type: "REQUEST_KEYFRAME",
+            remoteSessionId: sessionRef.current.remoteSessionId,
+          })
+        );
+      }
+
+      async function paintLatest(owner: WebSocket, first: import("../utils/tileFrame").TileFrame) {
+        let frame: import("../utils/tileFrame").TileFrame | null = first;
+        while (frame) {
+          try {
+            const canvas = canvasRef.current;
+            const ctx = canvas?.getContext("2d");
+            if (canvas && ctx && socketRef.current === owner) {
+              await paintTilesToCanvas(canvas, ctx, frame);
+              if (socketRef.current === owner) {
+                hasFrameRef.current = true;
+                setHasFrame(true);
+                if (frame.isKeyframe) droppedTilesRef.current = false;
+              }
+            }
+          } catch (err) {
+            console.error("Erro ao pintar tiles no canvas:", err);
+          }
+          frame = pendingFrameRef.current;
+          pendingFrameRef.current = null;
+        }
+        paintingRef.current = false;
+        if (droppedTilesRef.current && socketRef.current === owner) {
+          droppedTilesRef.current = false;
+          requestKeyframe();
+        }
+      }
+
       socket.onopen = () => {
         if (socketRef.current !== socket) return;
 
@@ -324,36 +375,43 @@ export function useRemoteSession(): RemoteSessionState {
           const frame = parseTileFrame(buffer);
           if (!frame) return;
 
-          paintQueueRef.current = paintQueueRef.current
-            .then(async () => {
-              if (socketRef.current !== socket) return;
-              const canvas = canvasRef.current;
-              if (!canvas) return;
-              const ctx = canvas.getContext("2d");
-              if (!ctx) return;
-
-              await paintTilesToCanvas(canvas, ctx, frame);
-              if (socketRef.current === socket) {
-                setHasFrame(true);
-              }
-            })
-            .catch((err) => {
-              console.error("Erro ao pintar tiles no canvas:", err);
-            });
+          // Canvas em branco (reload/reconexão) recebendo só tiles
+          // sujos = partes pretas: pede um keyframe completo.
+          if (!frame.isKeyframe && !hasFrameRef.current) {
+            requestKeyframe();
+          }
+          if (paintingRef.current) {
+            if (pendingFrameRef.current && !pendingFrameRef.current.isKeyframe) {
+              droppedTilesRef.current = true;
+            }
+            // Keyframe pendente nunca é descartado por frame sujo.
+            if (!pendingFrameRef.current?.isKeyframe || frame.isKeyframe) {
+              pendingFrameRef.current = frame;
+            } else {
+              droppedTilesRef.current = true;
+            }
+          } else {
+            paintingRef.current = true;
+            void paintLatest(socket, frame);
+          }
 
           // Math.max(0, ...) porque o relógio do Agent e o do navegador não são
           // o mesmo: uma pequena diferença de ajuste entre eles pode dar um
           // número negativo, que não existe como latência.
           const now = Date.now();
-          setLatencyMs(Math.max(0, now - frame.captureTimestamp));
-
           const timestamps = frameTimestampsRef.current;
           timestamps.push(now);
           const cutoff = now - FPS_WINDOW_MS;
           while (timestamps.length > 0 && timestamps[0] < cutoff) {
             timestamps.shift();
           }
-          setFps(timestamps.length);
+          // Atualizar estado a cada frame re-renderiza a tela inteira
+          // ~20x/s no celular; 2x/s basta para o indicador.
+          if (now - lastStatsAtRef.current >= 500) {
+            lastStatsAtRef.current = now;
+            setLatencyMs(Math.max(0, now - frame.captureTimestamp));
+            setFps(timestamps.length);
+          }
 
           return;
         }
@@ -409,9 +467,21 @@ export function useRemoteSession(): RemoteSessionState {
             // Sessão aceita: a partir daqui, se a página recarregar,
             // dá para retomar sem novo consentimento.
             persistRecovery();
+            if (reconnectSessionId) {
+              // Reconexão/retomada: o canvas pode estar em branco ou
+              // desatualizado; pede a tela completa de uma vez.
+              lastKeyframeRequestAtRef.current = 0;
+              requestKeyframe();
+            }
             break;
 
           case "ERROR": {
+            if (data.message?.startsWith("Unsupported message type")) {
+              // Servidor antigo sem suporte a algum comando novo
+              // (ex.: REQUEST_KEYFRAME): ignora, sessão segue normal.
+              console.warn("[sessão] comando não suportado pelo servidor:", data.message);
+              break;
+            }
             // Com sessão já aceita, um ERROR pode ser transitório (ex.:
             // o servidor ainda não processou a queda do socket antigo,
             // ou um comando enviado durante a suspensão): não mata a

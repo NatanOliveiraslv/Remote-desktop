@@ -184,6 +184,21 @@ export function RemoteScreen({
     }
   }, [isMobile]);
 
+  // Voltou do seletor de arquivos sem selecionar nada (cancelou):
+  // limpa a marca para um reload futuro não avisar à toa. Se a
+  // página recarregar com o seletor aberto, este efeito nem roda
+  // na página antiga e a marca sobrevive para o aviso na retomada.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        window.setTimeout(() => fileTransfer.clearPickerMark(), 1500);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Garante que cada nova sessão comece com qualidade ALTA por padrão.
   useEffect(() => {
     if (!canControl || !remoteSessionId) return;
@@ -780,7 +795,10 @@ export function RemoteScreen({
                   type="button"
                   className="sidebar-btn"
                   disabled={!fileTransfer.channelReady || !!fileTransfer.activeTransfer}
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => {
+                    fileTransfer.markPickerOpened();
+                    fileInputRef.current?.click();
+                  }}
                   aria-label="Enviar arquivo"
                 >
                   <UploadIcon size={18} />

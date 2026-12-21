@@ -71,6 +71,9 @@ pub enum ServerMessage {
     SetQuality { quality: String },
     #[serde(rename = "SET_ZOOM")]
     SetZoom { zoom: f64 },
+    /// Client reconectou/retomou após reload: próximo frame completo.
+    #[serde(rename = "REQUEST_KEYFRAME")]
+    RequestKeyframe,
     #[serde(rename = "ERROR")]
     Error {
         #[serde(default)]
@@ -176,6 +179,15 @@ mod tests {
                 y: Some(200),
             }
         );
+    }
+
+    #[test]
+    fn parses_request_keyframe_from_client() {
+        let msg = parse_server_message(
+            r#"{"type":"REQUEST_KEYFRAME","remoteSessionId":"05aa5b88-9c0f-471b-96d0-0960d977861d"}"#,
+        )
+        .unwrap();
+        assert_eq!(msg, ServerMessage::RequestKeyframe);
     }
 
     #[test]

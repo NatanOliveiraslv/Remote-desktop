@@ -294,11 +294,21 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
                 case "RELEASE_ALL_KEYS" -> desktopController.releaseAllKeys();
                 case "SET_QUALITY" -> handleSetQuality(json);
                 case "SET_ZOOM" -> handleSetZoom(json);
+                case "REQUEST_KEYFRAME" -> handleRequestKeyframe();
                 default -> System.out.println("No handler for message type: " + type);
             }
         } catch (Exception e) {
             System.err.println("Could not process server message: " + e.getMessage());
             e.printStackTrace();
+        }
+    }
+
+    // Client reconectou/retomou (canvas em branco): próximo frame
+    // vai completo, sem depender do keyframe periódico.
+    private void handleRequestKeyframe() {
+        DirtyRectEngine engine = this.dirtyRectEngine;
+        if (engine != null) {
+            engine.forceKeyframe();
         }
     }
 

@@ -37,6 +37,7 @@ struct AppState {
     pending_session: Option<(String, String)>, // (session_id, requested_by)
     active_session: Option<String>,
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     connected: bool,
     connected_since: Option<u64>,
     last_connection_error: Option<String>,
@@ -673,6 +674,14 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                 }
             }
         }
+        ServerMessage::RequestKeyframe => {
+            // Client reconectou/retomou com canvas em branco.
+            let state = app.state::<SharedState>();
+            let guard = state.lock().unwrap();
+            if let Some(flag) = &guard.force_keyframe {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         ServerMessage::RemoteSessionClosed { .. }
         | ServerMessage::RemoteConnectionClosed { .. } => {
             end_session(app);
@@ -710,17 +719,19 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     );
     if let Some(commands) = commands {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         {
             let state = app.state::<SharedState>();
             let mut guard = state.lock().unwrap();
             guard.capture_stop = Some(stop.clone());
+            guard.force_keyframe = Some(force_keyframe.clone());
         }
         let quality = {
             let state = app.state::<SharedState>();
             let guard = state.lock().unwrap();
             guard.settings.quality
         };
-        std::thread::spawn(move || capture_loop(commands, stop, quality));
+        std::thread::spawn(move || capture_loop(commands, stop, force_keyframe, quality));
     }
 }
 
@@ -772,6 +783,7 @@ fn end_session(app: &AppHandle) {
     if let Some(stop) = guard.capture_stop.take() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    guard.force_keyframe = None;
 }
 
 #[tauri::command]
@@ -842,6 +854,7 @@ fn screen_size() -> (u32, u32) {
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quality: QualityPreset,
 ) {
     use std::io::Cursor;
@@ -877,8 +890,9 @@ fn capture_loop(
         let (width, height) = (rgba.width(), rgba.height());
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
-        let keyframe =
-            frame_count % 60 == 0 || previous_hashes.len() != (cols * rows) as usize;
+        let keyframe = force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
+            || frame_count % 60 == 0
+            || previous_hashes.len() != (cols * rows) as usize;
         frame_count += 1;
 
         let raw = rgba.as_raw();
@@ -1002,6 +1016,7 @@ fn capture_loop(
 fn capture_loop(
     _commands: mpsc::Sender<AgentCommand>,
     _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _quality: QualityPreset,
 ) {
 }

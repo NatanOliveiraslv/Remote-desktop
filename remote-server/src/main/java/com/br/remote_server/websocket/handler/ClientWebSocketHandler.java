@@ -64,7 +64,9 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
             "TYPE_TEXT",
             // Comandos de controle do Agent
             "SET_QUALITY",
-            "SET_ZOOM");
+            "SET_ZOOM",
+            // Client reconectou/retomou após reload: pede tela completa
+            "REQUEST_KEYFRAME");
 
     // Período de graça: se o WebSocket do client cair com a sessão já
     // aceita (ex.: navegador do celular suspenso com o seletor de
