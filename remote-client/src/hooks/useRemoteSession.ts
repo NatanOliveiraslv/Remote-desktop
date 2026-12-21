@@ -3,6 +3,11 @@ import type { RefObject } from "react";
 import { API_BASE, expireSession } from "../api/http";
 import { requestWsTicket } from "../api/wsTicket";
 import { paintTilesToCanvas, parseTileFrame } from "../utils/tileFrame";
+import {
+  clearRecoverableSession,
+  saveRecoverableSession,
+} from "../utils/sessionRecovery";
+import type { RecoverableSession } from "../utils/sessionRecovery";
 
 // Janela usada para calcular o FPS exibido ao vivo.
 const FPS_WINDOW_MS = 1000;
@@ -63,7 +68,10 @@ export interface RemoteSessionState {
   fps: number;
   latencyMs: number | null;
   socketRef: RefObject<WebSocket | null>;
-  connect: (computerId: string, pin?: string) => Promise<void>;
+  connect: (computerId: string, pin?: string, computerName?: string) => Promise<void>;
+  // Retoma uma sessão salva antes de um recarregamento da página
+  // (aba descartada pelo navegador móvel), sem novo consentimento.
+  resumeSession: (saved: RecoverableSession) => Promise<void>;
   disconnect: () => void;
 }
 
@@ -94,6 +102,27 @@ export function useRemoteSession(): RemoteSessionState {
   // Para reconectar na mesma sessão após queda (ex.: página suspensa
   // no celular): guarda sessão/computador e até quando tentar.
   const sessionRef = useRef<{ remoteSessionId: string; computerId: string } | null>(null);
+  // Nome/dimensões da sessão ativa, para persistir a recuperação
+  // após reload (sessionStorage) e retomar direto na tela da sessão.
+  const computerNameRef = useRef("");
+  const screenSizeRef = useRef<{ width: number; height: number } | null>(null);
+
+  // Persiste o mínimo para retomar a sessão se a página recarregar
+  // (aba suspensa descartada no celular). savedAt é atualizado
+  // periodicamente enquanto conectado: ele marca o último instante
+  // em que a página estava viva, referência da janela de graça.
+  function persistRecovery() {
+    const session = sessionRef.current;
+    if (!session || userDisconnectedRef.current) return;
+    saveRecoverableSession({
+      remoteSessionId: session.remoteSessionId,
+      computerId: session.computerId,
+      computerName: computerNameRef.current,
+      screenWidth: screenSizeRef.current?.width,
+      screenHeight: screenSizeRef.current?.height,
+      savedAt: Date.now(),
+    });
+  }
   // Última mensagem recebida: com a tela transmitindo, silêncio longo
   // = socket meio-aberto (página suspensa no celular).
   const lastMessageAtRef = useRef(0);
@@ -128,7 +157,40 @@ export function useRemoteSession(): RemoteSessionState {
     frameTimestampsRef.current = [];
   }
 
-  async function connect(computerId: string, pin?: string) {
+  async function connect(computerId: string, pin?: string, computerName?: string) {
+    // Conexão nova invalida qualquer recuperação salva de uma
+    // sessão anterior.
+    clearRecoverableSession();
+    computerNameRef.current = computerName ?? "";
+    await startConnection(computerId, pin, null, 0);
+  }
+
+  async function resumeSession(saved: RecoverableSession) {
+    computerNameRef.current = saved.computerName;
+    if (saved.screenWidth && saved.screenHeight) {
+      screenSizeRef.current = { width: saved.screenWidth, height: saved.screenHeight };
+      setRemoteScreenWidth(saved.screenWidth);
+      setRemoteScreenHeight(saved.screenHeight);
+    }
+    sessionRef.current = {
+      remoteSessionId: saved.remoteSessionId,
+      computerId: saved.computerId,
+    };
+    setRemoteSessionId(saved.remoteSessionId);
+    // A graça do servidor (90s) conta da queda do socket antigo,
+    // que aconteceu em algum momento após o último savedAt; dá uma
+    // margem além dele para as tentativas de retomada.
+    const deadline = saved.savedAt + RECONNECT_WINDOW_MS + 15_000;
+    console.info("[sessão] página recarregada, retomando sessão salva");
+    await startConnection(saved.computerId, undefined, saved.remoteSessionId, deadline);
+  }
+
+  async function startConnection(
+    computerId: string,
+    pin: string | undefined,
+    resumeSessionId: string | null,
+    resumeDeadline: number
+  ) {
     const id = computerId.trim();
     const trimmedPin = pin?.trim();
 
@@ -143,35 +205,52 @@ export function useRemoteSession(): RemoteSessionState {
 
     // Evita manter uma conexão anterior aberta.
     closeSocket("Starting a new connection");
-    resetSession();
+    if (!resumeSessionId) {
+      resetSession();
+      sessionRef.current = null;
+      screenSizeRef.current = null;
+    }
 
     setStatus("connecting");
-    setStatusMessage("Conectando ao servidor...");
+    setStatusMessage(resumeSessionId ? "Retomando sessão..." : "Conectando ao servidor...");
 
     // O navegador não envia headers no WebSocket, então a autenticação
     // usa um ticket de uso único: pede um em POST /ws/ticket e o envia
     // na URL do handshake. O ticket vale 10s e é descartado pelo servidor
     // no handshake — o access token não vai mais na URL.
-    let ticket: string | null;
+    let ticket: string | null = null;
 
-    try {
-      ticket = await requestWsTicket();
-    } catch {
-      if (attempt !== attemptRef.current) return;
-
-      setStatus("error");
-      setStatusMessage("Não foi possível acessar o servidor.");
-      return;
+    // Na retomada após reload, a rede pode ainda estar voltando:
+    // falhar ao pedir o ticket não pode desistir da sessão com a
+    // janela de graça ainda viva.
+    for (;;) {
+      try {
+        ticket = await requestWsTicket();
+        break;
+      } catch {
+        if (attempt !== attemptRef.current) return;
+        if (resumeSessionId && Date.now() < resumeDeadline && !userDisconnectedRef.current) {
+          console.warn("[sessão] ticket da retomada falhou, tentando de novo");
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          if (attempt !== attemptRef.current) return;
+          continue;
+        }
+        if (resumeSessionId) clearRecoverableSession();
+        setStatus("error");
+        setStatusMessage("Não foi possível acessar o servidor.");
+        return;
+      }
     }
 
     if (attempt !== attemptRef.current) return;
 
     if (!ticket) {
+      clearRecoverableSession();
       expireSession();
       return;
     }
 
-    openSocket(ticket, 0, null);
+    openSocket(ticket, 0, resumeSessionId, resumeDeadline);
 
     // Abre o WebSocket com um ticket. Se o handshake falhar antes de
     // abrir (o ticket pode expirar nos segundos entre pedir e conectar),
@@ -322,7 +401,14 @@ export function useRemoteSession(): RemoteSessionState {
             ) {
               setRemoteScreenWidth(data.screenWidth);
               setRemoteScreenHeight(data.screenHeight);
+              screenSizeRef.current = {
+                width: data.screenWidth,
+                height: data.screenHeight,
+              };
             }
+            // Sessão aceita: a partir daqui, se a página recarregar,
+            // dá para retomar sem novo consentimento.
+            persistRecovery();
             break;
 
           case "ERROR": {
@@ -347,6 +433,7 @@ export function useRemoteSession(): RemoteSessionState {
             }
             // Todo erro do servidor inutiliza a sessão: encerra a conexão.
             sessionRef.current = null;
+            clearRecoverableSession();
             closeSocket("Server error");
             resetSession();
             setStatus("error");
@@ -398,6 +485,7 @@ export function useRemoteSession(): RemoteSessionState {
           return;
         }
         sessionRef.current = null;
+        clearRecoverableSession();
         closeSocket("Socket error");
         resetSession();
         setStatus("error");
@@ -413,6 +501,7 @@ export function useRemoteSession(): RemoteSessionState {
         if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
         if (Date.now() >= deadline) {
           sessionRef.current = null;
+          clearRecoverableSession();
           resetSession();
           setStatus("disconnected");
           setStatusMessage("Conexão interrompida.");
@@ -455,6 +544,7 @@ export function useRemoteSession(): RemoteSessionState {
         }
 
         sessionRef.current = null;
+        clearRecoverableSession();
         resetSession();
         setStatus("disconnected");
         setStatusMessage(
@@ -481,12 +571,33 @@ export function useRemoteSession(): RemoteSessionState {
       );
     }
     sessionRef.current = null;
+    clearRecoverableSession();
     attemptRef.current++;
     closeSocket("Client disconnected");
     resetSession();
     setStatus("disconnected");
     setStatusMessage("");
   }
+
+  // Mantém o savedAt da recuperação fresco enquanto a sessão está
+  // ativa, e grava na hora ao esconder/fechar a página: se o
+  // navegador descartar a aba suspensa, a retomada sabe que a
+  // sessão ainda está dentro da janela de graça.
+  useEffect(() => {
+    if (status !== "connected") return;
+    persistRecovery();
+    const timer = window.setInterval(persistRecovery, 5_000);
+    const onHide = () => persistRecovery();
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("pagehide", onHide);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("pagehide", onHide);
+    };
+    // persistRecovery só usa refs; status é o gatilho.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   useEffect(() => {
     const onResume = () => {
@@ -536,6 +647,7 @@ export function useRemoteSession(): RemoteSessionState {
     latencyMs,
     socketRef,
     connect,
+    resumeSession,
     disconnect,
   };
 }

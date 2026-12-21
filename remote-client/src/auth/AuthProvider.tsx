@@ -10,6 +10,7 @@ import {
 import { AuthContext } from "./auth-context";
 import type { AuthContextValue, AuthStatus } from "./auth-context";
 import { getTokenSubject, setAccessToken } from "./token";
+import { clearRecoverableSession } from "../utils/sessionRecovery";
 
 // Depois do login com Google, o servidor redireciona para
 // /login-success?accessToken=... Lê o token e limpa a barra de endereço
@@ -35,6 +36,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const endSession = useCallback((message: string | null) => {
+    // Logout/expiração: nenhuma sessão remota deve ser retomada
+    // automaticamente depois disso.
+    clearRecoverableSession();
     setAccessToken(null);
     setEmail(null);
     setNotice(message);
