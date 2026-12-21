@@ -174,6 +174,19 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
+    // Pedido de ticket em andamento: evita abrir dois canais quando o
+    // retorno do seletor e o timer de reconexão chamam juntos.
+    let opening = false;
+
+    function scheduleChannelRetry(retry: number) {
+      if (cancelled || reconnectTimer !== null) return;
+      const delay = Math.min(1000 * 2 ** retry, 10_000);
+      console.info("[arquivos] canal caiu, reconectando em", delay, "ms");
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        if (!cancelled) void openChannel(retry + 1);
+      }, delay);
+    }
 
     // Reload no meio do envio/seletor: avisa claramente em vez de o
     // arquivo simplesmente não ir. Só é reload de verdade se o
@@ -218,7 +231,12 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
         void openChannel(0);
+        return;
       }
+      // Sem socket e sem timer (ex.: o pedido de ticket falhou ao
+      // voltar da suspensão): abre agora em vez de não fazer nada e
+      // deixar o envio esperando o canal até o timeout.
+      if (!socket && !opening) void openChannel(0);
     };
 
     // Ao voltar do seletor de arquivos / desbloquear a tela, confere
@@ -235,8 +253,21 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     // segundos entre pedir e conectar), tenta uma única vez com um ticket
     // novo. Cada conexão precisa do seu próprio ticket.
     async function openChannel(retry: number) {
+      if (opening) return;
+      opening = true;
       const ticket = await requestWsTicket().catch(() => null);
-      if (!ticket || cancelled) return;
+      opening = false;
+      if (cancelled) return;
+      if (!ticket) {
+        // Falha transitória ao pedir o ticket (rede ainda voltando
+        // da suspensão do celular) não pode matar o canal: sem
+        // reagendar, nenhum socket existe, nenhum timer roda e o
+        // envio só falha depois dos 30s de espera. Tenta de novo
+        // com backoff, igual à queda do socket.
+        console.warn("[arquivos] ticket do canal falhou, tentando de novo");
+        scheduleChannelRetry(retry);
+        return;
+      }
 
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/files/client`);
