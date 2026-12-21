@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<title>Solicitação de envio de arquivo</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div style="display:flex;gap:16px;align-items:center">
+    <div class="avatar" style="border-radius:14px">📦</div>
+    <div><div style="font-size:17px;font-weight:700">Receber arquivo?</div><div class="muted small" style="margin-top:3px" id="file-who">Querem enviar um arquivo para este PC</div></div>
+  </div>
+  <div style="margin-top:16px">
+    <div class="kv"><span class="k">Arquivo</span><span id="file-name">—</span></div>
+    <div class="kv"><span class="k">Tamanho</span><span id="file-size">—</span></div>
+    <div class="kv"><span class="k">Salvar em</span><span>Downloads/RemoteDesktop</span></div>
+  </div>
+  <p class="small" style="margin-top:12px"><span class="link" id="sha-toggle">Ver detalhes de verificação (SHA-256) ▾</span></p>
+  <p class="small muted" id="sha-value" style="display:none;word-break:break-all;margin-top:6px"></p>
+  <div class="row"><button class="btn ghost" id="file-reject">Recusar</button><button class="btn primary" id="file-accept">Aceitar e baixar</button></div>
+<script src="common.js"></script>
+<script>
+  // Sem contagem regressiva (regra do Natan): o tempo de aceitação só
+  // aparece nas configurações; a recusa automática é silenciosa.
+  function formatBytes(bytes) {
+    if (bytes < 1024) return bytes + " B";
+    const units = ["KB", "MB", "GB"];
+    let value = bytes / 1024, unit = units[0];
+    for (let i = 1; i < units.length && value >= 1024; i++) { value /= 1024; unit = units[i]; }
+    return value.toFixed(1).replace(".", ",") + " " + unit;
+  }
+  async function refresh() {
+    try {
+      const state = await invoke("get_state");
+      const pending = state.pending_file;
+      if (!pending) return;
+      const who = state.last_access_by || "Alguém";
+      const name = state.account_first_name && who === state.account_email
+        ? state.account_first_name : who;
+      $("file-who").textContent = name + " quer enviar um arquivo para este PC";
+      $("file-name").textContent = pending.file_name;
+      $("file-size").textContent = formatBytes(pending.file_size);
+      $("sha-value").textContent = pending.sha256 || "Calculado durante o envio e conferido ao final.";
+    } catch (e) { /* carregando */ }
+  }
+  $("sha-toggle").addEventListener("click", () => {
+    const el = $("sha-value");
+    el.style.display = el.style.display === "none" ? "block" : "none";
+  });
+  $("file-accept").addEventListener("click", () => invoke("file_consent_response", { accept: true }));
+  $("file-reject").addEventListener("click", () => invoke("file_consent_response", { accept: false }));
+  window.__TAURI__.event.listen("file-consent-request", refresh);
+  setInterval(refresh, 1000);
+  refresh();
+</script>
+</body>
+</html>

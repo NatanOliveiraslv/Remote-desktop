@@ -13,7 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class FileTransferRegistry {
 
-    private static final int MAX_CHUNKS_PER_SECOND = 64; // ~4 MB/s com chunks de 64 KB
+    private static final long MAX_BYTES_PER_SECOND = 64L * 1024 * 1024; // teto de segurança; o ritmo real é o backpressure dos lados
 
     // Sessões conectadas no canal separado de arquivos, indexadas por remoteSessionId
     private final Map<UUID, WebSocketSession> clientFileSessions = new ConcurrentHashMap<>();
@@ -84,7 +84,7 @@ public class FileTransferRegistry {
         private volatile boolean accepted = false;
         private long bytesTransferred = 0L;
         private long windowStartMs = System.currentTimeMillis();
-        private int chunksInWindow = 0;
+        private long bytesInWindow = 0;
 
         public ActiveFileTransfer(
                 UUID transferId,
@@ -118,14 +118,14 @@ public class FileTransferRegistry {
             long now = System.currentTimeMillis();
             if (now - windowStartMs >= 1000L) {
                 windowStartMs = now;
-                chunksInWindow = 0;
+                bytesInWindow = 0;
             }
 
-            if (chunksInWindow >= MAX_CHUNKS_PER_SECOND) {
+            if (bytesInWindow + chunkLength > MAX_BYTES_PER_SECOND) {
                 return false; // Rate limit atingido
             }
 
-            chunksInWindow++;
+            bytesInWindow += chunkLength;
             bytesTransferred += chunkLength;
             return true;
         }

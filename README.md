@@ -55,6 +55,7 @@ O servidor mantém as conexões ativas em memória. O cadastro persistente dos c
 |---|---|
 | `remote-server` | Receber conexões WebSocket, registrar Agents, iniciar sessões e encaminhar mensagens e frames entre Agent e Client. |
 | `remote-agent` | Conectar ao servidor, registrar a identidade do computador, capturar a tela e executar comandos de controle local. |
+| `remote-agent-rust` | Migração do Agent para Rust (issue #30): núcleo compartilhado + desktop Tauri, mesmo protocolo do Java. Em andamento na branch `feature/rust-agent-core`; ver `remote-agent-rust/README.md`. |
 | `remote-client` | Interface web para solicitar conexão, exibir a tela remota e enviar comandos de interação. |
 
 ## Tecnologias

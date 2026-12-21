@@ -16,15 +16,15 @@ public class RemoteSessionRegistry {
     private final Map<UUID, UUID> sessionIdByComputer = new ConcurrentHashMap<>();
     private final Set<UUID> activeSessionIds = ConcurrentHashMap.newKeySet();
 
-    public synchronized ActiveRemoteSession create(UUID computerId, WebSocketSession clientSession,
-            WebSocketSession agentSession) {
+    public synchronized ActiveRemoteSession create(UUID computerId, UUID userId,
+            WebSocketSession clientSession, WebSocketSession agentSession) {
 
         if (sessionIdByComputer.containsKey(computerId)) {
             throw new IllegalStateException("A session for this computer is already active.");
         }
 
-        ActiveRemoteSession remoteSession = new ActiveRemoteSession(UUID.randomUUID(), computerId, clientSession,
-                agentSession);
+        ActiveRemoteSession remoteSession = new ActiveRemoteSession(UUID.randomUUID(), computerId, userId,
+                clientSession, agentSession);
 
         sessions.put(remoteSession.id(), remoteSession);
         sessionIdByComputer.put(computerId, remoteSession.id());

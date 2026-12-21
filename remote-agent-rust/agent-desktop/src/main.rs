@@ -1,0 +1,1893 @@
+//! Agent desktop em Rust (Tauri) — Fase 2: paridade com o agent Java.
+//! Telas do layout v2 aprovado, ligadas ao `agent-core`.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use agent_core::api::{email_from_access_token, ApiClient};
+use agent_core::config::{parse_properties, AgentSettings, QualityPreset};
+use agent_core::consent::{decide, ConsentDecision};
+use agent_core::consent::{hash_pin, is_valid_pin_format};
+use agent_core::credentials::AgentCredentials;
+use agent_core::files::{
+    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher,
+    FileMessage, IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
+};
+use agent_core::protocol::{AgentMessage, ServerMessage};
+use agent_core::ws::{
+    run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
+};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::mpsc;
+
+const AGENT_VERSION: &str = "1.0.0";
+
+#[derive(Default)]
+struct AppState {
+    settings: AgentSettings,
+    credentials: Option<AgentCredentials>,
+    pending_token: Option<String>,
+    pending_email: Option<String>,
+    pending_first_name: String,
+    connection: Option<tauri::async_runtime::JoinHandle<()>>,
+    commands: Option<mpsc::Sender<AgentCommand>>,
+    pending_session: Option<(String, String)>, // (session_id, requested_by)
+    active_session: Option<String>,
+    capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    connected: bool,
+    connected_since: Option<u64>,
+    last_connection_error: Option<String>,
+    last_access: Option<(String, u64)>, // (requested_by, epoch secs)
+    // Transferência de arquivos (canal dedicado por sessão).
+    file_task: Option<tauri::async_runtime::JoinHandle<()>>,
+    file_commands: Option<mpsc::Sender<FileCommand>>,
+    pending_file: Option<PendingFile>,
+    incoming_file: Option<(String, IncomingFileWriter)>, // (transfer_id, writer)
+    outgoing_file: Option<OutgoingFile>,
+}
+
+#[derive(Clone, Serialize)]
+struct PendingFile {
+    transfer_id: String,
+    file_name: String,
+    file_size: u64,
+    sha256: String,
+}
+
+struct OutgoingFile {
+    transfer_id: String,
+    path: PathBuf,
+    file_name: String,
+    file_size: u64,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+type SharedState = Mutex<AppState>;
+
+fn data_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn settings_path(app: &AppHandle) -> PathBuf {
+    data_dir(app).join("agent.properties")
+}
+
+fn credentials_path(app: &AppHandle) -> PathBuf {
+    data_dir(app).join("credentials.json")
+}
+
+fn persist_settings(app: &AppHandle, settings: &AgentSettings) {
+    let dir = data_dir(app);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(settings_path(app), settings.to_properties());
+}
+
+fn persist_credentials(app: &AppHandle, credentials: &AgentCredentials) {
+    let dir = data_dir(app);
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(json) = serde_json::to_string(credentials) {
+        // TODO(Fase 2): cifrar em repouso como o SecureCredentialStore Java.
+        let _ = std::fs::write(credentials_path(app), json);
+    }
+}
+
+fn load_state(app: &AppHandle) -> AppState {
+    let settings = std::fs::read_to_string(settings_path(app))
+        .map(|content| AgentSettings::from_properties(&parse_properties(&content)))
+        .unwrap_or_default();
+    let credentials = std::fs::read_to_string(credentials_path(app))
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok());
+    AppState {
+        settings,
+        credentials,
+        ..Default::default()
+    }
+}
+
+#[derive(Serialize)]
+struct UiState {
+    registered: bool,
+    computer_name: Option<String>,
+    account_email: Option<String>,
+    allow_remote_access: bool,
+    quality: String,
+    start_with_system: bool,
+    auto_update: bool,
+    unattended_enabled: bool,
+    has_pin: bool,
+    consent_timeout_seconds: u64,
+    inactivity_timeout_seconds: u64,
+    version: String,
+    default_computer_name: String,
+    connected: bool,
+    connected_since: Option<u64>,
+    last_connection_error: Option<String>,
+    pending_consent: Option<String>,
+    pending_email: Option<String>,
+    account_first_name: Option<String>,
+    last_access_by: Option<String>,
+    last_access_at: Option<u64>,
+    operating_system: String,
+    pending_file: Option<PendingFile>,
+}
+
+fn ui_state(state: &AppState) -> UiState {
+    UiState {
+        registered: state.credentials.is_some(),
+        computer_name: state.settings.computer_name.clone(),
+        account_email: state.settings.account_email.clone(),
+        allow_remote_access: state.settings.allow_remote_access,
+        quality: match state.settings.quality {
+            QualityPreset::Low => "LOW",
+            QualityPreset::Medium => "MEDIUM",
+            QualityPreset::High => "HIGH",
+        }
+        .to_string(),
+        start_with_system: state.settings.start_with_system,
+        auto_update: state.settings.auto_update,
+        unattended_enabled: state.settings.unattended_enabled,
+        has_pin: state.settings.pin_hash.is_some(),
+        consent_timeout_seconds: state.settings.consent_timeout_seconds,
+        inactivity_timeout_seconds: state.settings.inactivity_timeout_seconds,
+        version: AGENT_VERSION.to_string(),
+        default_computer_name: std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "Meu computador".to_string()),
+        connected: state.connected,
+        connected_since: state.connected_since,
+        last_connection_error: state.last_connection_error.clone(),
+        pending_consent: state
+            .pending_session
+            .as_ref()
+            .map(|(_, requested_by)| requested_by.clone()),
+        pending_email: state.pending_email.clone(),
+        account_first_name: state.settings.account_first_name.clone(),
+        last_access_by: state.last_access.as_ref().map(|(by, _)| by.clone()),
+        last_access_at: state.last_access.as_ref().map(|(_, at)| *at),
+        pending_file: state.pending_file.clone(),
+        operating_system: match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            "linux" => "Linux",
+            other => other,
+        }
+        .to_string(),
+    }
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Janelas separadas por tela, como o layout v2 aprovado:
+/// (label, página, título, largura, altura).
+fn window_spec(page: &str) -> Option<(&'static str, &'static str, &'static str, f64, f64)> {
+    Some(match page {
+        "login" => ("login", "login.html", "Remote Agent", 380.0, 560.0),
+        "create-account" => (
+            "create-account",
+            "create-account.html",
+            "Criar conta — Remote Agent",
+            380.0,
+            640.0,
+        ),
+        "register" => ("register", "register.html", "Remote Agent", 380.0, 520.0),
+        "main" => ("main", "main.html", "Remote Agent", 380.0, 540.0),
+        "settings" => (
+            "settings",
+            "settings.html",
+            "Configurações — Remote Agent",
+            460.0,
+            780.0,
+        ),
+        "consent" => (
+            "consent",
+            "consent.html",
+            "Pedido de acesso remoto",
+            460.0,
+            240.0,
+        ),
+        "file-consent" => (
+            "file-consent",
+            "file-consent.html",
+            "Solicitação de envio de arquivo",
+            460.0,
+            380.0,
+        ),
+        _ => return None,
+    })
+}
+
+/// Cria a janela da tela (ou traz a existente pra frente).
+fn open_window(app: &AppHandle, page: &str) -> Option<tauri::WebviewWindow> {
+    let (label, file, title, width, height) = window_spec(page)?;
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.show();
+        let _ = window.set_focus();
+        return Some(window);
+    }
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App(file.into()))
+            .title(title)
+            .inner_size(width, height)
+            .resizable(page == "settings")
+            .center();
+    if page == "consent" || page == "file-consent" {
+        builder = builder.always_on_top(true);
+    }
+    match builder.build() {
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
+            Some(window)
+        }
+        Err(error) => {
+            eprintln!("[agent] falha ao abrir janela {label}: {error}");
+            None
+        }
+    }
+}
+
+fn close_window(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.close();
+    }
+}
+
+/// Navegação entre telas pedida pelo frontend: abre a janela nova e
+/// fecha a atual (configurações abre sem fechar a principal; "close"
+/// só fecha a janela atual, ex.: salvar/cancelar configurações).
+// Async de propósito: criar janela dentro de comando síncrono (thread
+// principal) trava o WebView2 no Windows — janela branca e sem fechar.
+#[tauri::command]
+async fn show_window(page: String, app: AppHandle, window: tauri::WebviewWindow) {
+    if page == "close" {
+        let _ = window.close();
+        return;
+    }
+    let Some((label, ..)) = window_spec(&page) else {
+        return;
+    };
+    open_window(&app, &page);
+    if page != "settings" && window.label() != label {
+        let _ = window.close();
+    }
+}
+
+fn start_connection(app: &AppHandle, state: &mut AppState) {
+    stop_connection(state);
+    let Some(credentials) = state.credentials.clone() else {
+        return;
+    };
+    if !state.settings.allow_remote_access {
+        return;
+    }
+    let (events_tx, mut events_rx) = mpsc::channel::<AgentEvent>(64);
+    let (commands_tx, commands_rx) = mpsc::channel(64);
+    state.commands = Some(commands_tx);
+    let unattended = state.settings.unattended_enabled;
+    eprintln!(
+        "[agent] conectando: acesso_sem_aprovacao={} pin_definido={}",
+        unattended,
+        state.settings.pin_hash.is_some()
+    );
+    let app_handle = app.clone();
+    state.connection = Some(tauri::async_runtime::spawn(async move {
+        let forward = tauri::async_runtime::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                match event {
+                    AgentEvent::Connected => {
+                        // try_state, não state: se um evento chegar antes
+                        // do manage() no setup, state() entra em panic,
+                        // mata esta tarefa e a UI fica "Offline" para
+                        // sempre, mesmo com a conexão de pé.
+                        if let Some(state) = app_handle.try_state::<SharedState>() {
+                            let mut guard = state.lock().unwrap();
+                            guard.connected = true;
+                            guard.connected_since = Some(epoch_secs());
+                            guard.last_connection_error = None;
+                        }
+                        eprintln!("[agent] conectado");
+                        let _ = app_handle.emit("agent-event", "connected");
+                    }
+                    AgentEvent::ConnectionFailed(kind) => {
+                        if let Some(state) = app_handle.try_state::<SharedState>() {
+                            let mut guard = state.lock().unwrap();
+                            guard.last_connection_error = Some(kind.to_string());
+                        }
+                        let _ = app_handle.emit("agent-event", "connection-failed");
+                    }
+                    AgentEvent::Disconnected => {
+                        if let Some(state) = app_handle.try_state::<SharedState>() {
+                            let mut guard = state.lock().unwrap();
+                            guard.connected = false;
+                            guard.connected_since = None;
+                        }
+                        end_session(&app_handle);
+                        let _ = app_handle.emit("agent-event", "disconnected");
+                    }
+                    AgentEvent::Message(message) => {
+                        handle_server_message(&app_handle, message);
+                    }
+                    AgentEvent::Binary(_) => {}
+                }
+            }
+        });
+        run_connection(credentials, unattended, events_tx, commands_rx).await;
+        forward.abort();
+    }));
+}
+
+fn stop_connection(state: &mut AppState) {
+    if let Some(handle) = state.connection.take() {
+        handle.abort();
+    }
+    state.commands = None;
+    state.connected = false;
+    state.connected_since = None;
+}
+
+#[tauri::command]
+fn get_state(state: State<'_, SharedState>) -> UiState {
+    ui_state(&state.lock().unwrap())
+}
+
+#[derive(Serialize)]
+struct PendingAccount {
+    email: String,
+    first_name: String,
+}
+
+#[tauri::command]
+async fn sign_in(
+    email: String,
+    password: String,
+    state: State<'_, SharedState>,
+) -> Result<PendingAccount, String> {
+    let api = ApiClient::default();
+    let token = api
+        .sign_in(&email, &password)
+        .await
+        .map_err(|e| e.to_string())?;
+    let first_name = api.fetch_first_name(&token).await;
+    let mut guard = state.lock().unwrap();
+    guard.pending_token = Some(token);
+    guard.pending_email = Some(email.clone());
+    guard.pending_first_name = first_name.clone();
+    Ok(PendingAccount { email, first_name })
+}
+
+#[tauri::command]
+async fn create_account(
+    first_name: String,
+    last_name: String,
+    email: String,
+    password: String,
+    state: State<'_, SharedState>,
+) -> Result<PendingAccount, String> {
+    let api = ApiClient::default();
+    api.create_account(&first_name, &last_name, &email, &password)
+        .await
+        .map_err(|e| e.to_string())?;
+    sign_in(email, password, state).await
+}
+
+/// Login com Google: servidor local temporário em loopback recebe o
+/// retorno do OAuth (mesmo fluxo do agent Java).
+#[tauri::command]
+async fn google_login(state: State<'_, SharedState>) -> Result<PendingAccount, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| e.to_string())?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let redirect_uri = format!("http://127.0.0.1:{port}/callback");
+    let url = ApiClient::default().google_login_url(&redirect_uri);
+    open_browser(&url);
+
+    let token = tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let (mut socket, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut buffer = [0u8; 4096];
+            let read = socket.read(&mut buffer).await.map_err(|e| e.to_string())?;
+            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+            let page = "<html><body style=\"font-family:sans-serif;background:#12161b;color:#ecf0f4;text-align:center;padding-top:15vh\"><h2>Login concluído</h2><p>Pode fechar esta aba e voltar ao agent.</p></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                page.len(),
+                page
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            if let Some(token) = extract_query_param(&request, "accessToken") {
+                return Ok::<String, String>(token);
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Tempo esgotado aguardando o login com Google.".to_string())??;
+
+    let email = email_from_access_token(&token).unwrap_or_default();
+    let first_name = ApiClient::default().fetch_first_name(&token).await;
+    let mut guard = state.lock().unwrap();
+    guard.pending_token = Some(token);
+    guard.pending_email = Some(email.clone());
+    guard.pending_first_name = first_name.clone();
+    Ok(PendingAccount { email, first_name })
+}
+
+fn extract_query_param(request: &str, name: &str) -> Option<String> {
+    let first_line = request.lines().next()?;
+    let path = first_line.split_whitespace().nth(1)?;
+    let query = path.split_once('?')?.1;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| value.to_string())
+    })
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+#[tauri::command]
+async fn register_computer(
+    name: String,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<UiState, String> {
+    let (token, email, first_name) = {
+        let guard = state.lock().unwrap();
+        (
+            guard
+                .pending_token
+                .clone()
+                .ok_or("Faça login antes de cadastrar.")?,
+            guard.pending_email.clone(),
+            guard.pending_first_name.clone(),
+        )
+    };
+    let credentials = ApiClient::default()
+        .register_computer(&token, &name, std::env::consts::OS, AGENT_VERSION)
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut guard = state.lock().unwrap();
+    guard.credentials = Some(credentials.clone());
+    guard.pending_token = None;
+    guard.settings.computer_name = Some(name);
+    guard.settings.account_email = email;
+    if !first_name.is_empty() {
+        guard.settings.account_first_name = Some(first_name);
+    }
+    guard.settings.allow_remote_access = true;
+    persist_credentials(&app, &credentials);
+    persist_settings(&app, &guard.settings);
+    start_connection(&app, &mut guard);
+    Ok(ui_state(&guard))
+}
+
+#[tauri::command]
+fn cancel_pending(state: State<'_, SharedState>) {
+    let mut guard = state.lock().unwrap();
+    guard.pending_token = None;
+    guard.pending_email = None;
+}
+
+#[tauri::command]
+async fn sign_out(app: AppHandle, state: State<'_, SharedState>) -> Result<UiState, String> {
+    let mut guard = state.lock().unwrap();
+    stop_connection(&mut guard);
+    guard.credentials = None;
+    guard.settings.computer_name = None;
+    guard.settings.account_email = None;
+    guard.settings.account_first_name = None;
+    let _ = std::fs::remove_file(credentials_path(&app));
+    persist_settings(&app, &guard.settings);
+    drop(guard);
+    close_window(&app, "settings");
+    let guard = state.lock().unwrap();
+    Ok(ui_state(&guard))
+}
+
+#[tauri::command]
+fn set_allow_access(allow: bool, app: AppHandle, state: State<'_, SharedState>) -> UiState {
+    let mut guard = state.lock().unwrap();
+    guard.settings.allow_remote_access = allow;
+    persist_settings(&app, &guard.settings);
+    if allow {
+        start_connection(&app, &mut guard);
+    } else {
+        stop_connection(&mut guard);
+    }
+    ui_state(&guard)
+}
+
+#[derive(Deserialize)]
+struct SettingsPayload {
+    quality: String,
+    start_with_system: bool,
+    auto_update: bool,
+    unattended_enabled: bool,
+    new_pin: Option<String>,
+    consent_timeout_seconds: u64,
+    inactivity_timeout_seconds: u64,
+}
+
+#[tauri::command]
+fn save_settings(
+    payload: SettingsPayload,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<UiState, String> {
+    let mut guard = state.lock().unwrap();
+    if let Some(pin) = payload.new_pin.as_deref().filter(|p| !p.is_empty()) {
+        if !is_valid_pin_format(pin) {
+            return Err("O PIN precisa ter de 4 a 8 dígitos.".to_string());
+        }
+        guard.settings.pin_hash = Some(hash_pin(pin));
+    }
+    if payload.unattended_enabled && guard.settings.pin_hash.is_none() {
+        return Err("Defina um PIN para ativar o acesso sem aprovação.".to_string());
+    }
+    guard.settings.quality = QualityPreset::parse(&payload.quality);
+    guard.settings.start_with_system = payload.start_with_system;
+    guard.settings.auto_update = payload.auto_update;
+    guard.settings.unattended_enabled = payload.unattended_enabled;
+    guard.settings.consent_timeout_seconds = payload.consent_timeout_seconds.clamp(5, 120);
+    guard.settings.inactivity_timeout_seconds =
+        payload.inactivity_timeout_seconds.clamp(60, 86_400);
+    persist_settings(&app, &guard.settings);
+    // Reconecta para aplicar (o handler lê a config na conexão).
+    start_connection(&app, &mut guard);
+    Ok(ui_state(&guard))
+}
+
+fn send_message(app: &AppHandle, message: AgentMessage) {
+    let sender = {
+        let state = app.state::<SharedState>();
+        let guard = state.lock().unwrap();
+        guard.commands.clone()
+    };
+    if let Some(sender) = sender {
+        let _ = sender.try_send(AgentCommand::Message(message));
+    }
+}
+
+fn handle_server_message(app: &AppHandle, message: ServerMessage) {
+    // Sem log da mensagem inteira: ela carrega o PIN e o texto digitado
+    // remotamente (TYPE_TEXT/teclas), que não podem ir pro terminal.
+    match message {
+        ServerMessage::RemoteConnectionRequest {
+            requested_by,
+            remote_session_id,
+            pin,
+            ..
+        } => {
+            let decision = {
+                let state = app.state::<SharedState>();
+                let guard = state.lock().unwrap();
+                decide(
+                    guard.settings.unattended_enabled,
+                    guard.settings.pin_hash.as_deref(),
+                    pin.as_deref(),
+                )
+            };
+            eprintln!(
+                "[agent] pedido de conexão: pin_informado={} decisão={decision:?}",
+                pin.is_some()
+            );
+            match decision {
+                ConsentDecision::AcceptUnattended => {
+                    accept_session(app, remote_session_id, requested_by)
+                }
+                ConsentDecision::Reject => send_message(
+                    app,
+                    AgentMessage::ConnectionRejected {
+                        remote_session_id,
+                        reason: Some("PIN incorreto".to_string()),
+                    },
+                ),
+                ConsentDecision::AskUser => {
+                    let timeout = {
+                        let state = app.state::<SharedState>();
+                        let mut guard = state.lock().unwrap();
+                        guard.pending_session =
+                            Some((remote_session_id.clone(), requested_by.clone()));
+                        guard.settings.consent_timeout_seconds
+                    };
+                    open_window(app, "consent");
+                    let _ = app.emit(
+                        "consent-request",
+                        serde_json::json!({
+                            "sessionId": remote_session_id,
+                            "requestedBy": requested_by,
+                        }),
+                    );
+                    // Recusa automática silenciosa após o tempo configurado.
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(timeout)).await;
+                        let expired = {
+                            let state = app_handle.state::<SharedState>();
+                            let mut guard = state.lock().unwrap();
+                            if guard
+                                .pending_session
+                                .as_ref()
+                                .map(|(id, _)| id == &remote_session_id)
+                                .unwrap_or(false)
+                            {
+                                guard.pending_session = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if expired {
+                            close_window(&app_handle, "consent");
+                            let _ = app_handle.emit("consent-expired", remote_session_id.clone());
+                            send_message(
+                                &app_handle,
+                                AgentMessage::ConnectionRejected {
+                                    remote_session_id,
+                                    reason: Some("Tempo esgotado".to_string()),
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+        }
+        ServerMessage::RequestKeyframe => {
+            // Client reconectou/retomou com canvas em branco.
+            let state = app.state::<SharedState>();
+            let guard = state.lock().unwrap();
+            if let Some(flag) = &guard.force_keyframe {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        ServerMessage::RemoteSessionClosed { .. }
+        | ServerMessage::RemoteConnectionClosed { .. } => {
+            end_session(app);
+            let _ = app.emit("session-ended", ());
+        }
+        other => inject_input(other),
+    }
+}
+
+fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
+    let session_id_for_files = session_id.clone();
+    let (width, height) = screen_size();
+    let commands = {
+        let state = app.state::<SharedState>();
+        let mut guard = state.lock().unwrap();
+        guard.pending_session = None;
+        guard.active_session = Some(session_id.clone());
+        guard.last_access = Some((requested_by.clone(), epoch_secs()));
+        guard.commands.clone()
+    };
+    send_message(
+        app,
+        AgentMessage::ConnectionAccepted {
+            remote_session_id: session_id.clone(),
+            screen_width: width,
+            screen_height: height,
+        },
+    );
+    close_window(app, "consent");
+    open_overlay(app, &requested_by);
+    start_file_channel(app, &session_id_for_files);
+    let _ = app.emit(
+        "session-started",
+        serde_json::json!({ "requestedBy": requested_by }),
+    );
+    if let Some(commands) = commands {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        {
+            let state = app.state::<SharedState>();
+            let mut guard = state.lock().unwrap();
+            guard.capture_stop = Some(stop.clone());
+            guard.force_keyframe = Some(force_keyframe.clone());
+        }
+        let quality = {
+            let state = app.state::<SharedState>();
+            let guard = state.lock().unwrap();
+            guard.settings.quality
+        };
+        std::thread::spawn(move || capture_loop(commands, stop, force_keyframe, quality));
+    }
+}
+
+fn open_overlay(app: &AppHandle, requested_by: &str) {
+    if app.get_webview_window("overlay").is_some() {
+        return;
+    }
+    let who = requested_by.replace(' ', "%20");
+    let builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "overlay",
+        tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
+    )
+    .title("Sessão remota")
+    .inner_size(660.0, 72.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .skip_taskbar(true);
+    if let Ok(window) = builder.build() {
+        // Canto superior direito do monitor principal.
+        if let Ok(Some(monitor)) = window.primary_monitor() {
+            let size = monitor.size();
+            let scale = monitor.scale_factor();
+            let x = (size.width as f64 / scale) - 660.0 - 16.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, 16.0));
+        }
+        let _ = window.show();
+    }
+}
+
+fn close_overlay(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.close();
+    }
+}
+
+fn end_session(app: &AppHandle) {
+    close_overlay(app);
+    close_window(app, "consent");
+    close_window(app, "file-consent");
+    stop_file_channel(app);
+    let Some(state) = app.try_state::<SharedState>() else {
+        return;
+    };
+    let mut guard = state.lock().unwrap();
+    guard.active_session = None;
+    guard.pending_session = None;
+    if let Some(stop) = guard.capture_stop.take() {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    guard.force_keyframe = None;
+}
+
+#[tauri::command]
+async fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+    let pending = {
+        let mut guard = state.lock().unwrap();
+        guard.pending_session.take()
+    };
+    close_window(&app, "consent");
+    if let Some((session_id, requested_by)) = pending {
+        if accept {
+            accept_session(&app, session_id, requested_by);
+        } else {
+            send_message(
+                &app,
+                AgentMessage::ConnectionRejected {
+                    remote_session_id: session_id,
+                    reason: Some("Recusado pelo usuário".to_string()),
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn end_active_session(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+    let session_id = {
+        let guard = state.lock().unwrap();
+        guard.active_session.clone()
+    };
+    if let Some(session_id) = session_id {
+        send_message(
+            &app,
+            AgentMessage::RemoteSessionClosed {
+                remote_session_id: session_id,
+            },
+        );
+    }
+    end_session(&app);
+    let _ = app.emit("session-ended", ());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn screen_size() -> (u32, u32) {
+    xcap::Monitor::all()
+        .ok()
+        .and_then(|monitors| {
+            monitors
+                .into_iter()
+                .find(|m| m.is_primary())
+                .map(|m| (m.width(), m.height()))
+        })
+        .unwrap_or((1920, 1080))
+}
+
+#[cfg(not(windows))]
+fn screen_size() -> (u32, u32) {
+    (1920, 1080)
+}
+
+/// Captura e transmite frames no formato de tiles que o client atual
+/// entende (ver DirtyRectEngine.java): header de 16 bytes + tiles JPEG.
+/// Por enquanto todo frame é keyframe com todos os tiles; o diff de
+/// tiles sujos entra como otimização depois.
+#[cfg(windows)]
+fn capture_loop(
+    commands: mpsc::Sender<AgentCommand>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    quality: QualityPreset,
+) {
+    use std::io::Cursor;
+
+    let monitors = match xcap::Monitor::all() {
+        Ok(m) => m,
+        Err(_) => return,
+    };
+    let Some(monitor) = monitors.into_iter().find(|m| m.is_primary()) else {
+        return;
+    };
+    let tile_size: u32 = 256;
+    // Diff de tiles por hash (sem copiar o frame inteiro a cada volta):
+    // só envia os que mudaram; keyframe no início e a cada ~5s.
+    let mut previous_hashes: Vec<u64> = Vec::new();
+    let mut frame_count: u64 = 0;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        let started = std::time::Instant::now();
+        let Ok(frame) = monitor.capture_image() else {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        };
+        let mut image = image::DynamicImage::ImageRgba8(frame);
+        if image.width() > quality.max_width() {
+            let height = image.height() * quality.max_width() / image.width();
+            image = image.resize(
+                quality.max_width(),
+                height,
+                image::imageops::FilterType::Nearest,
+            );
+        }
+        let rgba = image.to_rgba8();
+        let (width, height) = (rgba.width(), rgba.height());
+        let cols = width.div_ceil(tile_size);
+        let rows = height.div_ceil(tile_size);
+        let keyframe = force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
+            || frame_count % 60 == 0
+            || previous_hashes.len() != (cols * rows) as usize;
+        frame_count += 1;
+
+        let raw = rgba.as_raw();
+        let stride = (width * 4) as usize;
+        let tile_hash = |col: u32, row: u32| -> u64 {
+            // FNV-1a amostrado: lê 1 a cada 16 bytes da tile.
+            let mut hash: u64 = 0xcbf29ce484222325;
+            let x0 = (col * tile_size) as usize;
+            let y0 = (row * tile_size) as usize;
+            let w = tile_size.min(width - col * tile_size) as usize;
+            let h = tile_size.min(height - row * tile_size) as usize;
+            for y in (0..h).step_by(4) {
+                let line = &raw[(y0 + y) * stride + x0 * 4..(y0 + y) * stride + (x0 + w) * 4];
+                for byte in line.iter().step_by(16) {
+                    hash ^= *byte as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+            hash
+        };
+
+        let mut hashes: Vec<u64> = Vec::with_capacity((cols * rows) as usize);
+        let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
+        for row in 0..rows {
+            for col in 0..cols {
+                let hash = tile_hash(col, row);
+                let index = (row * cols + col) as usize;
+                if keyframe || previous_hashes.get(index) != Some(&hash) {
+                    dirty_coords.push((col, row));
+                }
+                hashes.push(hash);
+            }
+        }
+        previous_hashes = hashes;
+        if dirty_coords.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            continue;
+        }
+
+        // Encode JPEG das tiles sujas em paralelo (uma thread por núcleo).
+        let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
+        let quality_factor = if dirty_ratio > 0.7 {
+            0.55
+        } else if dirty_ratio > 0.4 {
+            0.75
+        } else {
+            1.0
+        };
+        let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+        let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
+            let x = col * tile_size;
+            let y = row * tile_size;
+            let w = tile_size.min(width - x);
+            let h = tile_size.min(height - y);
+            let tile = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
+            let mut jpeg = Vec::new();
+            let mut cursor = Cursor::new(&mut jpeg);
+            let encoder =
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
+            match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
+                Ok(()) => Some((col, row, jpeg)),
+                Err(_) => None,
+            }
+        };
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(dirty_coords.len().max(1));
+        let chunk = dirty_coords.len().div_ceil(threads);
+        let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = dirty_coords
+                .chunks(chunk)
+                .map(|coords| {
+                    scope.spawn(move || {
+                        coords
+                            .iter()
+                            .filter_map(|(col, row)| encode_tile(*col, *row))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        let mut payload = Vec::new();
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        payload.extend_from_slice(&timestamp.to_be_bytes());
+        payload.extend_from_slice(&(width as u16).to_be_bytes());
+        payload.extend_from_slice(&(height as u16).to_be_bytes());
+        payload.extend_from_slice(&(tile_size as u16).to_be_bytes());
+        payload.push(if keyframe { 1 } else { 0 });
+        payload.push(dirty.len().min(255) as u8);
+        for (col, row, jpeg) in &dirty {
+            let w = tile_size.min(width - col * tile_size);
+            let h = tile_size.min(height - row * tile_size);
+            payload.push(*col as u8);
+            payload.push(*row as u8);
+            payload.extend_from_slice(&(w as u16).to_be_bytes());
+            payload.extend_from_slice(&(h as u16).to_be_bytes());
+            payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+            payload.extend_from_slice(jpeg);
+        }
+        if commands.try_send(AgentCommand::Binary(payload)).is_err() && commands.is_closed() {
+            break;
+        }
+        let elapsed = started.elapsed();
+        let target = std::time::Duration::from_millis(50); // até ~20 FPS
+        if elapsed < target {
+            std::thread::sleep(target - elapsed);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn capture_loop(
+    _commands: mpsc::Sender<AgentCommand>,
+    _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    _quality: QualityPreset,
+) {
+}
+
+/// Injeção de input no Windows via enigo (mouse/teclado).
+#[cfg(windows)]
+fn inject_input(message: ServerMessage) {
+    use enigo::{Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+
+    let Ok(mut enigo) = Enigo::new(&Settings::default()) else {
+        return;
+    };
+    match message {
+        ServerMessage::MouseMove { x, y } => {
+            let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+        }
+        ServerMessage::MouseButtonDown { button, x, y } => {
+            // Toque no celular não manda MOUSE_MOVE antes: posiciona
+            // o mouse no ponto do clique antes de pressionar.
+            if let (Some(x), Some(y)) = (x, y) {
+                let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+            }
+            let _ = enigo.button(mouse_button(&button), Direction::Press);
+        }
+        ServerMessage::MouseButtonUp { button, x, y } => {
+            if let (Some(x), Some(y)) = (x, y) {
+                let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+            }
+            let _ = enigo.button(mouse_button(&button), Direction::Release);
+        }
+        ServerMessage::MouseWheel { delta, x, y } => {
+            if let (Some(x), Some(y)) = (x, y) {
+                let _ = enigo.move_mouse(x, y, Coordinate::Abs);
+            }
+            let _ = enigo.scroll(delta, enigo::Axis::Vertical);
+        }
+        ServerMessage::KeyDown { code } => {
+            if let Some(key) = key_from_code(&code) {
+                let _ = enigo.key(key, Direction::Press);
+            }
+        }
+        ServerMessage::KeyUp { code } => {
+            if let Some(key) = key_from_code(&code) {
+                let _ = enigo.key(key, Direction::Release);
+            }
+        }
+        ServerMessage::TypeText { text } => {
+            let _ = enigo.text(&text);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(windows)]
+fn mouse_button(name: &str) -> enigo::Button {
+    match name {
+        "RIGHT" => enigo::Button::Right,
+        "MIDDLE" => enigo::Button::Middle,
+        _ => enigo::Button::Left,
+    }
+}
+
+#[cfg(windows)]
+fn key_from_code(code: &str) -> Option<enigo::Key> {
+    use enigo::Key;
+    Some(match code {
+        "Enter" => Key::Return,
+        "Escape" => Key::Escape,
+        "Backspace" => Key::Backspace,
+        "Tab" => Key::Tab,
+        "Space" => Key::Space,
+        "ShiftLeft" | "ShiftRight" => Key::Shift,
+        "ControlLeft" | "ControlRight" => Key::Control,
+        "AltLeft" | "AltRight" => Key::Alt,
+        "MetaLeft" | "MetaRight" => Key::Meta,
+        "ArrowUp" => Key::UpArrow,
+        "ArrowDown" => Key::DownArrow,
+        "ArrowLeft" => Key::LeftArrow,
+        "ArrowRight" => Key::RightArrow,
+        "Delete" => Key::Delete,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        _ => {
+            // KeyA..KeyZ, Digit0..Digit9
+            if let Some(letter) = code.strip_prefix("Key") {
+                Key::Unicode(letter.chars().next()?.to_ascii_lowercase())
+            } else if let Some(digit) = code.strip_prefix("Digit") {
+                Key::Unicode(digit.chars().next()?)
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn inject_input(_message: ServerMessage) {}
+
+
+// ---------- Transferência de arquivos ----------
+
+fn downloads_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).join("Downloads").join("RemoteDesktop")
+}
+
+fn send_file_command(app: &AppHandle, command: FileCommand) {
+    let sender = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let guard = state.lock().unwrap();
+        guard.file_commands.clone()
+    };
+    if let Some(sender) = sender {
+        let _ = sender.try_send(command);
+    }
+}
+
+/// Envio bloqueante pro stream de chunks: com try_send, um canal
+/// cheio (rede mais lenta que o ritmo de leitura) descartava chunk
+/// em silêncio e corrompia o arquivo. Bloquear é o backpressure.
+fn send_file_command_blocking(app: &AppHandle, command: FileCommand) {
+    let sender = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let guard = state.lock().unwrap();
+        guard.file_commands.clone()
+    };
+    if let Some(sender) = sender {
+        let _ = sender.blocking_send(command);
+    }
+}
+
+fn send_file_json(app: &AppHandle, fields: &[(&str, serde_json::Value)]) {
+    send_file_command(app, FileCommand::Text(file_message_json(fields)));
+}
+
+/// Progresso na barra de sessão (layout 7b/7c): emite o evento e
+/// redimensiona a janela do overlay (cresce/encolhe).
+fn emit_progress(
+    app: &AppHandle,
+    file_name: &str,
+    incoming: bool,
+    bytes: u64,
+    total: u64,
+    finished: bool,
+    success: bool,
+    message: Option<&str>,
+) {
+    let percent = if total == 0 {
+        100
+    } else {
+        ((bytes * 100) / total).min(100)
+    };
+    let _ = app.emit(
+        "file-progress",
+        serde_json::json!({
+            "file_name": file_name,
+            "incoming": incoming,
+            "bytes": bytes,
+            "total": total,
+            "percent": percent,
+            "finished": finished,
+            "success": success,
+            "message": message,
+        }),
+    );
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.set_size(tauri::LogicalSize::new(660.0, 150.0));
+    }
+    if finished {
+        // Some depois de 3s e a janela encolhe de volta (layout 7c).
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let _ = app_handle.emit("file-progress", serde_json::Value::Null);
+            if let Some(window) = app_handle.get_webview_window("overlay") {
+                let _ = window.set_size(tauri::LogicalSize::new(660.0, 72.0));
+            }
+        });
+    }
+}
+
+fn start_file_channel(app: &AppHandle, session_id: &str) {
+    let credentials = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let mut guard = state.lock().unwrap();
+        if let Some(task) = guard.file_task.take() {
+            task.abort();
+        }
+        guard.file_commands = None;
+        guard.credentials.clone()
+    };
+    let Some(credentials) = credentials else {
+        return;
+    };
+    let (events_tx, mut events_rx) = mpsc::channel::<FileEvent>(64);
+    let (commands_tx, commands_rx) = mpsc::channel::<FileCommand>(64);
+    {
+        let state = app.state::<SharedState>();
+        let mut guard = state.lock().unwrap();
+        guard.file_commands = Some(commands_tx);
+    }
+    let app_handle = app.clone();
+    let session_id = session_id.to_string();
+    let task = tauri::async_runtime::spawn(async move {
+        let forward = tauri::async_runtime::spawn(async move {
+            while let Some(event) = events_rx.recv().await {
+                handle_file_event(&app_handle, event);
+            }
+        });
+        run_file_connection(credentials, session_id, events_tx, commands_rx).await;
+        forward.abort();
+    });
+    let state = app.state::<SharedState>();
+    state.lock().unwrap().file_task = Some(task);
+}
+
+fn stop_file_channel(app: &AppHandle) {
+    let Some(state) = app.try_state::<SharedState>() else {
+        return;
+    };
+    let (incoming, outgoing) = {
+        let mut guard = state.lock().unwrap();
+        if let Some(task) = guard.file_task.take() {
+            task.abort();
+        }
+        guard.file_commands = None;
+        guard.pending_file = None;
+        (guard.incoming_file.take(), guard.outgoing_file.take())
+    };
+    if let Some((_, writer)) = incoming {
+        writer.cleanup_failed();
+    }
+    if let Some(outgoing) = outgoing {
+        outgoing
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str) {
+    send_file_json(
+        app,
+        &[
+            ("type", serde_json::json!("FILE_TRANSFER_REJECT")),
+            ("transferId", serde_json::json!(transfer_id)),
+            ("reason", serde_json::json!(reason)),
+        ],
+    );
+}
+
+fn handle_file_event(app: &AppHandle, event: FileEvent) {
+    match event {
+        FileEvent::Message(FileMessage::ChannelReady) => {
+            eprintln!("[agent] canal de arquivos pronto");
+        }
+        FileEvent::Message(FileMessage::Request {
+            transfer_id,
+            file_name,
+            file_size,
+            sha256,
+        }) => {
+            if !is_valid_file_name(&file_name) || file_size == 0 {
+                reject_file(app, &transfer_id, "Invalid file metadata");
+                return;
+            }
+            let timeout = {
+                let state = app.state::<SharedState>();
+                let mut guard = state.lock().unwrap();
+                if guard.pending_file.is_some() || guard.incoming_file.is_some() {
+                    drop(guard);
+                    reject_file(app, &transfer_id, "Outra transferência em andamento");
+                    return;
+                }
+                guard.pending_file = Some(PendingFile {
+                    transfer_id: transfer_id.clone(),
+                    file_name,
+                    file_size,
+                    sha256,
+                });
+                guard.settings.consent_timeout_seconds
+            };
+            open_window(app, "file-consent");
+            let _ = app.emit("file-consent-request", ());
+            // Recusa automática silenciosa (sem contagem na tela).
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(timeout)).await;
+                let expired = {
+                    let Some(state) = app_handle.try_state::<SharedState>() else {
+                        return;
+                    };
+                    let mut guard = state.lock().unwrap();
+                    if guard
+                        .pending_file
+                        .as_ref()
+                        .map(|p| p.transfer_id == transfer_id)
+                        .unwrap_or(false)
+                    {
+                        guard.pending_file = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if expired {
+                    close_window(&app_handle, "file-consent");
+                    reject_file(&app_handle, &transfer_id, "Tempo esgotado");
+                }
+            });
+        }
+        FileEvent::Message(FileMessage::Accept { transfer_id }) => {
+            let outgoing = {
+                let state = app.state::<SharedState>();
+                let guard = state.lock().unwrap();
+                guard
+                    .outgoing_file
+                    .as_ref()
+                    .filter(|o| o.transfer_id == transfer_id)
+                    .map(|o| {
+                        (
+                            o.path.clone(),
+                            o.file_name.clone(),
+                            o.file_size,
+                            o.cancelled.clone(),
+                        )
+                    })
+            };
+            if let Some((path, file_name, file_size, cancelled)) = outgoing {
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    stream_outgoing_file(
+                        &app_handle,
+                        &transfer_id,
+                        &path,
+                        &file_name,
+                        file_size,
+                        &cancelled,
+                    );
+                });
+            }
+        }
+        FileEvent::Message(FileMessage::Reject { transfer_id, .. }) => {
+            let outgoing = {
+                let state = app.state::<SharedState>();
+                let mut guard = state.lock().unwrap();
+                match guard.outgoing_file.take() {
+                    Some(outgoing) if outgoing.transfer_id == transfer_id => Some(outgoing),
+                    other => {
+                        guard.outgoing_file = other;
+                        None
+                    }
+                }
+            };
+            if let Some(outgoing) = outgoing {
+                emit_progress(
+                    app,
+                    &outgoing.file_name,
+                    false,
+                    0,
+                    outgoing.file_size,
+                    true,
+                    false,
+                    Some("Envio recusado"),
+                );
+            }
+        }
+        FileEvent::Message(FileMessage::Cancel { transfer_id }) => {
+            cancel_transfer_local(app, &transfer_id, false);
+        }
+        FileEvent::Message(FileMessage::Complete { transfer_id, sha256 }) => {
+            finish_incoming_file(app, &transfer_id, &sha256);
+        }
+        FileEvent::Message(FileMessage::Error { message }) => {
+            eprintln!("[agent] erro no canal de arquivos: {message}");
+        }
+        FileEvent::Message(FileMessage::Unknown) => {}
+        FileEvent::Binary(frame) => {
+            handle_incoming_chunk(app, &frame);
+        }
+        FileEvent::Closed => {
+            eprintln!("[agent] canal de arquivos fechado");
+        }
+    }
+}
+
+fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
+    let Some((id_bytes, data)) = split_chunk_frame(frame) else {
+        return;
+    };
+    let transfer_id = uuid_string(&id_bytes);
+    let progress = {
+        let state = app.state::<SharedState>();
+        let mut guard = state.lock().unwrap();
+        let Some((active_id, writer)) = guard.incoming_file.as_mut() else {
+            return;
+        };
+        if *active_id != transfer_id {
+            return;
+        }
+        match writer.write_chunk(data) {
+            Ok(()) => Some((
+                writer.file_name.clone(),
+                writer.received(),
+                writer.expected_size,
+            )),
+            Err(error) => {
+                let (_, writer) = guard.incoming_file.take().unwrap();
+                let file_name = writer.file_name.clone();
+                let total = writer.expected_size;
+                writer.cleanup_failed();
+                drop(guard);
+                emit_progress(
+                    app,
+                    &file_name,
+                    true,
+                    0,
+                    total,
+                    true,
+                    false,
+                    Some("Erro ao gravar o arquivo"),
+                );
+                eprintln!("[agent] erro gravando chunk: {error}");
+                send_file_json(
+                    app,
+                    &[
+                        ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
+                        ("transferId", serde_json::json!(transfer_id)),
+                    ],
+                );
+                return;
+            }
+        }
+    };
+    if let Some((file_name, received, total)) = progress {
+        emit_progress(app, &file_name, true, received, total, false, false, None);
+    }
+}
+
+fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) {
+    let incoming = {
+        let state = app.state::<SharedState>();
+        let mut guard = state.lock().unwrap();
+        match guard.incoming_file.take() {
+            Some((id, writer)) if id == transfer_id => Some(writer),
+            other => {
+                guard.incoming_file = other;
+                None
+            }
+        }
+    };
+    let Some(writer) = incoming else {
+        return;
+    };
+    let file_name = writer.file_name.clone();
+    let total = writer.expected_size;
+    let session_id = {
+        let state = app.state::<SharedState>();
+        let guard = state.lock().unwrap();
+        guard.active_session.clone().unwrap_or_default()
+    };
+    match writer.finish_and_verify_with(final_sha256) {
+        Ok(saved) => {
+            eprintln!("[agent] arquivo salvo: {}", saved.display());
+            emit_progress(app, &file_name, true, total, total, true, true, None);
+            send_file_json(
+                app,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_RECEIVED")),
+                    ("remoteSessionId", serde_json::json!(session_id)),
+                    ("transferId", serde_json::json!(transfer_id)),
+                    ("fileName", serde_json::json!(file_name)),
+                ],
+            );
+        }
+        Err(reason) => {
+            emit_progress(
+                app,
+                &file_name,
+                true,
+                0,
+                total,
+                true,
+                false,
+                Some("Falha na verificação"),
+            );
+            send_file_json(
+                app,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_FAILED")),
+                    ("remoteSessionId", serde_json::json!(session_id)),
+                    ("transferId", serde_json::json!(transfer_id)),
+                    ("reason", serde_json::json!(reason)),
+                ],
+            );
+        }
+    }
+}
+
+/// Cancela a transferência ativa (nos dois sentidos). `notify_peer`
+/// avisa o outro lado quando o cancelamento partiu daqui.
+fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) {
+    let (incoming, outgoing) = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let mut guard = state.lock().unwrap();
+        let incoming = match guard.incoming_file.take() {
+            Some((id, writer)) if id == transfer_id => Some(writer),
+            other => {
+                guard.incoming_file = other;
+                None
+            }
+        };
+        let outgoing = match guard.outgoing_file.take() {
+            Some(outgoing) if outgoing.transfer_id == transfer_id => Some(outgoing),
+            other => {
+                guard.outgoing_file = other;
+                None
+            }
+        };
+        (incoming, outgoing)
+    };
+    if let Some(writer) = incoming {
+        let file_name = writer.file_name.clone();
+        let total = writer.expected_size;
+        writer.cleanup_failed();
+        emit_progress(
+            app,
+            &file_name,
+            true,
+            0,
+            total,
+            true,
+            false,
+            Some("Transferência cancelada"),
+        );
+    }
+    if let Some(outgoing) = outgoing {
+        outgoing
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        emit_progress(
+            app,
+            &outgoing.file_name,
+            false,
+            0,
+            outgoing.file_size,
+            true,
+            false,
+            Some("Transferência cancelada"),
+        );
+    }
+    if notify_peer {
+        send_file_json(
+            app,
+            &[
+                ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
+                ("transferId", serde_json::json!(transfer_id)),
+            ],
+        );
+    }
+}
+
+fn stream_outgoing_file(
+    app: &AppHandle,
+    transfer_id: &str,
+    path: &std::path::Path,
+    file_name: &str,
+    file_size: u64,
+    cancelled: &std::sync::atomic::AtomicBool,
+) {
+    use std::io::Read;
+    let id_bytes = parse_uuid_bytes(transfer_id).unwrap_or([0u8; 16]);
+    let mut sent: u64 = 0;
+    let mut hasher = FileHasher::new();
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::open(path)?;
+        let mut buffer = vec![0u8; CHUNK_SIZE_BYTES];
+        loop {
+            if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(());
+            }
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            send_file_command_blocking(
+                app,
+                FileCommand::Binary(chunk_frame(&id_bytes, &buffer[..read])),
+            );
+            sent += read as u64;
+            emit_progress(app, file_name, false, sent, file_size, false, false, None);
+            std::thread::sleep(std::time::Duration::from_millis(CHUNK_PACE_MS));
+        }
+        Ok(())
+    })();
+    {
+        if let Some(state) = app.try_state::<SharedState>() {
+            let mut guard = state.lock().unwrap();
+            if guard
+                .outgoing_file
+                .as_ref()
+                .map(|o| o.transfer_id == transfer_id)
+                .unwrap_or(false)
+            {
+                guard.outgoing_file = None;
+            }
+        }
+    }
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return; // o cancelamento já mostrou o estado final
+    }
+    match result {
+        Ok(()) => {
+            send_file_json(
+                app,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_COMPLETE")),
+                    ("transferId", serde_json::json!(transfer_id)),
+                    ("sha256", serde_json::json!(hasher.finalize_hex())),
+                ],
+            );
+            emit_progress(app, file_name, false, sent, file_size, true, true, None);
+        }
+        Err(error) => {
+            eprintln!("[agent] erro enviando arquivo: {error}");
+            emit_progress(
+                app,
+                file_name,
+                false,
+                sent,
+                file_size,
+                true,
+                false,
+                Some("Erro ao enviar"),
+            );
+            send_file_json(
+                app,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
+                    ("transferId", serde_json::json!(transfer_id)),
+                ],
+            );
+        }
+    }
+}
+
+fn uuid_string(bytes: &[u8; 16]) -> String {
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+fn parse_uuid_bytes(text: &str) -> Option<[u8; 16]> {
+    let hex: String = text.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for i in 0..16 {
+        bytes[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+fn random_uuid_bytes() -> [u8; 16] {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&nanos.to_be_bytes());
+    let pid = std::process::id().to_be_bytes();
+    for i in 0..4 {
+        bytes[12 + i] ^= pid[i];
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    bytes
+}
+
+#[tauri::command]
+async fn file_consent_response(
+    accept: bool,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
+    let pending = {
+        let mut guard = state.lock().unwrap();
+        guard.pending_file.take()
+    };
+    close_window(&app, "file-consent");
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    if !accept {
+        reject_file(&app, &pending.transfer_id, "User declined file transfer");
+        return Ok(());
+    }
+    match IncomingFileWriter::new(
+        &pending.transfer_id,
+        &pending.file_name,
+        pending.file_size,
+        &pending.sha256,
+        &downloads_dir(),
+    ) {
+        Ok(writer) => {
+            {
+                let mut guard = state.lock().unwrap();
+                guard.incoming_file = Some((pending.transfer_id.clone(), writer));
+            }
+            send_file_json(
+                &app,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_ACCEPT")),
+                    ("transferId", serde_json::json!(pending.transfer_id)),
+                ],
+            );
+            emit_progress(
+                &app,
+                &pending.file_name,
+                true,
+                0,
+                pending.file_size,
+                false,
+                false,
+                None,
+            );
+        }
+        Err(error) => {
+            eprintln!("[agent] não foi possível preparar o destino: {error}");
+            reject_file(&app, &pending.transfer_id, "Failed to create local file");
+        }
+    }
+    Ok(())
+}
+
+/// Botão "Enviar arquivo" do overlay: seletor nativo e pedido ao client;
+/// os chunks só vão depois do aceite do outro lado.
+#[tauri::command]
+async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+    let (session_id, busy) = {
+        let guard = state.lock().unwrap();
+        (
+            guard.active_session.clone(),
+            guard.outgoing_file.is_some() || guard.incoming_file.is_some(),
+        )
+    };
+    let Some(session_id) = session_id else {
+        return Ok(());
+    };
+    if busy {
+        return Ok(());
+    }
+    let Some(path) = rfd::AsyncFileDialog::new().pick_file().await else {
+        return Ok(());
+    };
+    let path = path.path().to_path_buf();
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !is_valid_file_name(&file_name) {
+        return Ok(());
+    }
+    // Pedido imediato: só o tamanho via metadata. O SHA-256 é
+    // calculado durante o stream e vai no FILE_TRANSFER_COMPLETE
+    // (antes o arquivo inteiro era lido pra memória e hashado aqui,
+    // atrasando o aceite em arquivos grandes).
+    let file_size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    if file_size == 0 {
+        return Ok(());
+    }
+    let transfer_id = uuid_string(&random_uuid_bytes());
+    {
+        let mut guard = state.lock().unwrap();
+        guard.outgoing_file = Some(OutgoingFile {
+            transfer_id: transfer_id.clone(),
+            path,
+            file_name: file_name.clone(),
+            file_size,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+    }
+    send_file_json(
+        &app,
+        &[
+            ("type", serde_json::json!("FILE_TRANSFER_REQUEST")),
+            ("remoteSessionId", serde_json::json!(session_id)),
+            ("transferId", serde_json::json!(transfer_id)),
+            ("fileName", serde_json::json!(file_name)),
+            ("fileSize", serde_json::json!(file_size)),
+            ("sha256", serde_json::json!("")),
+        ],
+    );
+    emit_progress(&app, &file_name, false, 0, file_size, false, false, None);
+    Ok(())
+}
+
+#[tauri::command]
+async fn cancel_transfer(app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+    let transfer_id = {
+        let guard = state.lock().unwrap();
+        guard
+            .incoming_file
+            .as_ref()
+            .map(|(id, _)| id.clone())
+            .or_else(|| guard.outgoing_file.as_ref().map(|o| o.transfer_id.clone()))
+    };
+    if let Some(transfer_id) = transfer_id {
+        cancel_transfer_local(&app, &transfer_id, true);
+    }
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let state = load_state(&handle);
+            let registered = state.credentials.is_some();
+            // manage() ANTES de conectar: os eventos da conexão acessam
+            // o estado gerenciado; conectar antes abria uma corrida em
+            // que o primeiro evento derrubava a tarefa de eventos e a
+            // UI ficava "Offline — tentando reconectar" para sempre.
+            app.manage(Mutex::new(state));
+            {
+                let managed = app.state::<SharedState>();
+                let mut guard = managed.lock().unwrap();
+                if guard.credentials.is_some() && guard.settings.allow_remote_access {
+                    start_connection(&handle, &mut guard);
+                }
+            }
+            open_window(&handle, if registered { "main" } else { "login" });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            sign_in,
+            create_account,
+            google_login,
+            register_computer,
+            cancel_pending,
+            sign_out,
+            set_allow_access,
+            save_settings,
+            consent_response,
+            end_active_session,
+            show_window,
+            file_consent_response,
+            pick_and_send_file,
+            cancel_transfer
+        ])
+        .run(tauri::generate_context!())
+        .expect("erro ao iniciar o agent desktop");
+}

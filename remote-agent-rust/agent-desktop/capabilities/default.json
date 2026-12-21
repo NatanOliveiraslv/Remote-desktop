@@ -1,0 +1,18 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permissões das janelas do agent",
+  "windows": [
+    "main",
+    "login",
+    "create-account",
+    "register",
+    "settings",
+    "consent",
+    "file-consent",
+    "overlay"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

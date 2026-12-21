@@ -37,8 +37,8 @@ import java.util.concurrent.Executors;
  */
 public final class AgentFileTransferHandler implements WebSocket.Listener {
 
-    public static final int CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB
-    private static final long CHUNK_PACE_MS = 22L;        // ~45 chunks/s (< server 64/s rate limit)
+    public static final int CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB
+    private static final long CHUNK_PACE_MS = 5L;         // vazão pelo backpressure (sendBinary.join), não ritmo fixo baixo
     private static final int CONSENT_TIMEOUT_SECONDS = 30;
 
     private final URI fileServerUri;
@@ -226,9 +226,10 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                     return;
                 }
 
-                String sha256 = calculateSha256(file);
+                // Pedido imediato: o SHA-256 é calculado durante o
+                // stream e segue no FILE_TRANSFER_COMPLETE.
                 UUID transferId = UUID.randomUUID();
-                OutgoingTransfer outgoing = new OutgoingTransfer(transferId, file, fileSize, sha256);
+                OutgoingTransfer outgoing = new OutgoingTransfer(transferId, file, fileSize);
                 outgoingTransfers.put(transferId, outgoing);
 
                 sendJson(Map.of(
@@ -237,7 +238,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                         "transferId", transferId.toString(),
                         "fileName", fileName,
                         "fileSize", fileSize,
-                        "sha256", sha256));
+                        "sha256", ""));
                 System.out.println("Requested file upload to client: " + fileName);
             } catch (Exception e) {
                 System.err.println("Error preparing file transfer: " + e.getMessage());
@@ -253,9 +254,22 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         return URI.create(base + sep + "computerId=" + cid + "&token=" + tok + "&agentToken=" + tok);
     }
 
+    private volatile java.util.concurrent.ScheduledFuture<?> keepaliveTask;
+
     @Override
     public void onOpen(WebSocket socket) {
         this.webSocket = socket;
+        // Keepalive: ping periódico para o canal ocioso não cair.
+        keepaliveTask = java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "file-keepalive");
+            t.setDaemon(true);
+            return t;
+        }).scheduleAtFixedRate(() -> {
+            WebSocket current = this.webSocket;
+            if (current != null && !current.isOutputClosed()) {
+                current.sendPing(java.nio.ByteBuffer.allocate(0));
+            }
+        }, 20, 20, java.util.concurrent.TimeUnit.SECONDS);
         UUID sessionId = this.activeRemoteSessionId;
         if (sessionId != null) {
             sendJson(Map.of(
@@ -357,6 +371,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                 case "FILE_TRANSFER_REJECT" -> handleOutgoingRejected(json);
                 case "FILE_TRANSFER_CANCEL" -> handleCancelled(json);
                 case "FILE_TRANSFER_COMPLETE" -> handleIncomingComplete(json);
+                case "PONG" -> { /* keepalive */ }
                 case "ERROR" -> System.err.println("File channel error: " + json.path("message").asText());
                 default -> System.out.println("Unhandled file message type: " + type);
             }
@@ -473,7 +488,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         }
 
         try {
-            Path saved = transfer.finishAndVerify();
+            Path saved = transfer.finishAndVerify(json.path("sha256").asText(""));
             System.out.println("File saved successfully: " + saved.toAbsolutePath()
                     + " (" + transfer.bytesReceived + " bytes, SHA-256 verified)");
             notifyFinished(transferId, transfer.fileName, true, true, "Arquivo salvo em " + saved);
@@ -540,6 +555,12 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
     private void streamOutgoingFile(OutgoingTransfer outgoing) {
         byte[] buffer = new byte[CHUNK_SIZE_BYTES];
         long bytesSent = 0L;
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (Exception e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
         try (InputStream in = Files.newInputStream(outgoing.file)) {
             int bytesRead;
             while (!outgoing.cancelled && (bytesRead = in.read(buffer)) != -1) {
@@ -553,6 +574,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                 frame.put(buffer, 0, bytesRead);
                 frame.flip();
 
+                digest.update(buffer, 0, bytesRead);
                 socket.sendBinary(frame, true).join();
                 bytesSent += bytesRead;
                 notifyProgress(outgoing.transferId, bytesSent, outgoing.fileSize, false);
@@ -563,7 +585,7 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
                 sendJson(Map.of(
                         "type", "FILE_TRANSFER_COMPLETE",
                         "transferId", outgoing.transferId.toString(),
-                        "sha256", outgoing.sha256));
+                        "sha256", HexFormat.of().formatHex(digest.digest())));
                 System.out.println("Finished sending file: " + outgoing.file.getFileName()
                         + " (" + bytesSent + " of " + outgoing.fileSize + " bytes)");
                 notifyFinished(outgoing.transferId, outgoing.file.getFileName().toString(),
@@ -644,14 +666,12 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         final UUID transferId;
         final Path file;
         final long fileSize;
-        final String sha256;
         volatile boolean cancelled = false;
 
-        OutgoingTransfer(UUID transferId, Path file, long fileSize, String sha256) {
+        OutgoingTransfer(UUID transferId, Path file, long fileSize) {
             this.transferId = transferId;
             this.file = file;
             this.fileSize = fileSize;
-            this.sha256 = sha256;
         }
     }
 
@@ -693,13 +713,26 @@ public final class AgentFileTransferHandler implements WebSocket.Listener {
         }
 
         public synchronized Path finishAndVerify() throws IOException {
+            return finishAndVerify("");
+        }
+
+        public synchronized Path finishAndVerify(String finalSha256) throws IOException {
             out.close();
             if (bytesReceived != expectedSize) {
                 throw new IOException("Incomplete file: received " + bytesReceived + " of " + expectedSize);
             }
+            // Hash pode vir no REQUEST (peer antigo) ou no COMPLETE
+            // (calculado durante o stream); sem nenhum, não verifica
+            // = não salva.
+            String expected = finalSha256 != null && !finalSha256.isBlank()
+                    ? finalSha256.trim().toLowerCase()
+                    : expectedSha256;
             String actualHash = HexFormat.of().formatHex(digest.digest());
-            if (!expectedSha256.isBlank() && !expectedSha256.equals(actualHash)) {
-                throw new IOException("SHA-256 mismatch: expected " + expectedSha256 + " got " + actualHash);
+            if (expected.isBlank()) {
+                throw new IOException("SHA-256 not provided");
+            }
+            if (!expected.equals(actualHash)) {
+                throw new IOException("SHA-256 mismatch: expected " + expected + " got " + actualHash);
             }
 
             Path finalPath = resolveUniquePath(destinationDir, fileName);

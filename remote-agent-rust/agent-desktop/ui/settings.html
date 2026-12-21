@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<title>Configurações — Remote Agent</title>
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<form id="settings-form">
+  <div class="sect">Geral</div>
+  <label for="settings-name">Nome do computador</label>
+  <input class="input" id="settings-name" readonly />
+  <p class="hint">Para renomear, use o menu do computador no client.</p>
+  <div class="opt"><div><div class="t">Iniciar com o Windows</div><div class="d">Abre o agent sozinho ao ligar o PC</div></div><button type="button" class="toggle" id="settings-start" aria-label="Iniciar com o Windows"></button></div>
+  <div class="opt"><div><div class="t">Atualizar automaticamente</div><div class="d">Baixa e instala novas versões do agent</div></div><button type="button" class="toggle" id="settings-update" aria-label="Atualizar automaticamente"></button></div>
+
+  <div class="sect">Transmissão</div>
+  <div class="opt"><div><div class="t">Qualidade da tela</div><div class="d">Ajusta resolução e fluidez da transmissão</div></div><div class="seg" id="settings-quality"><span data-value="LOW">Baixa</span><span data-value="MEDIUM">Média</span><span data-value="HIGH">Alta</span></div></div>
+
+  <div class="sect">Segurança</div>
+  <div class="opt"><div><div class="t">Acesso sem aprovação (PIN)</div><div class="d">Conecta sem pedir permissão, digitando o PIN no client</div></div><button type="button" class="toggle" id="settings-unattended" aria-label="Acesso sem aprovação (PIN)"></button></div>
+  <div class="opt"><div><div class="t">PIN de acesso</div><div class="d">Usado no acesso sem aprovação</div></div><button type="button" class="mini" id="change-pin">Alterar PIN</button></div>
+  <div class="opt"><div style="flex:1"><div class="t">Tempo para aceitar conexão</div><div class="d">Depois disso, o pedido é recusado</div></div>
+    <div class="duration"><input class="input" type="number" id="consent-value" min="1" />
+      <select class="input" id="consent-unit"><option value="1">segundos</option><option value="60">minutos</option><option value="3600">horas</option></select></div></div>
+  <div class="opt"><div style="flex:1"><div class="t">Encerrar sessão inativa</div><div class="d">Sem uso, a sessão é encerrada</div></div>
+    <div class="duration"><input class="input" type="number" id="inactivity-value" min="1" />
+      <select class="input" id="inactivity-unit"><option value="1">segundos</option><option value="60">minutos</option><option value="3600">horas</option></select></div></div>
+
+  <p class="error" id="settings-error" role="alert"></p>
+  <div class="row"><button type="button" class="btn ghost" id="settings-cancel">Cancelar</button><button type="submit" class="btn primary">Salvar</button></div>
+</form>
+
+<div class="modal-backdrop" id="pin-modal">
+  <form class="modal" id="pin-form">
+    <h2>Definir PIN</h2>
+    <label for="pin-new">Novo PIN (4 a 8 dígitos)</label>
+    <input class="input" id="pin-new" inputmode="numeric" autocomplete="off" />
+    <label for="pin-confirm">Confirmar PIN</label>
+    <input class="input" id="pin-confirm" inputmode="numeric" autocomplete="off" />
+    <p class="error" id="pin-error" role="alert"></p>
+    <div class="row"><button type="button" class="btn ghost" id="pin-cancel">Cancelar</button><button type="submit" class="btn primary">Salvar PIN</button></div>
+  </form>
+</div>
+<script src="common.js"></script>
+<script>
+  let state = null;
+  let pendingPin = null;
+  let pinRequired = false;
+  const toggles = { start: false, update: false, unattended: false };
+
+  function setToggle(id, key, on) {
+    toggles[key] = on;
+    $(id).classList.toggle("on", on);
+  }
+  function durationToFields(seconds, valueId, unitId) {
+    const unit = [3600, 60, 1].find(u => seconds % u === 0) || 1;
+    $(valueId).value = seconds / unit;
+    $(unitId).value = String(unit);
+  }
+  function fieldsToSeconds(valueId, unitId) {
+    return Math.max(1, parseInt($(valueId).value || "1", 10)) * parseInt($(unitId).value, 10);
+  }
+
+  (async () => {
+    state = await invoke("get_state");
+    $("settings-name").value = state.computer_name || "";
+    setToggle("settings-start", "start", state.start_with_system);
+    setToggle("settings-update", "update", state.auto_update);
+    setToggle("settings-unattended", "unattended", state.unattended_enabled);
+    document.querySelectorAll("#settings-quality span").forEach(s =>
+      s.classList.toggle("on", s.dataset.value === state.quality));
+    durationToFields(state.consent_timeout_seconds, "consent-value", "consent-unit");
+    durationToFields(state.inactivity_timeout_seconds, "inactivity-value", "inactivity-unit");
+  })();
+
+  $("settings-start").addEventListener("click", () => setToggle("settings-start", "start", !toggles.start));
+  $("settings-update").addEventListener("click", () => setToggle("settings-update", "update", !toggles.update));
+  $("settings-unattended").addEventListener("click", () => {
+    const on = !toggles.unattended;
+    setToggle("settings-unattended", "unattended", on);
+    // PIN obrigatório: ligar sem PIN definido pede na hora; cancelar desliga.
+    if (on && state && !state.has_pin && !pendingPin) openPinModal(true);
+  });
+  document.querySelectorAll("#settings-quality span").forEach(s =>
+    s.addEventListener("click", () => {
+      document.querySelectorAll("#settings-quality span").forEach(x => x.classList.remove("on"));
+      s.classList.add("on");
+    }));
+
+  function openPinModal(required) {
+    pinRequired = required;
+    $("pin-new").value = ""; $("pin-confirm").value = ""; $("pin-error").textContent = "";
+    $("pin-modal").classList.add("open");
+    $("pin-new").focus();
+  }
+  $("change-pin").addEventListener("click", () => openPinModal(false));
+  $("pin-cancel").addEventListener("click", () => {
+    $("pin-modal").classList.remove("open");
+    if (pinRequired) setToggle("settings-unattended", "unattended", false);
+  });
+  $("pin-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const pin = $("pin-new").value.trim();
+    if (!/^\d{4,8}$/.test(pin)) { $("pin-error").textContent = "O PIN precisa ter de 4 a 8 dígitos."; return; }
+    if (pin !== $("pin-confirm").value.trim()) { $("pin-error").textContent = "Os PINs não conferem."; return; }
+    pendingPin = pin;
+    $("pin-modal").classList.remove("open");
+  });
+
+  $("settings-cancel").addEventListener("click", () => showWindow("close"));
+  $("settings-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("settings-error").textContent = "";
+    try {
+      await invoke("save_settings", { payload: {
+        quality: document.querySelector("#settings-quality span.on")?.dataset.value || "MEDIUM",
+        start_with_system: toggles.start,
+        auto_update: toggles.update,
+        unattended_enabled: toggles.unattended,
+        new_pin: pendingPin,
+        consent_timeout_seconds: fieldsToSeconds("consent-value", "consent-unit"),
+        inactivity_timeout_seconds: fieldsToSeconds("inactivity-value", "inactivity-unit"),
+      }});
+      await showWindow("close");
+    } catch (err) { $("settings-error").textContent = String(err); }
+  });
+</script>
+</body>
+</html>

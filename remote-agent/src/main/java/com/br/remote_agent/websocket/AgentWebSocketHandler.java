@@ -73,6 +73,7 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
     private volatile UUID activeRemoteSessionId;
     private volatile ScheduledFuture<?> screenCaptureTask;
     private volatile ScheduledFuture<?> inactivityCheckTask;
+    private volatile ScheduledFuture<?> keepaliveTask;
     private volatile long lastActivityAtMs = System.currentTimeMillis();
     private volatile boolean isClosed = false;
     private volatile boolean isConnecting = false;
@@ -241,6 +242,17 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
         sendJson(Map.of(
                 "type", "AGENT_STATUS",
                 "unattendedEnabled", securityGuard.isUnattendedEnabled()));
+        // Keepalive: ping periódico para a conexão ociosa não cair.
+        ScheduledFuture<?> previous = keepaliveTask;
+        if (previous != null) {
+            previous.cancel(false);
+        }
+        keepaliveTask = reconnectExecutor.scheduleAtFixedRate(() -> {
+            WebSocket current = this.webSocket;
+            if (current != null && !current.isOutputClosed()) {
+                current.sendPing(java.nio.ByteBuffer.allocate(0));
+            }
+        }, 20, 20, TimeUnit.SECONDS);
         socket.request(1);
     }
 
@@ -282,11 +294,21 @@ public final class AgentWebSocketHandler implements WebSocket.Listener {
                 case "RELEASE_ALL_KEYS" -> desktopController.releaseAllKeys();
                 case "SET_QUALITY" -> handleSetQuality(json);
                 case "SET_ZOOM" -> handleSetZoom(json);
+                case "REQUEST_KEYFRAME" -> handleRequestKeyframe();
                 default -> System.out.println("No handler for message type: " + type);
             }
         } catch (Exception e) {
             System.err.println("Could not process server message: " + e.getMessage());
             e.printStackTrace();
+        }
+    }
+
+    // Client reconectou/retomou (canvas em branco): próximo frame
+    // vai completo, sem depender do keyframe periódico.
+    private void handleRequestKeyframe() {
+        DirtyRectEngine engine = this.dirtyRectEngine;
+        if (engine != null) {
+            engine.forceKeyframe();
         }
     }
 

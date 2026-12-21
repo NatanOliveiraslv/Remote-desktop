@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head><meta charset="UTF-8" /><title>Remote Agent</title></head>
+<body>
+<script src="common.js"></script>
+<script>
+  // Roteador: a janela inicial real é criada pelo backend (setup);
+  // se esta página abrir, manda pra janela certa pelo estado.
+  (async () => {
+    const state = await invoke("get_state");
+    await showWindow(state.registered ? "main" : "login");
+  })();
+</script>
+</body>
+</html>

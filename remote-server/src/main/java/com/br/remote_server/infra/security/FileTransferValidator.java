@@ -5,7 +5,7 @@ import org.springframework.stereotype.Component;
 @Component
 public class FileTransferValidator {
     
-    public static final int MAX_CHUNK_SIZE_BYTES = 64 * 1024; // 64 KB por chunk
+    public static final int MAX_CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB por chunk
     public static final int MAX_FILENAME_LENGTH = 255;
 
     public boolean isValidFileName(String fileName) {

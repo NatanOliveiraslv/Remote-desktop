@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { Computer } from "../api/computers";
 import { deleteComputer, renameComputer } from "../api/computers";
 import { useAuth } from "../auth/auth-context";
 import { useComputers } from "../hooks/useComputers";
 import { useRemoteSession } from "../hooks/useRemoteSession";
+import { loadRecoverableSession } from "../utils/sessionRecovery";
 import { ComputerList } from "./ComputerList";
 import { RemoteScreen } from "./RemoteScreen";
 import { MonitorIcon, RefreshIcon } from "./icons";
@@ -12,12 +13,47 @@ import { MonitorIcon, RefreshIcon } from "./icons";
 export function Dashboard() {
   const auth = useAuth();
   const session = useRemoteSession();
-  const [selected, setSelected] = useState<Computer | null>(null);
+  // Sessão salva antes de um recarregamento da página (aba suspensa
+  // descartada pelo navegador móvel): retoma direto, sem passar
+  // pelo dashboard nem pedir novo consentimento.
+  const [recovery] = useState(loadRecoverableSession);
+  const [resuming, setResuming] = useState(recovery !== null);
+  const [selected, setSelected] = useState<Computer | null>(
+    recovery
+      ? {
+          id: recovery.computerId,
+          nameComputer: recovery.computerName,
+          operatingSystem: "",
+          agentVersion: "",
+          online: true,
+        }
+      : null
+  );
   const [pinTarget, setPinTarget] = useState<Computer | null>(null);
   const [pinValue, setPinValue] = useState("");
 
+  const resumeStartedRef = useRef(false);
+  useEffect(() => {
+    if (!recovery) return;
+    // StrictMode (dev) roda o efeito duas vezes: a segunda retomada
+    // substitui a primeira (o cleanup do hook fecha o socket dela),
+    // então não bloquear com ref aqui.
+    void session.resumeSession(recovery);
+    resumeStartedRef.current = true;
+    // Só na montagem: recovery é lido uma única vez.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (resumeStartedRef.current && session.status !== "disconnected") {
+      setResuming(false);
+    }
+  }, [session.status]);
+
   const inSession =
-    session.status === "connecting" || session.status === "connected";
+    resuming ||
+    session.status === "connecting" ||
+    session.status === "connected";
 
   // A lista só é atualizada enquanto não há uma sessão aberta.
   const { computers, page, loading, error, refresh, setPageNumber } =
@@ -33,7 +69,7 @@ export function Dashboard() {
     }
 
     setSelected(computer);
-    void session.connect(computer.id);
+    void session.connect(computer.id, undefined, computer.nameComputer);
   }
 
   function handlePinSubmit(event: FormEvent) {
@@ -45,7 +81,7 @@ export function Dashboard() {
     setPinTarget(null);
     setPinValue("");
     setSelected(target);
-    void session.connect(target.id, pin);
+    void session.connect(target.id, pin, target.nameComputer);
   }
 
   function handleConnectWithConsent() {
@@ -55,7 +91,7 @@ export function Dashboard() {
     setPinTarget(null);
     setPinValue("");
     setSelected(target);
-    void session.connect(target.id);
+    void session.connect(target.id, undefined, target.nameComputer);
   }
 
   const descriptionText = loading

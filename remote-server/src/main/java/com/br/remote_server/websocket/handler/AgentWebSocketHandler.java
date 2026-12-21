@@ -97,6 +97,7 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
 
                     int screenWidth = json.path("screenWidth").asInt(0);
                     int screenHeight = json.path("screenHeight").asInt(0);
+                    remoteSession.setScreenSize(screenWidth, screenHeight);
 
                     if (screenWidth <= 0 || screenHeight <= 0) {
                         System.out.println("Invalid remote screen dimensions");
