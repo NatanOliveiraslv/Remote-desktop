@@ -411,6 +411,18 @@ export function useRemoteSession(): RemoteSessionState {
 
   function disconnect() {
     userDisconnectedRef.current = true;
+    // Avisa o servidor que o encerramento é explícito, para ele fechar
+    // a sessão na hora em vez de segurá-la no período de graça de
+    // reconexão (que é só para queda inesperada).
+    const socket = socketRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN && sessionRef.current) {
+      socket.send(
+        JSON.stringify({
+          type: "DISCONNECT",
+          remoteSessionId: sessionRef.current.remoteSessionId,
+        })
+      );
+    }
     sessionRef.current = null;
     attemptRef.current++;
     closeSocket("Client disconnected");

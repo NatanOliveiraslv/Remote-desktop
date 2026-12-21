@@ -110,6 +110,10 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
                 sendJson(session, Map.of("type", "PONG"));
             } else if (type.equals("RECONNECT")) {
                 reconnectToSession(session, json.path("remoteSessionId").asText());
+            } else if (type.equals("DISCONNECT")) {
+                // Encerramento explícito pelo usuário: encerra na hora,
+                // sem período de graça (que é só para queda inesperada).
+                disconnectSession(session);
             } else if (type.equals("CONNECT")) {
                 ConnectComputerMessage connectMessage = objectMapper.readValue(message.getPayload(),
                         ConnectComputerMessage.class);
@@ -332,16 +336,57 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
         return "UNKNOWN";
     }
 
+    /**
+     * Encerra a sessão agora: persiste o fim, avisa o Agent e remove do
+     * registro. Usado no DISCONNECT explícito, no fechamento sem graça
+     * (sessão ainda pendente) e quando o período de graça expira.
+     */
+    private void endSessionNow(ActiveRemoteSession remoteSession) {
+        ScheduledFuture<?> grace = graceTasks.remove(remoteSession.id());
+        if (grace != null) {
+            grace.cancel(false);
+        }
+        try {
+            remoteSessionService.endSession(remoteSession.id(), SessionEndReason.USER_DISCONNECTED);
+        } catch (Exception e) {
+            System.err.println("Error persisting session end in database: " + e.getMessage());
+        }
+        WebSocketSession agentSession = remoteSession.agentSession();
+        if (agentSession != null && agentSession.isOpen()) {
+            try {
+                sendJson(agentSession, Map.of(
+                        "type", "REMOTE_CONNECTION_CLOSED",
+                        "remoteSessionId", remoteSession.id().toString()));
+            } catch (IOException e) {
+                System.err.println("Failed to notify Agent about Client disconnect: " + e.getMessage());
+            }
+        }
+        remoteSessionRegistry.remove(remoteSession.id());
+    }
+
+    private void disconnectSession(WebSocketSession clientSession) {
+        ActiveRemoteSession remoteSession = remoteSessionRegistry.getByClientSession(clientSession);
+        if (remoteSession != null) {
+            endSessionNow(remoteSession);
+            System.out.println("Client explicitly disconnected, session closed: " + remoteSession.id());
+        }
+    }
+
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
 
+        boolean holdingForReconnect = false;
         try {
             // 1. Busca a sessão do cliente (mesmo se ainda estava pendente de aceite)
             ActiveRemoteSession remoteSession = remoteSessionRegistry.getByClientSession(session);
 
             if (remoteSession != null && remoteSessionRegistry.isActive(remoteSession.id())) {
-                // Sessão já aceita: segura pelo período de graça
-                // aguardando RECONNECT do mesmo usuário.
+                // Sessão já aceita e queda sem DISCONNECT explícito:
+                // segura pelo período de graça aguardando RECONNECT do
+                // mesmo usuário. A sessão precisa continuar no registro
+                // (senão o RECONNECT não a encontra), então o finally
+                // abaixo não pode removê-la neste caminho.
+                holdingForReconnect = true;
                 UUID remoteSessionId = remoteSession.id();
                 ScheduledFuture<?> task = graceScheduler.schedule(() -> {
                     graceTasks.remove(remoteSessionId);
@@ -349,22 +394,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
                     if (current == null || current.clientSession().isOpen()) {
                         return; // reconectou (ou já foi removida)
                     }
-                    try {
-                        remoteSessionService.endSession(remoteSessionId, SessionEndReason.USER_DISCONNECTED);
-                    } catch (Exception e) {
-                        System.err.println("Error persisting session end in database: " + e.getMessage());
-                    }
-                    WebSocketSession agentSession = current.agentSession();
-                    if (agentSession != null && agentSession.isOpen()) {
-                        try {
-                            sendJson(agentSession, Map.of(
-                                    "type", "REMOTE_CONNECTION_CLOSED",
-                                    "remoteSessionId", remoteSessionId.toString()));
-                        } catch (IOException e) {
-                            System.err.println("Failed to notify Agent about Client disconnect: " + e.getMessage());
-                        }
-                    }
-                    remoteSessionRegistry.remove(remoteSessionId);
+                    endSessionNow(current);
                     System.out.println("Reconnect grace expired, session closed: " + remoteSessionId);
                 }, RECONNECT_GRACE_SECONDS, TimeUnit.SECONDS);
                 graceTasks.put(remoteSessionId, task);
@@ -373,30 +403,16 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
             }
 
             if (remoteSession != null) {
-                // Finaliza no banco de dados
-                try {
-                    remoteSessionService.endSession(remoteSession.id(), SessionEndReason.USER_DISCONNECTED);
-                } catch (Exception e) {
-                    System.err.println("Error persisting session end in database: " + e.getMessage());
-                }
-
-                // 2. Só envia mensagem ao Agent se a conexão dele ainda estiver aberta
-                WebSocketSession agentSession = remoteSession.agentSession();
-                if (agentSession != null && agentSession.isOpen()) {
-                    try {
-                        sendJson(agentSession, Map.of(
-                                "type", "REMOTE_CONNECTION_CLOSED",
-                                "remoteSessionId", remoteSession.id().toString()));
-                    } catch (IOException e) {
-                        System.err.println("Failed to notify Agent about Client disconnect: " + e.getMessage());
-                    }
-                }
+                endSessionNow(remoteSession);
             }
         } catch (Exception e) {
             System.err.println("Error during client connection cleanup: " + e.getMessage());
         } finally {
-            // 3. Garante que a memória SEMPRE seja limpa, mesmo se der erro acima
-            remoteSessionRegistry.removeByClientSession(session);
+            // Limpa a memória, exceto quando a sessão está sendo segurada
+            // para reconexão dentro do período de graça.
+            if (!holdingForReconnect) {
+                remoteSessionRegistry.removeByClientSession(session);
+            }
             System.out.println("WebSocket connection closed: " + session.getId() + " with status: " + status);
         }
     }
