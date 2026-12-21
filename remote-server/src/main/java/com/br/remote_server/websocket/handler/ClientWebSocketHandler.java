@@ -85,7 +85,8 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
 
-        System.out.println("WebSocket connection established: " + session.getId());
+        System.out.println("[sessão] socket do client estabelecido: " + session.getId()
+                + " usuário=" + (getUser(session) != null ? getUser(session).getEmail() : "?"));
 
     }
 
@@ -103,6 +104,9 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
 
             JsonNode json = objectMapper.readTree(message.getPayload());
             String type = json.path("type").asText();
+            if (type.equals("RECONNECT") || type.equals("CONNECT") || type.equals("DISCONNECT")) {
+                System.out.println("[sessão] mensagem " + type + " recebida no socket " + session.getId());
+            }
 
             // Validação do tipo de mensagem
             if (type.equals("PING")) {

@@ -191,6 +191,7 @@ export function useRemoteSession(): RemoteSessionState {
       // Verdadeiro depois do primeiro onopen: distingue falha de
       // handshake de uma queda no meio da sessão.
       let opened = false;
+      let reconnectAnswered = false;
       const keepalive = window.setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: "PING" }));
@@ -202,10 +203,22 @@ export function useRemoteSession(): RemoteSessionState {
 
         opened = true;
         if (reconnectSessionId) {
+          console.info("[sessão] socket novo aberto, enviando RECONNECT");
           setStatusMessage("Reconectando à sessão...");
           socket.send(
             JSON.stringify({ type: "RECONNECT", remoteSessionId: reconnectSessionId })
           );
+          window.setTimeout(() => {
+            if (
+              socketRef.current === socket &&
+              socket.readyState === WebSocket.OPEN &&
+              sessionRef.current?.remoteSessionId === reconnectSessionId &&
+              !reconnectAnswered
+            ) {
+              console.warn("[sessão] RECONNECT sem resposta, forçando nova tentativa");
+              socket.close();
+            }
+          }, 10_000);
           return;
         }
         setStatusMessage("Servidor conectado. Solicitando acesso...");
@@ -293,6 +306,7 @@ export function useRemoteSession(): RemoteSessionState {
             break;
 
           case "CONNECTION_ACCEPTED":
+            reconnectAnswered = true;
             setStatus("connected");
             setStatusMessage("Conectado ao computador remoto.");
 
@@ -311,28 +325,24 @@ export function useRemoteSession(): RemoteSessionState {
             }
             break;
 
-          case "ERROR":
-            // Durante a reconexão, um ERROR pode ser transitório (ex.:
-            // o servidor ainda não processou a queda do socket antigo):
-            // tenta retomar mais algumas vezes dentro da janela antes
-            // de declarar a sessão perdida.
+          case "ERROR": {
+            // Com sessão já aceita, um ERROR pode ser transitório (ex.:
+            // o servidor ainda não processou a queda do socket antigo,
+            // ou um comando enviado durante a suspensão): não mata a
+            // sessão nem volta pro dashboard — trata como queda e
+            // tenta retomar dentro da janela de graça. Só desiste com
+            // a graça expirada ou após recusas repetidas do RECONNECT.
+            const activeSessionId = reconnectSessionId ?? sessionRef.current?.remoteSessionId;
+            const deadline = reconnectDeadline || Date.now() + RECONNECT_WINDOW_MS;
             if (
-              reconnectSessionId &&
-              reconnectErrors < 3 &&
-              Date.now() < reconnectDeadline &&
+              activeSessionId &&
+              reconnectErrors < 5 &&
+              Date.now() < deadline &&
               !userDisconnectedRef.current
             ) {
-              console.warn("[sessão] RECONNECT recusado, tentando de novo:", data.message);
+              console.warn("[sessão] ERROR com sessão ativa, reconectando:", data.message);
               closeSocket("Retrying reconnect");
-              window.setTimeout(() => {
-                if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
-                void requestWsTicket()
-                  .then((freshTicket) => {
-                    if (attempt !== attemptRef.current) return;
-                    openSocket(freshTicket, 0, reconnectSessionId, reconnectDeadline, reconnectErrors + 1);
-                  })
-                  .catch(() => scheduleReconnectRetry(reconnectSessionId, reconnectDeadline, reconnectErrors + 1));
-              }, 1500);
+              scheduleReconnectRetry(activeSessionId, deadline, reconnectErrors + 1);
               return;
             }
             // Todo erro do servidor inutiliza a sessão: encerra a conexão.
@@ -342,6 +352,7 @@ export function useRemoteSession(): RemoteSessionState {
             setStatus("error");
             setStatusMessage(translateServerError(data.message));
             break;
+          }
 
           default:
             console.log("Mensagem recebida do servidor:", data);
@@ -363,6 +374,15 @@ export function useRemoteSession(): RemoteSessionState {
             })
             .catch(() => {
               if (attempt !== attemptRef.current) return;
+              if (reconnectSessionId && !userDisconnectedRef.current) {
+                console.warn("[sessão] ticket da reconexão falhou, tentando de novo");
+                scheduleReconnectRetry(
+                  reconnectSessionId,
+                  reconnectDeadline || Date.now() + RECONNECT_WINDOW_MS,
+                  reconnectErrors
+                );
+                return;
+              }
               resetSession();
               setStatus("error");
               setStatusMessage(
@@ -398,6 +418,7 @@ export function useRemoteSession(): RemoteSessionState {
           setStatusMessage("Conexão interrompida.");
           return;
         }
+        console.info("[sessão] agendando reconexão, restam", Math.round((deadline - Date.now()) / 1000), "s de graça");
         setStatus("connecting");
         setStatusMessage("Conexão interrompida. Reconectando...");
         window.setTimeout(() => {
