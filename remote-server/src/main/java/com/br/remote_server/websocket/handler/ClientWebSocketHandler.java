@@ -294,6 +294,10 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
                 || !remoteSession.userId().equals(user.getId())
                 || !remoteSessionRegistry.isActive(remoteSessionId)
                 || !remoteSession.agentSession().isOpen()) {
+            System.out.println("[sessão] RECONNECT recusado: sessão=" + remoteSessionId
+                    + " existe=" + (remoteSession != null)
+                    + " ativa=" + remoteSessionRegistry.isActive(remoteSessionId)
+                    + " agentAberto=" + (remoteSession != null && remoteSession.agentSession().isOpen()));
             sendJson(clientSession, Map.of("type", "ERROR", "message", "Invalid or inactive remote session"));
             return;
         }

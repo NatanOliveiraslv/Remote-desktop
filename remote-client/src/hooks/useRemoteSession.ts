@@ -94,6 +94,9 @@ export function useRemoteSession(): RemoteSessionState {
   // Para reconectar na mesma sessão após queda (ex.: página suspensa
   // no celular): guarda sessão/computador e até quando tentar.
   const sessionRef = useRef<{ remoteSessionId: string; computerId: string } | null>(null);
+  // Última mensagem recebida: com a tela transmitindo, silêncio longo
+  // = socket meio-aberto (página suspensa no celular).
+  const lastMessageAtRef = useRef(0);
   const userDisconnectedRef = useRef(false);
 
   // Fecha o socket atual. Zerar a ref antes faz os handlers antigos
@@ -175,7 +178,7 @@ export function useRemoteSession(): RemoteSessionState {
     // tenta uma única vez com um ticket novo. Com `reconnectSessionId`,
     // retoma a sessão existente (período de graça no servidor) em vez
     // de pedir uma nova conexão (sem novo consentimento).
-    function openSocket(ticketValue: string, retry: number, reconnectSessionId: string | null, reconnectDeadline = 0) {
+    function openSocket(ticketValue: string, retry: number, reconnectSessionId: string | null, reconnectDeadline = 0, reconnectErrors = 0) {
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/client`);
       url.searchParams.set("ticket", ticketValue);
@@ -218,6 +221,7 @@ export function useRemoteSession(): RemoteSessionState {
 
       socket.onmessage = (event: MessageEvent) => {
         if (socketRef.current !== socket) return;
+        lastMessageAtRef.current = Date.now();
 
         // Mensagem binária: quadro de dirty tiles enviado pelo Agent.
         if (typeof event.data !== "string") {
@@ -308,6 +312,29 @@ export function useRemoteSession(): RemoteSessionState {
             break;
 
           case "ERROR":
+            // Durante a reconexão, um ERROR pode ser transitório (ex.:
+            // o servidor ainda não processou a queda do socket antigo):
+            // tenta retomar mais algumas vezes dentro da janela antes
+            // de declarar a sessão perdida.
+            if (
+              reconnectSessionId &&
+              reconnectErrors < 3 &&
+              Date.now() < reconnectDeadline &&
+              !userDisconnectedRef.current
+            ) {
+              console.warn("[sessão] RECONNECT recusado, tentando de novo:", data.message);
+              closeSocket("Retrying reconnect");
+              window.setTimeout(() => {
+                if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
+                void requestWsTicket()
+                  .then((freshTicket) => {
+                    if (attempt !== attemptRef.current) return;
+                    openSocket(freshTicket, 0, reconnectSessionId, reconnectDeadline, reconnectErrors + 1);
+                  })
+                  .catch(() => scheduleReconnectRetry(reconnectSessionId, reconnectDeadline, reconnectErrors + 1));
+              }, 1500);
+              return;
+            }
             // Todo erro do servidor inutiliza a sessão: encerra a conexão.
             sessionRef.current = null;
             closeSocket("Server error");
@@ -345,7 +372,7 @@ export function useRemoteSession(): RemoteSessionState {
           return;
         }
 
-        if (opened && sessionRef.current && !userDisconnectedRef.current) {
+        if (sessionRef.current && !userDisconnectedRef.current) {
           // Queda no meio da sessão: o onclose seguinte trata a
           // reconexão automática; não derruba a sessão aqui.
           return;
@@ -358,6 +385,31 @@ export function useRemoteSession(): RemoteSessionState {
           "Não foi possível abrir a conexão. Verifique se o servidor está em execução e tente novamente."
         );
       };
+
+      // Reconexão com novas tentativas até o fim da janela de graça:
+      // falhar ao pedir ticket (rede ainda voltando após suspensão)
+      // não pode encerrar a sessão na primeira tentativa.
+      function scheduleReconnectRetry(sessionId: string, deadline: number, errors = 0) {
+        if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
+        if (Date.now() >= deadline) {
+          sessionRef.current = null;
+          resetSession();
+          setStatus("disconnected");
+          setStatusMessage("Conexão interrompida.");
+          return;
+        }
+        setStatus("connecting");
+        setStatusMessage("Conexão interrompida. Reconectando...");
+        window.setTimeout(() => {
+          if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
+          void requestWsTicket()
+            .then((freshTicket) => {
+              if (attempt !== attemptRef.current) return;
+              openSocket(freshTicket, 0, sessionId, deadline, errors);
+            })
+            .catch(() => scheduleReconnectRetry(sessionId, deadline, errors));
+        }, 1000);
+      }
 
       socket.onclose = (event: CloseEvent) => {
         window.clearInterval(keepalive);
@@ -372,28 +424,12 @@ export function useRemoteSession(): RemoteSessionState {
         const deadline = reconnectDeadline || Date.now() + RECONNECT_WINDOW_MS;
         if (
           saved &&
-          opened &&
           !userDisconnectedRef.current &&
           attempt === attemptRef.current &&
           Date.now() < deadline
         ) {
-          setStatus("connecting");
-          setStatusMessage("Conexão interrompida. Reconectando...");
-          window.setTimeout(() => {
-            if (attempt !== attemptRef.current || userDisconnectedRef.current) return;
-            void requestWsTicket()
-              .then((freshTicket) => {
-                if (attempt !== attemptRef.current) return;
-                openSocket(freshTicket, 0, saved.remoteSessionId, deadline);
-              })
-              .catch(() => {
-                if (attempt !== attemptRef.current) return;
-                sessionRef.current = null;
-                resetSession();
-                setStatus("disconnected");
-                setStatusMessage("Conexão interrompida.");
-              });
-          }, 1000);
+          console.info("[sessão] socket caiu, reconectando na mesma sessão");
+          scheduleReconnectRetry(saved.remoteSessionId, deadline, reconnectErrors);
           return;
         }
 
@@ -430,6 +466,28 @@ export function useRemoteSession(): RemoteSessionState {
     setStatus("disconnected");
     setStatusMessage("");
   }
+
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState !== "visible") return;
+      const socket = socketRef.current;
+      if (
+        socket &&
+        socket.readyState === WebSocket.OPEN &&
+        sessionRef.current &&
+        Date.now() - lastMessageAtRef.current > 25_000
+      ) {
+        console.info("[sessão] socket mudo após suspensão, forçando reconexão");
+        socket.close();
+      }
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("online", onResume);
+    return () => {
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("online", onResume);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {

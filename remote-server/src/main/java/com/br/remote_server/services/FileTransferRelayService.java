@@ -63,9 +63,13 @@ public class FileTransferRelayService {
     private void handleRegister(WebSocketSession session, JsonNode json, boolean fromClient) throws IOException {
         UUID remoteSessionId = parseUuid(json.path("remoteSessionId").asText());
         if (remoteSessionId == null || !remoteSessionRegistry.isActive(remoteSessionId)) {
+            System.out.println("[arquivos] registro recusado (sessão inválida/inativa) de "
+                    + (fromClient ? "client" : "agent") + ": " + remoteSessionId);
             sendError(session, "Invalid or inactive remoteSessionId");
             return;
         }
+        System.out.println("[arquivos] canal registrado (" + (fromClient ? "client" : "agent")
+                + ") para a sessão " + remoteSessionId);
 
         if (fromClient) {
             fileRegistry.registerClientFileSession(remoteSessionId, session);
@@ -100,6 +104,8 @@ public class FileTransferRelayService {
                 : fileRegistry.getClientFileSession(remoteSessionId);
 
         if (target == null || !target.isOpen()) {
+            System.out.println("[arquivos] pedido sem canal do outro lado ("
+                    + (fromClient ? "agent" : "client") + " offline) na sessão " + remoteSessionId);
             sendError(sender, "Target file channel is offline");
             return;
         }

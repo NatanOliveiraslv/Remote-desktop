@@ -6,6 +6,12 @@ import { Sha256 } from "../utils/sha256";
 const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB (limite do relay)
 const MAX_BUFFERED_BYTES = 4 * 1024 * 1024; // backpressure: não enfileira sem limite
 const KEEPALIVE_MS = 20_000;
+// Tempo máximo aguardando o canal reabrir/re-registrar ao enviar
+// (ex.: página suspensa no seletor de arquivos do celular).
+const CHANNEL_WAIT_MS = 30_000;
+// Sem nenhuma mensagem por esse tempo, o socket é considerado morto
+// (meio-aberto após suspensão) e é forçado a reconectar.
+const STALE_MS = 25_000;
 
 export interface IncomingFileRequest {
   transferId: string;
@@ -80,6 +86,34 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   // for uma versão antiga que não envia a confirmação: após 30s, considera
   // enviado (comportamento anterior) em vez de travar a UI.
   const confirmTimeoutRef = useRef<number | null>(null);
+  // Espelho síncrono de channelReady + fila de quem aguarda o canal.
+  const channelReadyRef = useRef(false);
+  const readyWaitersRef = useRef<Array<() => void>>([]);
+  const lastMessageAtRef = useRef(0);
+  // Reconexão imediata (sem esperar o backoff), definida no efeito.
+  const reconnectNowRef = useRef<(() => void) | null>(null);
+
+  function setReady(ready: boolean) {
+    channelReadyRef.current = ready;
+    setChannelReady(ready);
+    if (ready) {
+      const waiters = readyWaitersRef.current;
+      readyWaitersRef.current = [];
+      waiters.forEach((resolve) => resolve());
+    }
+  }
+
+  function waitForChannel(timeoutMs: number): Promise<boolean> {
+    if (channelReadyRef.current) return Promise.resolve(true);
+    reconnectNowRef.current?.();
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => resolve(channelReadyRef.current), timeoutMs);
+      readyWaitersRef.current.push(() => {
+        window.clearTimeout(timer);
+        resolve(true);
+      });
+    });
+  }
 
   function clearConfirmTimeout() {
     if (confirmTimeoutRef.current !== null) {
@@ -90,13 +124,41 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
   useEffect(() => {
     if (!enabled || !remoteSessionId) {
-      setChannelReady(false);
+      setReady(false);
       setIncomingRequest(null);
       setActiveTransfer(null);
       return;
     }
 
     let cancelled = false;
+    let reconnectTimer: number | null = null;
+
+    reconnectNowRef.current = () => {
+      if (cancelled || channelReadyRef.current) return;
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        // Aberto mas sem registro confirmado: pode estar meio-aberto
+        // (página suspensa). Se está mudo há muito tempo, derruba
+        // para o onclose reconectar; senão, aguarda o READY.
+        if (Date.now() - lastMessageAtRef.current > STALE_MS) socket.close();
+        return;
+      }
+      if (socket && socket.readyState === WebSocket.CONNECTING) return;
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+        void openChannel(0);
+      }
+    };
+
+    // Ao voltar do seletor de arquivos / desbloquear a tela, confere
+    // se o canal sobreviveu à suspensão; se estiver morto, reconecta
+    // já em vez de esperar o próximo envio falhar.
+    const onResume = () => {
+      if (document.visibilityState === "visible") reconnectNowRef.current?.();
+    };
+    document.addEventListener("visibilitychange", onResume);
+    window.addEventListener("online", onResume);
 
     // Abre o canal de arquivos com um ticket de uso único (POST /ws/ticket).
     // Se o handshake falhar antes de abrir (o ticket pode expirar nos
@@ -138,6 +200,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
       socket.onmessage = (event: MessageEvent) => {
         if (socketRef.current !== socket) return;
+        lastMessageAtRef.current = Date.now();
 
         if (typeof event.data !== "string") {
           const buf = event.data instanceof ArrayBuffer ? new Uint8Array(event.data) : null;
@@ -174,7 +237,8 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
         switch (msg.type) {
           case "FILE_CHANNEL_READY":
-            setChannelReady(true);
+            console.info("[arquivos] canal pronto");
+            setReady(true);
             break;
 
           case "PONG":
@@ -273,10 +337,22 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             break;
           }
 
-          case "ERROR":
-            showNotice(String(msg.message ?? "Erro na transferência."));
+          case "ERROR": {
+            // Erro do canal de arquivos nunca derruba a sessão de tela.
+            console.warn("[arquivos] erro do canal:", msg.message);
+            const out = outgoingRef.current;
+            if (out) {
+              outgoingRef.current = null;
+              clearConfirmTimeout();
+            }
             setActiveTransfer(null);
+            showNotice(
+              msg.message === "Target file channel is offline"
+                ? "O canal de arquivos do computador remoto não está pronto. Tente de novo em alguns segundos."
+                : String(msg.message ?? "Erro na transferência.")
+            );
             break;
+          }
         }
       };
 
@@ -284,7 +360,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         window.clearInterval(keepalive);
         if (socketRef.current === socket) {
           socketRef.current = null;
-          setChannelReady(false);
+          setReady(false);
         }
         if (cancelled) return;
         // Falha de handshake (ticket expirado) ou queda no meio da
@@ -292,7 +368,9 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         // arquivos): reconecta e registra de novo na mesma sessão
         // remota, com backoff, sem derrubar a sessão de tela.
         const delay = opened ? Math.min(1000 * 2 ** retry, 10_000) : 500;
-        window.setTimeout(() => {
+        console.info("[arquivos] canal caiu, reconectando em", delay, "ms");
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
           if (!cancelled) void openChannel(retry + 1);
         }, delay);
       };
@@ -302,6 +380,10 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
     return () => {
       cancelled = true;
+      document.removeEventListener("visibilitychange", onResume);
+      window.removeEventListener("online", onResume);
+      reconnectNowRef.current = null;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       clearConfirmTimeout();
       if (outgoingRef.current) {
         outgoingRef.current.cancelled = true;
@@ -324,13 +406,38 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   }
 
   async function sendFile(file: File) {
-    const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN || !remoteSessionId) {
+    if (file.size <= 0) {
+      showNotice("Não é possível enviar arquivo vazio.");
+      return;
+    }
+    if (!remoteSessionId) {
       showNotice("Canal de arquivos não está conectado.");
       return;
     }
-    if (file.size <= 0) {
-      showNotice("Não é possível enviar arquivo vazio.");
+    // O canal pode ter caído enquanto o seletor de arquivos estava
+    // aberto (página suspensa no celular): aguarda reabrir e
+    // re-registrar em vez de falhar na hora.
+    if (!channelReadyRef.current) {
+      setActiveTransfer({
+        transferId: "aguardando-canal",
+        fileName: file.name,
+        direction: "upload",
+        statusLabel: "Reconectando canal de arquivos...",
+        progressPercent: 0,
+        bytesTransferred: 0,
+        totalBytes: file.size,
+      });
+      const ready = await waitForChannel(CHANNEL_WAIT_MS);
+      if (!ready) {
+        setActiveTransfer(null);
+        showNotice("Canal de arquivos não reconectou. Confira a conexão e tente de novo.");
+        return;
+      }
+    }
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setActiveTransfer(null);
+      showNotice("Canal de arquivos não está conectado.");
       return;
     }
 

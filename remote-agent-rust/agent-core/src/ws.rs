@@ -214,20 +214,39 @@ pub enum FileEvent {
 
 /// Roda o canal de arquivos de uma sessão: handshake igual ao Java,
 /// registra a sessão (`FILE_CHANNEL_REGISTER`) ao abrir e repassa
-/// mensagens/chunks. Termina quando o canal de comandos fecha ou a
-/// conexão cai (sem reconectar: a sessão manda no ciclo de vida).
+/// mensagens/chunks. Se a conexão cair no meio da sessão, reconecta e
+/// registra de novo (o outro lado pode ter caído/reconectado também);
+/// termina quando o canal de comandos fecha (fim da sessão).
 pub async fn run_file_connection(
     credentials: AgentCredentials,
     remote_session_id: String,
     events: mpsc::Sender<FileEvent>,
     mut commands: mpsc::Receiver<FileCommand>,
 ) {
-    let url = handshake_url(crate::config::DEFAULT_FILES_WS, &credentials);
+    loop {
+        if commands.is_closed() {
+            break;
+        }
+        run_file_connection_once(&credentials, &remote_session_id, &events, &mut commands).await;
+        if commands.is_closed() {
+            break;
+        }
+        eprintln!("[agent] canal de arquivos caiu, reconectando...");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let _ = events.send(FileEvent::Closed).await;
+}
+
+async fn run_file_connection_once(
+    credentials: &AgentCredentials,
+    remote_session_id: &str,
+    events: &mpsc::Sender<FileEvent>,
+    commands: &mut mpsc::Receiver<FileCommand>,
+) {
+    let url = handshake_url(crate::config::DEFAULT_FILES_WS, credentials);
     let request = match url.into_client_request() {
         Ok(mut request) => {
-            if let Ok(value) =
-                HeaderValue::from_str(&credentials.computer_id.to_string())
-            {
+            if let Ok(value) = HeaderValue::from_str(&credentials.computer_id.to_string()) {
                 request.headers_mut().insert("X-Computer-Id", value);
             }
             if let Ok(value) = HeaderValue::from_str(&credentials.agent_token) {
@@ -235,10 +254,7 @@ pub async fn run_file_connection(
             }
             request
         }
-        Err(_) => {
-            let _ = events.send(FileEvent::Closed).await;
-            return;
-        }
+        Err(_) => return,
     };
     let (mut ws, _) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
@@ -247,7 +263,6 @@ pub async fn run_file_connection(
                 "[agent] canal de arquivos não conectou: {}",
                 connection_error_kind(&format!("{error}"))
             );
-            let _ = events.send(FileEvent::Closed).await;
             return;
         }
     };
@@ -256,7 +271,6 @@ pub async fn run_file_connection(
         ("remoteSessionId", serde_json::json!(remote_session_id)),
     ]);
     if ws.send(Message::Text(register.into())).await.is_err() {
-        let _ = events.send(FileEvent::Closed).await;
         return;
     }
     let mut assembler = crate::files::BinaryFrameAssembler::new();
@@ -275,7 +289,7 @@ pub async fn run_file_connection(
                     Some(FileCommand::Binary(data)) => {
                         if ws.send(Message::Binary(data.into())).await.is_err() { break; }
                     }
-                    None => break,
+                    None => return,
                 }
             }
             incoming = ws.next() => {
@@ -300,5 +314,4 @@ pub async fn run_file_connection(
             }
         }
     }
-    let _ = events.send(FileEvent::Closed).await;
 }
