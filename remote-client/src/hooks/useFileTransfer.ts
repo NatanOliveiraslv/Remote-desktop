@@ -50,14 +50,30 @@ function bytesToUuid(bytes: Uint8Array): string {
 // O File em si não sobrevive ao reload, então retomar o envio
 // automaticamente não é possível com segurança.
 const PENDING_UPLOAD_KEY = "pendingUpload";
+// Identidade desta carga de página: gerada uma vez por load do módulo.
+// Um marcador gravado por outra carga (pageId diferente) significa que
+// a página realmente recarregou; marcador da mesma página é só
+// reconexão/remontagem do hook ao voltar do seletor — sem reload,
+// sem aviso, e o envio normal não pode ser bloqueado por ele.
+const PAGE_INSTANCE_ID =
+  typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random()}`;
 interface PendingUploadMark {
   remoteSessionId: string;
   fileName: string;
   stage: "picker" | "sending";
   at: number;
+  pageId?: string;
 }
-function savePendingUpload(mark: PendingUploadMark) {
-  try { sessionStorage.setItem(PENDING_UPLOAD_KEY, JSON.stringify(mark)); } catch { /* sem storage */ }
+function savePendingUpload(mark: Omit<PendingUploadMark, "pageId">) {
+  try {
+    sessionStorage.setItem(
+      PENDING_UPLOAD_KEY,
+      JSON.stringify({ ...mark, pageId: PAGE_INSTANCE_ID })
+    );
+    console.info("[arquivos] marcador de envio gravado:", mark.stage);
+  } catch { /* sem storage */ }
 }
 function loadPendingUpload(): PendingUploadMark | null {
   try {
@@ -65,8 +81,9 @@ function loadPendingUpload(): PendingUploadMark | null {
     return raw ? (JSON.parse(raw) as PendingUploadMark) : null;
   } catch { return null; }
 }
-function clearPendingUpload() {
+function clearPendingUpload(motivo: string) {
   try { sessionStorage.removeItem(PENDING_UPLOAD_KEY); } catch { /* sem storage */ }
+  console.info("[arquivos] marcador de envio limpo:", motivo);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -117,9 +134,6 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   const lastMessageAtRef = useRef(0);
   // Reconexão imediata (sem esperar o backoff), definida no efeito.
   const reconnectNowRef = useRef<(() => void) | null>(null);
-  // Aviso de envio interrompido por reload: só na primeira ativação
-  // desta página (depois disso, o marcador é do envio atual).
-  const pendingMarkCheckedRef = useRef(false);
 
   function setReady(ready: boolean) {
     channelReadyRef.current = ready;
@@ -162,18 +176,30 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     let reconnectTimer: number | null = null;
 
     // Reload no meio do envio/seletor: avisa claramente em vez de o
-    // arquivo simplesmente não ir.
-    const mark = pendingMarkCheckedRef.current ? null : loadPendingUpload();
-    pendingMarkCheckedRef.current = true;
-    if (mark && !outgoingRef.current) {
-      clearPendingUpload();
-      if (mark.remoteSessionId === remoteSessionId && !outgoingRef.current) {
-        setTransferNotice(
-          mark.stage === "sending"
-            ? `O envio de ${mark.fileName} foi interrompido porque a página recarregou. Selecione o arquivo de novo para enviar.`
-            : "A página recarregou durante a seleção do arquivo. Selecione o arquivo de novo para enviar."
-        );
-        window.setTimeout(() => setTransferNotice(null), 15_000);
+    // arquivo simplesmente não ir. Só é reload de verdade se o
+    // marcador foi gravado por outra carga de página (pageId
+    // diferente): reconexão da sessão ou remontagem do hook ao
+    // voltar do seletor, na mesma página, NÃO é reload — nesse caso
+    // o marcador continua valendo (o usuário ainda pode estar
+    // selecionando/enviando) e nenhum aviso aparece.
+    const mark = loadPendingUpload();
+    if (mark) {
+      const mesmaPagina = mark.pageId === PAGE_INSTANCE_ID;
+      console.info(
+        "[arquivos] marcador lido na ativação do canal:",
+        mark.stage,
+        mesmaPagina ? "(mesma página, sem aviso)" : "(outra página: reload)"
+      );
+      if (!mesmaPagina && !outgoingRef.current) {
+        clearPendingUpload("reload detectado na retomada");
+        if (mark.remoteSessionId === remoteSessionId) {
+          setTransferNotice(
+            mark.stage === "sending"
+              ? `O envio de ${mark.fileName} foi interrompido porque a página recarregou. Selecione o arquivo de novo para enviar.`
+              : "A página recarregou durante a seleção do arquivo. Selecione o arquivo de novo para enviar."
+          );
+          window.setTimeout(() => setTransferNotice(null), 15_000);
+        }
       }
     }
 
@@ -310,7 +336,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload();
+              clearPendingUpload("envio recusado");
               setActiveTransfer(null);
               showNotice("Envio recusado pelo computador remoto.");
             }
@@ -324,7 +350,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
               outgoingRef.current = null;
             }
             clearConfirmTimeout();
-            clearPendingUpload();
+            clearPendingUpload("transferência cancelada");
             if (incomingDataRef.current?.transferId === msg.transferId) {
               incomingDataRef.current = null;
             }
@@ -364,7 +390,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload();
+              clearPendingUpload("arquivo salvo");
               setActiveTransfer(null);
               showNotice(`Arquivo salvo no computador remoto: ${out.file.name}`);
             }
@@ -376,7 +402,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload();
+              clearPendingUpload("falha ao salvar");
               setActiveTransfer(null);
               showNotice(
                 `O computador remoto não conseguiu salvar o arquivo: ${String(msg.reason ?? "erro desconhecido")}`
@@ -392,7 +418,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload();
+              clearPendingUpload("erro do canal");
             }
             setActiveTransfer(null);
             showNotice(
@@ -456,13 +482,25 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
 
   async function sendFile(file: File) {
     if (file.size <= 0) {
+      clearPendingUpload("arquivo vazio");
       showNotice("Não é possível enviar arquivo vazio.");
       return;
     }
     if (!remoteSessionId) {
+      clearPendingUpload("sem sessão");
       showNotice("Canal de arquivos não está conectado.");
       return;
     }
+    // Arquivo selecionado: o marcador do seletor é substituído já
+    // pelo de envio (mesma página). Se a página recarregar daqui em
+    // diante, o aviso é o de envio interrompido; sem reload, nenhum
+    // marcador bloqueia ou gera aviso — o envio segue normal.
+    savePendingUpload({
+      remoteSessionId,
+      fileName: file.name,
+      stage: "sending",
+      at: Date.now(),
+    });
     // O canal pode ter caído enquanto o seletor de arquivos estava
     // aberto (página suspensa no celular): aguarda reabrir e
     // re-registrar em vez de falhar na hora.
@@ -478,6 +516,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       });
       const ready = await waitForChannel(CHANNEL_WAIT_MS);
       if (!ready) {
+        clearPendingUpload("canal não reconectou");
         setActiveTransfer(null);
         showNotice("Canal de arquivos não reconectou. Confira a conexão e tente de novo.");
         return;
@@ -485,6 +524,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     }
     const socket = socketRef.current;
     if (!socket || socket.readyState !== WebSocket.OPEN) {
+      clearPendingUpload("canal fechado ao enviar");
       setActiveTransfer(null);
       showNotice("Canal de arquivos não está conectado.");
       return;
@@ -496,12 +536,6 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     // lido/hashado (JS puro) antes do pedido, e o aceite demorava
     // proporcionalmente ao tamanho.
     outgoingRef.current = { transferId, file, cancelled: false };
-    savePendingUpload({
-      remoteSessionId,
-      fileName: file.name,
-      stage: "sending",
-      at: Date.now(),
-    });
 
     setActiveTransfer({
       transferId,
@@ -526,7 +560,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       );
     } catch {
       outgoingRef.current = null;
-      clearPendingUpload();
+      clearPendingUpload("falha ao iniciar envio");
       setActiveTransfer(null);
       showNotice("Não foi possível iniciar o envio. Tente de novo.");
     }
@@ -584,7 +618,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     } catch {
       if (outgoingRef.current?.transferId === transferId) {
         outgoingRef.current = null;
-        clearPendingUpload();
+        clearPendingUpload("envio interrompido");
         setActiveTransfer(null);
         showNotice("O envio foi interrompido. Selecione o arquivo de novo para tentar outra vez.");
       }
@@ -617,7 +651,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         confirmTimeoutRef.current = null;
         if (outgoingRef.current?.transferId === transferId) {
           outgoingRef.current = null;
-          clearPendingUpload();
+          clearPendingUpload("confirmação por timeout");
           setActiveTransfer(null);
           showNotice(`Arquivo enviado: ${file.name}`);
         }
@@ -678,7 +712,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     if (!current) return;
 
     clearConfirmTimeout();
-    clearPendingUpload();
+    clearPendingUpload("cancelado pelo usuário");
     if (outgoingRef.current?.transferId === current.transferId) {
       outgoingRef.current.cancelled = true;
       outgoingRef.current = null;
@@ -707,7 +741,12 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   }
   function clearPickerMark() {
     const mark = loadPendingUpload();
-    if (mark?.stage === "picker") clearPendingUpload();
+    // Só limpa marcador desta página (voltou do seletor sem
+    // selecionar). Marcador de outra página é reload real: quem
+    // limpa é a leitura na ativação do canal, junto com o aviso.
+    if (mark?.stage === "picker" && mark.pageId === PAGE_INSTANCE_ID) {
+      clearPendingUpload("voltou do seletor sem selecionar");
+    }
   }
 
   return {
