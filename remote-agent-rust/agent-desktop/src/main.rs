@@ -193,40 +193,41 @@ fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Janelas separadas por tela, como o layout v2 aprovado:
+/// Janelas separadas por tela, tamanhos da prévia Órbita aprovada
+/// (altura interna = prévia − 44 da barra de janela nativa):
 /// (label, página, título, largura, altura).
 fn window_spec(page: &str) -> Option<(&'static str, &'static str, &'static str, f64, f64)> {
     Some(match page {
-        "login" => ("login", "login.html", "Órbita", 380.0, 560.0),
+        "login" => ("login", "login.html", "órbita agent", 460.0, 680.0),
         "create-account" => (
             "create-account",
             "create-account.html",
-            "Criar conta — Órbita",
-            380.0,
-            640.0,
+            "órbita agent",
+            460.0,
+            820.0,
         ),
-        "register" => ("register", "register.html", "Órbita", 380.0, 520.0),
-        "main" => ("main", "main.html", "Órbita", 380.0, 540.0),
+        "register" => ("register", "register.html", "órbita agent", 520.0, 396.0),
+        "main" => ("main", "main.html", "órbita agent", 520.0, 596.0),
         "settings" => (
             "settings",
             "settings.html",
-            "Configurações — Órbita",
-            460.0,
-            780.0,
+            "órbita agent",
+            560.0,
+            676.0,
         ),
         "consent" => (
             "consent",
             "consent.html",
-            "Pedido de acesso remoto",
+            "órbita agent",
             460.0,
-            240.0,
+            436.0,
         ),
         "file-consent" => (
             "file-consent",
             "file-consent.html",
-            "Solicitação de envio de arquivo",
+            "órbita agent",
             460.0,
-            380.0,
+            436.0,
         ),
         _ => return None,
     })
@@ -762,7 +763,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
     .title("Sessão remota — Órbita")
-    .inner_size(660.0, 72.0)
+    .inner_size(388.0, 116.0)
     .resizable(false)
     .decorations(false)
     .always_on_top(true)
@@ -772,8 +773,8 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let x = (size.width as f64 / scale) - 660.0 - 16.0;
-            let _ = window.set_position(tauri::LogicalPosition::new(x, 16.0));
+            let x = (size.width as f64 / scale) - 388.0 - 20.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, 20.0));
         }
         let _ = window.show();
     }
@@ -1210,7 +1211,7 @@ fn emit_progress(
         }),
     );
     if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.set_size(tauri::LogicalSize::new(660.0, 150.0));
+        let _ = window.set_size(tauri::LogicalSize::new(388.0, 196.0));
     }
     if finished {
         // Some depois de 3s e a janela encolhe de volta (layout 7c).
@@ -1219,7 +1220,7 @@ fn emit_progress(
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let _ = app_handle.emit("file-progress", serde_json::Value::Null);
             if let Some(window) = app_handle.get_webview_window("overlay") {
-                let _ = window.set_size(tauri::LogicalSize::new(660.0, 72.0));
+                let _ = window.set_size(tauri::LogicalSize::new(388.0, 116.0));
             }
         });
     }

@@ -555,15 +555,7 @@ a.page-tab:hover {
   gap: 14px;
 }
 
-.pc-item {
-  display: flex;
-  align-items: stretch;
-  gap: 8px;
-}
-
 .pc-row {
-  flex: 1;
-  min-width: 0;
   padding: 24px;
   display: flex;
   align-items: center;
@@ -613,6 +605,16 @@ a.page-tab:hover {
   color: var(--online);
 }
 
+/* Nome + lápis (renomear) + lixeira (remover) na mesma linha: os botões
+   ficam colados no nome e o nome encolhe com ellipsis antes deles. */
+.pc-name-row {
+  align-self: stretch;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
 .pc-name {
   font-family: "Sora", sans-serif;
   font-size: 26px;
@@ -621,7 +623,43 @@ a.page-tab:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
+  min-width: 0;
+}
+
+.pc-icon-button {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: none;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.pc-icon-button:hover {
+  background: var(--chip);
+  color: var(--chip-ink);
+}
+
+.pc-icon-button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  color: var(--chip-ink);
+}
+
+.pc-icon-button-danger:hover {
+  background: var(--error-bg);
+  color: var(--danger-text);
+}
+
+.pc-icon-button-danger:focus-visible {
+  outline-color: var(--danger);
+  color: var(--danger-text);
 }
 
 .pc-row-offline .pc-name {
@@ -661,63 +699,6 @@ a.page-tab:hover {
   50% {
     opacity: 0.5;
   }
-}
-
-.pc-menu-wrap {
-  position: relative;
-  display: flex;
-}
-
-.pc-menu-button {
-  width: 44px;
-  border: 1.5px solid var(--border);
-  border-radius: 24px;
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 20px;
-  cursor: pointer;
-}
-
-.pc-menu-button:hover,
-.pc-menu-button:focus-visible {
-  border-color: var(--accent);
-  color: var(--accent-text);
-}
-
-.pc-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: 60;
-  min-width: 160px;
-  padding: 6px;
-  display: flex;
-  flex-direction: column;
-  border: 1.5px solid var(--border);
-  border-radius: 16px;
-  background: var(--surface);
-  box-shadow: 0 12px 32px rgba(18, 20, 26, 0.18);
-}
-
-.pc-menu button {
-  padding: 10px 12px;
-  border: none;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--text);
-  font-size: 14px;
-  font-weight: 500;
-  text-align: left;
-  cursor: pointer;
-}
-
-.pc-menu button:hover,
-.pc-menu button:focus-visible {
-  background: var(--surface-2);
-}
-
-.pc-menu .pc-menu-danger {
-  color: var(--danger-text);
 }
 
 /* ---------- Paginação ---------- */
@@ -1426,8 +1407,19 @@ a.page-tab:hover {
     height: 52px;
   }
 
+  /* Base mínima para o Conectar quebrar para a linha de baixo (à direita)
+     em telas estreitas, em vez de espremer nome + lápis + lixeira. */
+  .pc-info {
+    flex: 1 1 180px;
+  }
+
   .pc-name {
     font-size: 21px;
+  }
+
+  .pc-icon-button {
+    width: 44px;
+    height: 44px;
   }
 
   .pc-connect {
