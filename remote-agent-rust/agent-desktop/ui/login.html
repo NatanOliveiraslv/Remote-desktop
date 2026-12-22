@@ -7,20 +7,20 @@
 </head>
 <body>
 <div id="rings"></div>
-<form id="login-form" style="position:relative;padding:48px">
+<form id="login-form" style="position:relative;padding:48px 48px 16px">
   <div id="sym"></div>
   <h2 class="big" style="font-size:34px;margin-top:26px">Este computador,<br>na sua órbita.</h2>
   <p style="color:var(--sub);font-size:15px;line-height:22px;margin-top:16px">Entre para deixar este PC acessível<br>de onde você estiver.</p>
-  <div style="margin-top:32px">
+  <div style="margin-top:24px">
     <label for="login-email">E-mail</label>
     <input class="input" id="login-email" type="email" autocomplete="username" placeholder="natan@email.com" required />
     <div style="height:24px"></div>
     <label for="login-password">Senha</label>
     <input class="input" id="login-password" type="password" autocomplete="current-password" placeholder="••••••••••" required />
     <p class="error" id="login-error" role="alert"></p>
-    <button type="submit" class="btn btn-vio" id="login-submit" style="height:52px;font-size:16px;margin-top:12px">Entrar</button>
+    <button type="submit" class="btn btn-vio btn-submit" id="login-submit" style="height:52px;font-size:16px">Entrar</button>
     <button type="button" class="gbtn" id="login-google" style="margin-top:14px"><span id="google-g"></span>Continuar com Google</button>
-    <p style="text-align:center;color:var(--sub);font-size:14px;margin-top:20px">Ainda não tem conta? &nbsp;<span class="link" id="goto-create">Criar conta</span></p>
+    <p style="text-align:center;color:var(--sub);font-size:14px;margin-top:18px">Ainda não tem conta? &nbsp;<span class="link" id="goto-create">Criar conta</span></p>
   </div>
 </form>
 <script src="common.js"></script>

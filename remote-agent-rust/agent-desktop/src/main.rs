@@ -29,6 +29,14 @@ use tokio::sync::mpsc;
 
 const AGENT_VERSION: &str = "1.0.0";
 
+// Overlay de sessão (388px da prévia): sem progresso 116px; com a barra
+// de arquivo, o conteúdo soma ~209px (padding 20+20, borda 2+2, linha
+// do topo ~18, progresso 12+17+10+36+8+15, botões 14+36), então a
+// janela cresce pra 212px pra não cortar (overflow hidden no HTML).
+const OVERLAY_WIDTH: f64 = 388.0;
+const OVERLAY_HEIGHT: f64 = 116.0;
+const OVERLAY_HEIGHT_PROGRESS: f64 = 212.0;
+
 #[derive(Default)]
 struct AppState {
     settings: AgentSettings,
@@ -245,7 +253,7 @@ fn open_window(app: &AppHandle, page: &str) -> Option<tauri::WebviewWindow> {
         tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App(file.into()))
             .title(title)
             .inner_size(width, height)
-            .resizable(page == "settings")
+            .resizable(false)
             .center();
     if page == "consent" || page == "file-consent" {
         builder = builder.always_on_top(true);
@@ -752,18 +760,50 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     }
 }
 
+/// Nome de exibição de quem pediu a sessão: primeiro nome quando é a
+/// própria conta (mesmo mapeamento da tela de consentimento), nunca o
+/// e-mail cru se der pra evitar.
+fn display_name(app: &AppHandle, requested_by: &str) -> String {
+    let state = app.state::<SharedState>();
+    let guard = state.lock().unwrap();
+    match (
+        guard.settings.account_first_name.as_deref(),
+        guard.settings.account_email.as_deref(),
+    ) {
+        (Some(first_name), Some(email)) if !first_name.is_empty() && email == requested_by => {
+            first_name.to_string()
+        }
+        _ => requested_by.to_string(),
+    }
+}
+
+/// Percent-encode mínimo pro parâmetro ?who= do overlay (nome pode ter
+/// espaço/acento; e-mail pode ter +).
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 fn open_overlay(app: &AppHandle, requested_by: &str) {
     if app.get_webview_window("overlay").is_some() {
         return;
     }
-    let who = requested_by.replace(' ', "%20");
+    let who = encode_query_value(&display_name(app, requested_by));
     let builder = tauri::WebviewWindowBuilder::new(
         app,
         "overlay",
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
     .title("Sessão remota — Órbita")
-    .inner_size(388.0, 116.0)
+    .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
     .resizable(false)
     .decorations(false)
     .always_on_top(true)
@@ -773,7 +813,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let x = (size.width as f64 / scale) - 388.0 - 20.0;
+            let x = (size.width as f64 / scale) - OVERLAY_WIDTH - 20.0;
             let _ = window.set_position(tauri::LogicalPosition::new(x, 20.0));
         }
         let _ = window.show();
@@ -1211,7 +1251,10 @@ fn emit_progress(
         }),
     );
     if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.set_size(tauri::LogicalSize::new(388.0, 196.0));
+        let _ = window.set_size(tauri::LogicalSize::new(
+            OVERLAY_WIDTH,
+            OVERLAY_HEIGHT_PROGRESS,
+        ));
     }
     if finished {
         // Some depois de 3s e a janela encolhe de volta (layout 7c).
@@ -1220,7 +1263,7 @@ fn emit_progress(
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let _ = app_handle.emit("file-progress", serde_json::Value::Null);
             if let Some(window) = app_handle.get_webview_window("overlay") {
-                let _ = window.set_size(tauri::LogicalSize::new(388.0, 116.0));
+                let _ = window.set_size(tauri::LogicalSize::new(OVERLAY_WIDTH, OVERLAY_HEIGHT));
             }
         });
     }

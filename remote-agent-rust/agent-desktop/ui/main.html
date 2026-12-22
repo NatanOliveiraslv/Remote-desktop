@@ -7,12 +7,14 @@
 </head>
 <body>
 <div class="pad">
-  <div class="status" id="status-line" style="color:var(--grnt)"><span class="sdot" id="status-dot" style="background:var(--grn)"></span><span id="status-text">CONECTANDO…</span></div>
-  <h2 class="big" id="main-name" style="font-size:40px;margin-top:14px">Meu computador</h2>
-  <p class="mono" id="last-access" style="color:var(--sub);font-size:14px;margin-top:10px">Nenhum acesso ainda</p>
-  <p class="mono" id="status-sub" style="color:var(--sub);font-size:13px;margin-top:6px"></p>
+  <div class="status" id="status-line" style="color:var(--grnt)"><span class="sdot" id="status-dot" style="background:var(--grn)"></span><span id="status-text">CONECTANDO…</span><span class="status-sub" id="status-sub"></span></div>
+  <h2 class="big" id="main-name" style="font-size:40px;margin-top:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Meu computador</h2>
+  <div style="display:flex;align-items:baseline;gap:16px;margin-top:10px">
+    <p class="mono" id="last-access" style="color:var(--sub);font-size:14px;white-space:nowrap">Nenhum acesso ainda</p>
+    <p class="mono" id="main-meta" style="color:var(--sub);font-size:12.5px;margin-left:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></p>
+  </div>
 
-  <div class="card" style="margin-top:32px">
+  <div class="card" style="margin-top:24px">
     <div class="opt">
       <div><div class="t">Permitir acesso remoto</div>
       <p class="d">Quem entrar na sua conta pode<br>pedir conexão com este PC.</p></div>
@@ -26,7 +28,7 @@
     </div>
   </div>
 
-  <div class="chipbox" style="margin-top:24px">
+  <div class="chipbox" style="margin-top:20px">
     <div style="display:flex;justify-content:space-between;align-items:center">
       <b id="pin-state" style="color:var(--chipink);font-size:15px">PIN definido &nbsp;••••</b>
       <span class="link" id="change-pin" style="font-size:15px">Alterar</span>
@@ -34,11 +36,10 @@
     <p style="color:var(--sub);font-size:13px;margin-top:8px">Só quem tem o PIN entra sem aprovação.</p>
   </div>
 
-  <div class="btnrow" style="margin-top:24px">
+  <div class="btnrow" style="margin-top:20px">
     <button class="btn btn-ink" id="goto-settings" style="height:50px;font-size:15px">Configurações</button>
     <button class="btn btn-ghost" id="sign-out" style="height:50px;font-size:15px">Sair da conta</button>
   </div>
-  <p class="mono" id="main-meta" style="color:var(--sub);font-size:12.5px;margin-top:18px;text-align:center"></p>
 </div>
 
 <div class="modal-backdrop" id="pin-modal">
@@ -65,7 +66,7 @@
     if (!since) return "";
     const secs = Math.max(0, Math.floor(Date.now() / 1000) - since);
     const h = Math.floor(secs / 3600), m = Math.floor((secs % 3600) / 60);
-    return h > 0 ? `Conectado há ${h}h ${m}min` : `Conectado há ${m}min`;
+    return h > 0 ? `há ${h}h ${m}min` : `há ${m}min`;
   }
   function lastAccessText() {
     if (!state.last_access_at) return "Nenhum acesso ainda";
@@ -76,7 +77,7 @@
     const datePart = diffDays === 0 ? "hoje" : diffDays === 1 ? "ontem"
       : when.toLocaleDateString("pt-BR");
     const timePart = when.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
-    return `Último acesso ${datePart}, ${timePart} · pelo navegador`;
+    return `Último acesso ${datePart}, ${timePart}`;
   }
   function render() {
     $("main-name").textContent = state.computer_name || "Meu computador";
@@ -89,11 +90,12 @@
     const line = $("status-line"), dot = $("status-dot"), text = $("status-text"), sub = $("status-sub");
     if (!state.allow_remote_access) {
       dot.style.background = "#9A9DA6"; line.style.color = "var(--sub)";
-      text.textContent = "ACESSO REMOTO DESATIVADO"; sub.textContent = "";
+      text.textContent = "ACESSO REMOTO DESATIVADO"; sub.textContent = ""; sub.title = "";
     } else if (state.connected) {
       dot.style.background = "var(--grn)"; line.style.color = "var(--grnt)";
       text.textContent = "ONLINE — PRONTO PARA RECEBER";
       sub.textContent = connectedFor(state.connected_since);
+      sub.title = sub.textContent ? "Conectado " + sub.textContent : "";
     } else {
       dot.style.background = "#9A9DA6"; line.style.color = "var(--sub)";
       text.textContent = "OFFLINE — TENTANDO RECONECTAR";
@@ -102,6 +104,7 @@
         credential_rejected: "Credencial recusada — saia da conta e cadastre de novo",
         timeout: "A conexão demorou demais para responder",
       }[state.last_connection_error] || "";
+      sub.title = sub.textContent;
     }
   }
   async function refresh() {

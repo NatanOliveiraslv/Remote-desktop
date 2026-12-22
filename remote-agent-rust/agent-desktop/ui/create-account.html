@@ -7,25 +7,31 @@
 </head>
 <body>
 <div id="rings"></div>
-<form id="create-form" style="position:relative;padding:48px">
+<form id="create-form" style="position:relative;padding:48px 48px 32px">
   <div id="sym"></div>
   <h2 class="big" style="font-size:34px;margin-top:26px">Criar conta</h2>
-  <p style="color:var(--sub);font-size:15px;line-height:22px;margin-top:16px">Entre para deixar este PC acessível<br>de onde você estiver.</p>
-  <div style="margin-top:32px">
-    <label for="create-first">Nome</label>
-    <input class="input" id="create-first" required />
-    <div style="height:20px"></div>
-    <label for="create-last">Sobrenome</label>
-    <input class="input" id="create-last" required />
-    <div style="height:20px"></div>
+  <p style="color:var(--sub);font-size:15px;line-height:22px;margin-top:16px">Uma conta para acessar este PC<br>de onde você estiver.</p>
+  <div style="margin-top:24px">
+    <div style="display:flex;gap:16px">
+      <div style="flex:1;min-width:0">
+        <label for="create-first">Nome</label>
+        <input class="input" id="create-first" required />
+      </div>
+      <div style="flex:1;min-width:0">
+        <label for="create-last">Sobrenome</label>
+        <input class="input" id="create-last" required />
+      </div>
+    </div>
+    <div style="height:24px"></div>
     <label for="create-email">E-mail</label>
     <input class="input" id="create-email" type="email" autocomplete="username" placeholder="natan@email.com" required />
-    <div style="height:20px"></div>
+    <div style="height:24px"></div>
     <label for="create-password">Senha</label>
     <input class="input" id="create-password" type="password" autocomplete="new-password" placeholder="••••••••••" required />
     <p class="hint">8+ caracteres, com maiúscula, minúscula, número e caractere especial.</p>
     <p class="error" id="create-error" role="alert"></p>
-    <button type="submit" class="btn btn-vio" id="create-submit" style="height:52px;font-size:16px;margin-top:12px">Criar conta e continuar</button>
+    <button type="submit" class="btn btn-vio btn-submit" id="create-submit" style="height:52px;font-size:16px">Criar conta e continuar</button>
+    <button type="button" class="gbtn" id="create-google" style="margin-top:14px"><span id="google-g"></span>Continuar com Google</button>
     <p style="text-align:center;color:var(--sub);font-size:14px;margin-top:20px">Já tem conta? &nbsp;<span class="link" id="goto-login">Entrar</span></p>
   </div>
 </form>
@@ -33,6 +39,7 @@
 <script>
   $("rings").innerHTML = RINGS(400, 76);
   $("sym").innerHTML = SYM(64);
+  $("google-g").innerHTML = GOOGLE_G;
   $("create-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const btn = $("create-submit"); btn.disabled = true;
@@ -47,6 +54,16 @@
       await showWindow("register");
     } catch (err) { $("create-error").textContent = String(err); }
     finally { btn.disabled = false; }
+  });
+  // O mesmo comando do login serve pro cadastro: o servidor cria a
+  // conta no primeiro acesso com Google (CustomOidcUserService) e o
+  // fluxo cai no cadastro do computador, igual ao login.
+  $("create-google").addEventListener("click", async () => {
+    $("create-error").textContent = "";
+    try {
+      await invoke("google_login");
+      await showWindow("register");
+    } catch (err) { $("create-error").textContent = String(err); }
   });
   $("goto-login").addEventListener("click", () => showWindow("login"));
 </script>

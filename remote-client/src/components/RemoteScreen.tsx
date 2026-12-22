@@ -667,6 +667,25 @@ export function RemoteScreen({
         onContextMenu={(event) => event.preventDefault()}
       />
 
+      {/* Input de arquivo sempre montado, fora do bloco hasFrame/menu:
+          se a conexão cair com o seletor aberto no celular, o input
+          não pode sair do DOM — senão o arquivo escolhido se perde
+          e nada é enviado quando a conexão volta. O envio em si
+          aguarda o canal reconectar (useFileTransfer). */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) {
+            setIsControlsOpen(false);
+            void fileTransfer.sendFile(file);
+          }
+        }}
+      />
+
       {touchRipple && (
         <span
           key={touchRipple.id}
@@ -784,19 +803,6 @@ export function RemoteScreen({
               </div>
 
               <div className="sidebar-actions">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  hidden
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = "";
-                    if (file) {
-                      setIsControlsOpen(false);
-                      void fileTransfer.sendFile(file);
-                    }
-                  }}
-                />
                 <button
                   type="button"
                   className="sidebar-btn"

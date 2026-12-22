@@ -6,14 +6,16 @@
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-<div style="padding:44px 48px">
+<div style="padding:36px 48px 20px">
   <div class="tile">↓</div>
   <h2 class="big" style="font-size:28px;margin-top:24px">Receber arquivo?</h2>
-  <p class="mono" id="file-line" style="font-size:15px;margin:16px 0 10px">—</p>
-  <p id="file-who" style="color:var(--sub);font-size:14px;line-height:20px">Querem enviar um arquivo para este PC.<br>Vai para a pasta Downloads.</p>
-  <p style="font-size:13px;margin-top:14px"><span class="link" id="sha-toggle">Ver detalhes de verificação (SHA-256) ▾</span></p>
-  <p class="mono" id="sha-value" style="display:none;word-break:break-all;font-size:12px;color:var(--sub);margin-top:6px"></p>
-  <button class="btn btn-vio" id="file-accept" style="height:56px;font-size:16px;margin-top:28px">Aceitar e salvar</button>
+  <div style="display:flex;align-items:baseline;gap:16px;margin:16px 0 10px">
+    <p class="mono" id="file-line" style="font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">—</p>
+    <span class="link" id="sha-toggle" style="margin-left:auto;font-size:13px;white-space:nowrap">SHA-256 ▾</span>
+  </div>
+  <p id="file-who" style="color:var(--sub);font-size:14px;line-height:20px;height:40px">Querem enviar um arquivo para este PC.<br>Vai para a pasta Downloads/RemoteDesktop.</p>
+  <p class="mono" id="sha-value" style="display:none;word-break:break-all;font-size:12px;line-height:20px;height:40px;color:var(--sub)"></p>
+  <button class="btn btn-vio" id="file-accept" style="height:56px;font-size:16px;margin-top:36px">Aceitar e salvar</button>
   <button class="btn btn-ghost" id="file-reject" style="height:52px;font-size:15px;margin-top:16px">Recusar</button>
 </div>
 <script src="common.js"></script>
@@ -41,8 +43,10 @@
     } catch (e) { /* carregando */ }
   }
   $("sha-toggle").addEventListener("click", () => {
-    const el = $("sha-value");
-    el.style.display = el.style.display === "none" ? "block" : "none";
+    const open = $("sha-value").style.display === "none";
+    $("sha-value").style.display = open ? "block" : "none";
+    $("file-who").style.display = open ? "none" : "block";
+    $("sha-toggle").textContent = open ? "SHA-256 ▴" : "SHA-256 ▾";
   });
   $("file-accept").addEventListener("click", () => invoke("file_consent_response", { accept: true }));
   $("file-reject").addEventListener("click", () => invoke("file_consent_response", { accept: false }));

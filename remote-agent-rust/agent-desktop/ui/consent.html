@@ -9,7 +9,7 @@
 <div style="padding:44px 48px">
   <div class="avatar" id="consent-initial">N</div>
   <h2 class="big" id="consent-title" style="font-size:28px;margin-top:22px">Quer acessar<br>este computador</h2>
-  <p class="mono" id="consent-subtitle" style="color:var(--sub);font-size:14px;margin:16px 0 36px">Pelo navegador · agora mesmo</p>
+  <p class="mono" id="consent-subtitle" style="color:var(--sub);font-size:14px;margin:16px 0 36px">agora mesmo</p>
   <button class="btn btn-vio" id="consent-accept" style="height:56px;font-size:16px">Aceitar conexão</button>
   <button class="btn btn-ghost" id="consent-reject" style="height:52px;font-size:15px;margin-top:16px">Recusar</button>
 </div>
@@ -27,7 +27,7 @@
       $("consent-initial").textContent = name.charAt(0).toUpperCase();
       $("consent-title").innerHTML = "";
       $("consent-title").append(name + " quer acessar", document.createElement("br"), "este computador");
-      $("consent-subtitle").textContent = "Pelo navegador · agora mesmo";
+      $("consent-subtitle").textContent = "agora mesmo";
     } catch (e) { /* carregando */ }
   }
   $("consent-accept").addEventListener("click", () => invoke("consent_response", { accept: true }));
