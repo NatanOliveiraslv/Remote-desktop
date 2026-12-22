@@ -1,5 +1,6 @@
-//! Agent desktop em Rust (Tauri) — Fase 2: paridade com o agent Java.
-//! Telas do layout v2 aprovado, ligadas ao `agent-core`.
+//! Órbita — agent desktop em Rust (Tauri).
+//! Telas da prévia aprovada (identidade Órbita), ligadas ao `agent-core`.
+//! Bandeja, iniciar com o sistema e instalador NSIS (issue #18).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,15 +13,18 @@ use agent_core::consent::{decide, ConsentDecision};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
 use agent_core::files::{
-    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher,
-    FileMessage, IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
+    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher, FileMessage,
+    IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
 };
 use agent_core::protocol::{AgentMessage, ServerMessage};
 use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
 use tokio::sync::mpsc;
 
 const AGENT_VERSION: &str = "1.0.0";
@@ -193,20 +197,20 @@ fn epoch_secs() -> u64 {
 /// (label, página, título, largura, altura).
 fn window_spec(page: &str) -> Option<(&'static str, &'static str, &'static str, f64, f64)> {
     Some(match page {
-        "login" => ("login", "login.html", "Remote Agent", 380.0, 560.0),
+        "login" => ("login", "login.html", "Órbita", 380.0, 560.0),
         "create-account" => (
             "create-account",
             "create-account.html",
-            "Criar conta — Remote Agent",
+            "Criar conta — Órbita",
             380.0,
             640.0,
         ),
-        "register" => ("register", "register.html", "Remote Agent", 380.0, 520.0),
-        "main" => ("main", "main.html", "Remote Agent", 380.0, 540.0),
+        "register" => ("register", "register.html", "Órbita", 380.0, 520.0),
+        "main" => ("main", "main.html", "Órbita", 380.0, 540.0),
         "settings" => (
             "settings",
             "settings.html",
-            "Configurações — Remote Agent",
+            "Configurações — Órbita",
             460.0,
             780.0,
         ),
@@ -280,7 +284,13 @@ async fn show_window(page: String, app: AppHandle, window: tauri::WebviewWindow)
     };
     open_window(&app, &page);
     if page != "settings" && window.label() != label {
-        let _ = window.close();
+        if window.label() == "main" {
+            // Fechar a principal só minimiza pra bandeja; ao sair da
+            // conta ela precisa sumir de verdade.
+            let _ = window.destroy();
+        } else {
+            let _ = window.close();
+        }
     }
 }
 
@@ -318,6 +328,7 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
                             guard.last_connection_error = None;
                         }
                         eprintln!("[agent] conectado");
+                        update_tray(&app_handle);
                         let _ = app_handle.emit("agent-event", "connected");
                     }
                     AgentEvent::ConnectionFailed(kind) => {
@@ -334,6 +345,7 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
                             guard.connected_since = None;
                         }
                         end_session(&app_handle);
+                        update_tray(&app_handle);
                         let _ = app_handle.emit("agent-event", "disconnected");
                     }
                     AgentEvent::Message(message) => {
@@ -536,7 +548,10 @@ fn set_allow_access(allow: bool, app: AppHandle, state: State<'_, SharedState>) 
     } else {
         stop_connection(&mut guard);
     }
-    ui_state(&guard)
+    let state = ui_state(&guard);
+    drop(guard);
+    update_tray(&app);
+    state
 }
 
 #[derive(Deserialize)]
@@ -574,6 +589,7 @@ fn save_settings(
     guard.settings.inactivity_timeout_seconds =
         payload.inactivity_timeout_seconds.clamp(60, 86_400);
     persist_settings(&app, &guard.settings);
+    apply_autostart(&app, guard.settings.start_with_system);
     // Reconecta para aplicar (o handler lê a config na conexão).
     start_connection(&app, &mut guard);
     Ok(ui_state(&guard))
@@ -745,7 +761,7 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         "overlay",
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
-    .title("Sessão remota")
+    .title("Sessão remota — Órbita")
     .inner_size(660.0, 72.0)
     .resizable(false)
     .decorations(false)
@@ -787,7 +803,11 @@ fn end_session(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+async fn consent_response(
+    accept: bool,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
     let pending = {
         let mut guard = state.lock().unwrap();
         guard.pending_session.take()
@@ -1117,7 +1137,6 @@ fn key_from_code(code: &str) -> Option<enigo::Key> {
 #[cfg(not(windows))]
 fn inject_input(_message: ServerMessage) {}
 
-
 // ---------- Transferência de arquivos ----------
 
 fn downloads_dir() -> PathBuf {
@@ -1396,7 +1415,10 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
         FileEvent::Message(FileMessage::Cancel { transfer_id }) => {
             cancel_transfer_local(app, &transfer_id, false);
         }
-        FileEvent::Message(FileMessage::Complete { transfer_id, sha256 }) => {
+        FileEvent::Message(FileMessage::Complete {
+            transfer_id,
+            sha256,
+        }) => {
             finish_incoming_file(app, &transfer_id, &sha256);
         }
         FileEvent::Message(FileMessage::Error { message }) => {
@@ -1850,8 +1872,166 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, SharedState>) -> Resul
     Ok(())
 }
 
+// ---- Bandeja + iniciar com o sistema (issue #18) ----
+
+/// Itens do menu da bandeja que mudam de texto conforme o estado.
+struct TrayHandles {
+    status: MenuItem<tauri::Wry>,
+    pause: MenuItem<tauri::Wry>,
+}
+
+type SharedTray = Mutex<Option<TrayHandles>>;
+
+/// Liga/desliga o início automático com o sistema (registro do
+/// Windows / LaunchAgent / autostart, via plugin). Erro não é fatal:
+/// a preferência continua salva e é reaplicada na próxima abertura.
+fn apply_autostart(app: &AppHandle, enabled: bool) {
+    let autolaunch = app.autolaunch();
+    let result = if enabled {
+        autolaunch.enable()
+    } else {
+        autolaunch.disable()
+    };
+    if let Err(error) = result {
+        eprintln!("[agent] falha ao ajustar início com o sistema: {error}");
+    }
+}
+
+/// Reflete online/offline/pausado no tooltip e no menu da bandeja.
+fn update_tray(app: &AppHandle) {
+    let Some(tray_state) = app.try_state::<SharedTray>() else {
+        return;
+    };
+    let (status_text, pause_text, tooltip) = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let guard = state.lock().unwrap();
+        if !guard.settings.allow_remote_access {
+            (
+                "Acesso pausado".to_string(),
+                "Retomar acesso".to_string(),
+                "Órbita — acesso pausado".to_string(),
+            )
+        } else if guard.connected {
+            (
+                "Online · pronto para receber acesso".to_string(),
+                "Pausar acesso".to_string(),
+                "Órbita — online".to_string(),
+            )
+        } else {
+            (
+                "Offline — tentando reconectar".to_string(),
+                "Pausar acesso".to_string(),
+                "Órbita — offline".to_string(),
+            )
+        }
+    };
+    if let Some(handles) = tray_state.lock().unwrap().as_ref() {
+        let _ = handles.status.set_text(status_text);
+        let _ = handles.pause.set_text(pause_text);
+    }
+    if let Some(tray) = app.tray_by_id("orbita-tray") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+fn open_home_window(app: &AppHandle) {
+    let registered = app
+        .try_state::<SharedState>()
+        .map(|state| state.lock().unwrap().credentials.is_some())
+        .unwrap_or(false);
+    open_window(app, if registered { "main" } else { "login" });
+}
+
+fn toggle_allow_access(app: &AppHandle) {
+    let Some(state) = app.try_state::<SharedState>() else {
+        return;
+    };
+    let mut guard = state.lock().unwrap();
+    guard.settings.allow_remote_access = !guard.settings.allow_remote_access;
+    persist_settings(app, &guard.settings);
+    if guard.settings.allow_remote_access {
+        start_connection(app, &mut guard);
+    } else {
+        stop_connection(&mut guard);
+    }
+    drop(guard);
+    update_tray(app);
+    let _ = app.emit("agent-event", "allow-access-changed");
+}
+
+fn setup_tray(app: &AppHandle) {
+    let status = MenuItem::with_id(app, "status", "Offline", false, None::<&str>);
+    let open = MenuItem::with_id(app, "open", "Abrir Órbita", true, None::<&str>);
+    let settings = MenuItem::with_id(app, "settings", "Configurações", true, None::<&str>);
+    let pause = MenuItem::with_id(app, "pause", "Pausar acesso", true, None::<&str>);
+    let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>);
+    let separator = PredefinedMenuItem::separator(app);
+    let (Ok(status), Ok(open), Ok(settings), Ok(pause), Ok(quit), Ok(separator)) =
+        (status, open, settings, pause, quit, separator)
+    else {
+        eprintln!("[agent] falha ao montar o menu da bandeja");
+        return;
+    };
+    let Ok(menu) = Menu::with_items(
+        app,
+        &[
+            &status, &separator, &open, &settings, &pause, &separator, &quit,
+        ],
+    ) else {
+        eprintln!("[agent] falha ao montar o menu da bandeja");
+        return;
+    };
+    app.manage::<SharedTray>(Mutex::new(Some(TrayHandles { status, pause })));
+    let mut builder = TrayIconBuilder::with_id("orbita-tray")
+        .tooltip("Órbita")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => open_home_window(app),
+            "settings" => {
+                open_window(app, "settings");
+            }
+            "pause" => toggle_allow_access(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                open_home_window(tray.app_handle());
+            }
+            let _ = MouseButtonState::Up;
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    if let Err(error) = builder.build(app) {
+        eprintln!("[agent] falha ao criar ícone na bandeja: {error}");
+    }
+    update_tray(app);
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .on_window_event(|window, event| {
+            // Fechar a janela principal minimiza pra bandeja; sair de
+            // verdade é pelo menu da bandeja ("Sair").
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let state = load_state(&handle);
@@ -1868,7 +2048,19 @@ fn main() {
                     start_connection(&handle, &mut guard);
                 }
             }
-            open_window(&handle, if registered { "main" } else { "login" });
+            // Preferência salva manda no início com o sistema.
+            let start_with_system = {
+                let managed = app.state::<SharedState>();
+                let enabled = managed.lock().unwrap().settings.start_with_system;
+                enabled
+            };
+            apply_autostart(&handle, start_with_system);
+            setup_tray(&handle);
+            // Aberto pelo início automático: fica só na bandeja.
+            let minimized = std::env::args().any(|arg| arg == "--minimized");
+            if !(minimized && registered) {
+                open_window(&handle, if registered { "main" } else { "login" });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

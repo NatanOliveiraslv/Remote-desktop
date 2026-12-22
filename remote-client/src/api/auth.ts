@@ -33,7 +33,7 @@ export async function signIn(email: string, password: string): Promise<string> {
   const data = (await response.json()) as { accessToken?: string };
 
   if (!data.accessToken) {
-    throw new ApiError(500, "Resposta inválida do servidor.");
+    throw new ApiError(500, "Resposta inválida. Tente novamente.");
   }
 
   setAccessToken(data.accessToken);

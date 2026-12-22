@@ -11,9 +11,9 @@ import {
   CloseIcon,
   ExpandIcon,
   KeyboardIcon,
-  MenuIcon,
   MinusIcon,
   MoveIcon,
+  OrbitaSymbol,
   PlusIcon,
   ShrinkIcon,
   UploadIcon,
@@ -686,13 +686,17 @@ export function RemoteScreen({
               aria-label="Abrir menu de controles"
               title="Abrir controles da sessão"
             >
-              <MenuIcon size={20} />
+              <OrbitaSymbol size={28} />
+              <span className="session-menu-name">{computerName}</span>
+              <span className="session-menu-chevron" aria-hidden="true">
+                ⌄
+              </span>
               <span className="session-menu-dot" />
             </button>
           ) : (
             <aside className="session-sidebar" aria-label="Controles da sessão">
               <div className="sidebar-header">
-                <span className="badge-dot dot-online" />
+                <OrbitaSymbol size={28} />
                 <div className="sidebar-title-group">
                   <span className="toolbar-name">{computerName}</span>
                   <span className="toolbar-status">Conectado</span>
@@ -710,7 +714,9 @@ export function RemoteScreen({
 
               <div className="sidebar-meta" title="Quadros por segundo e latência de ponta a ponta">
                 <span>Desempenho</span>
-                <span>{fps} FPS · {latencyMs ?? "–"} ms</span>
+                <span className="sidebar-perf">
+                  {fps} FPS · {latencyMs ?? "–"} ms
+                </span>
               </div>
 
               <div className="sidebar-section">
@@ -837,7 +843,7 @@ export function RemoteScreen({
                 </button>
 
                 <button type="button" className="btn btn-danger" onClick={onDisconnect}>
-                  Desconectar
+                  Encerrar sessão
                 </button>
               </div>
             </aside>
@@ -880,6 +886,7 @@ export function RemoteScreen({
         </>
       ) : (
         <div className="session-loading">
+          <OrbitaSymbol size={64} />
           <div className="spinner" role="status" aria-label="Carregando" />
 
           <div className="session-loading-text">

@@ -5,6 +5,9 @@ export interface Computer {
   agentVersion: string;
   online: boolean;
   unattendedEnabled?: boolean;
+  // Tipo do dispositivo ("computer" | "phone"). O backend ainda não
+  // envia este campo; sem ele, a lista mostra ícone de computador.
+  deviceType?: string | null;
   lastSeenAt?: string | null;
 }
 
@@ -63,11 +66,11 @@ export async function fetchComputers(
   } catch (error) {
     // Cancelamentos e erros da API (como sessão expirada) seguem como estão.
     if (signal?.aborted || error instanceof ApiError) throw error;
-    throw new Error("Não foi possível acessar o servidor.", { cause: error });
+    throw new Error("Não foi possível conectar. Tente novamente.", { cause: error });
   }
 
   if (!response.ok) {
-    throw new Error(`O servidor respondeu com erro ${response.status}.`);
+    throw new Error(`Não foi possível carregar os computadores (erro ${response.status}).`);
   }
 
   let data: unknown;
@@ -75,7 +78,7 @@ export async function fetchComputers(
   try {
     data = await response.json();
   } catch {
-    throw new Error("Resposta inválida do servidor.");
+    throw new Error("Resposta inválida. Tente novamente.");
   }
 
   let content: Computer[];
@@ -105,7 +108,7 @@ export async function fetchComputers(
       totalPages: content.length > 0 ? 1 : 0,
     };
   } else {
-    throw new Error("Resposta inesperada do servidor.");
+    throw new Error("Resposta inesperada. Tente novamente.");
   }
 
   return {

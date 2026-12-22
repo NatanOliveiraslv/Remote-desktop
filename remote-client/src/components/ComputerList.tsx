@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { Computer, PageMetadata } from "../api/computers";
-import { ChevronIcon, MonitorIcon } from "./icons";
+import { ApprovalIcon, LockIcon, MonitorIcon, PhoneIcon } from "./icons";
 
 interface ComputerListProps {
   computers: Computer[];
@@ -32,11 +32,17 @@ function describe(computer: Computer): string {
   return [
     computer.operatingSystem,
     computer.agentVersion && `Agent v${computer.agentVersion}`,
-    computer.unattendedEnabled && "PIN ativo",
     !computer.online && formatLastSeen(computer.lastSeenAt),
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+// O backend ainda não informa o tipo do dispositivo: quando informar
+// (deviceType "phone"), o ícone vira celular; sem o campo, computador.
+function isPhone(computer: Computer): boolean {
+  const type = computer.deviceType?.toLowerCase();
+  return type === "phone" || type === "mobile" || type === "celular";
 }
 
 export function ComputerList({
@@ -140,31 +146,58 @@ export function ComputerList({
       <ul className="pc-list">
         {computers.map((computer) => (
           <li key={computer.id} className="pc-item">
-            <button
-              type="button"
-              className="pc-row"
-              disabled={!computer.online}
-              title={computer.online ? undefined : "Computador offline"}
-              onClick={() => onSelect(computer)}
-            >
-              <span className="pc-icon">
-                <MonitorIcon />
+            <div className={`pc-row ${computer.online ? "" : "pc-row-offline"}`}>
+              <span className={`pc-icon ${computer.online ? "" : "pc-icon-offline"}`}>
+                {isPhone(computer) ? (
+                  <PhoneIcon size={32} />
+                ) : (
+                  <MonitorIcon size={32} />
+                )}
               </span>
 
               <span className="pc-info">
+                <span
+                  className={`pc-status ${computer.online ? "pc-status-online" : ""}`}
+                >
+                  <span className="badge-dot" />
+                  {computer.online ? "ONLINE" : "OFFLINE"}
+                </span>
                 <span className="pc-name">{computer.nameComputer}</span>
                 <span className="pc-meta">{describe(computer)}</span>
+                <span className="access-badge">
+                  {computer.unattendedEnabled ? (
+                    <>
+                      <LockIcon size={18} />
+                      PIN
+                    </>
+                  ) : (
+                    <>
+                      <ApprovalIcon size={18} />
+                      Aprovação
+                    </>
+                  )}
+                </span>
               </span>
 
-              <span
-                className={`badge ${computer.online ? "badge-online" : "badge-offline"}`}
-              >
-                <span className="badge-dot" />
-                {computer.online ? "Online" : "Offline"}
-              </span>
-
-              {computer.online && <ChevronIcon className="pc-chevron" size={20} />}
-            </button>
+              {computer.online ? (
+                <button
+                  type="button"
+                  className="btn btn-ink pc-connect"
+                  onClick={() => onSelect(computer)}
+                >
+                  Conectar
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-outline pc-connect"
+                  disabled
+                  title="Computador offline"
+                >
+                  Offline
+                </button>
+              )}
+            </div>
 
             <div
               className="pc-menu-wrap"
@@ -294,9 +327,9 @@ export function ComputerList({
             <h2 id="delete-modal-title">Remover computador?</h2>
             <p className="modal-description">
               <strong>{deleteTarget.nameComputer}</strong> será removido da sua
-              lista, o acesso do Agent será revogado e, se ele estiver online,
-              a conexão cai na hora. Para usar de novo, será preciso cadastrar
-              o computador outra vez no Agent.
+              lista e o acesso dele será revogado: se estiver online, a
+              conexão cai na hora. Para usar de novo, será preciso cadastrar
+              o computador outra vez nele.
             </p>
             {actionError && (
               <div className="notice notice-error" role="alert">

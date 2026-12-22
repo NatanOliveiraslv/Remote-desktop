@@ -8,8 +8,9 @@ interface IconProps {
 function Svg({
   size = 24,
   className,
+  strokeWidth = 1.8,
   children,
-}: IconProps & { children: ReactNode }) {
+}: IconProps & { strokeWidth?: number; children: ReactNode }) {
   return (
     <svg
       width={size}
@@ -17,7 +18,7 @@ function Svg({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.8}
+      strokeWidth={strokeWidth}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -29,7 +30,7 @@ function Svg({
 }
 
 export const MonitorIcon = (p: IconProps) => (
-  <Svg {...p}>
+  <Svg {...p} strokeWidth={2}>
     <rect x="3" y="4" width="18" height="12" rx="2" />
     <path d="M8 20h8M12 16v4" />
   </Svg>
@@ -114,3 +115,88 @@ export function GoogleIcon({ size = 20 }: { size?: number }) {
     </svg>
   );
 }
+
+/* ---------- Identidade Órbita ---------- */
+
+// Símbolo "Portal em órbita" (kit orbita-brand). As cores acompanham o
+// tema via variáveis CSS: arco tinta no claro / branco no dark, quadrado
+// violeta / violeta claro, ponto coral sempre.
+export function OrbitaSymbol({ size = 32, className }: IconProps) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 256 256"
+      aria-hidden="true"
+      className={className}
+    >
+      <path
+        fill="var(--sym-arc)"
+        d="M175 47 A94 94 0 1 0 219 104 L188 112 A62 62 0 1 1 159 74 Z"
+      />
+      <circle cx="203" cy="71" r="19" fill="#FF5C39" />
+      <rect x="104" y="104" width="48" height="48" rx="12" fill="var(--sym-rect)" />
+    </svg>
+  );
+}
+
+// Logo horizontal: símbolo + "órbita" em Sora.
+export function OrbitaLogo({ size = 38 }: { size?: number }) {
+  return (
+    <span className="orbita-logo" style={{ fontSize: size * 0.62 }}>
+      <OrbitaSymbol size={size} />
+      órbita
+    </span>
+  );
+}
+
+// Anéis de órbita decorativos do fundo (login/PIN), com o ponto coral
+// sobre o anel externo. Puramente visual: aria-hidden e sem clique.
+export function OrbitRings({ className = "" }: { className?: string }) {
+  return (
+    <div className={`orbit-rings ${className}`} aria-hidden="true">
+      <span className="orbit-ring orbit-ring-1" />
+      <span className="orbit-ring orbit-ring-2" />
+      <span className="orbit-ring orbit-ring-3">
+        <span className="orbit-ring-dot" />
+      </span>
+    </div>
+  );
+}
+
+export const PhoneIcon = (p: IconProps) => (
+  <Svg {...p} strokeWidth={2}>
+    <rect x="7" y="2.5" width="10" height="19" rx="2.5" />
+    <circle cx="12" cy="18" r="1" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+// Cadeado fechado: acesso com PIN (sem aprovação na tela).
+export const LockIcon = (p: IconProps) => (
+  <Svg {...p} strokeWidth={2}>
+    <rect x="5" y="11" width="14" height="9" rx="2" />
+    <path d="M8.5 11V8a3.5 3.5 0 0 1 7 0v3" />
+    <circle cx="12" cy="15.5" r="1.4" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+// Círculo com check: acesso com aprovação na tela do computador.
+export const ApprovalIcon = (p: IconProps) => (
+  <Svg {...p} strokeWidth={2}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M8.5 12.5l2.5 2.5 4.5-5" />
+  </Svg>
+);
+
+export const SunIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="12" cy="12" r="4" />
+    <path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" />
+  </Svg>
+);
+
+export const MoonIcon = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z" />
+  </Svg>
+);
