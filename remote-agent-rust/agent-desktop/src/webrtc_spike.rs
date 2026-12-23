@@ -187,8 +187,10 @@ impl WebRtcSpike {
         let (signal_tx, signal_rx) = mpsc::channel::<SignalMsg>(64);
         // Fila curta de frames: rede atrás do ritmo descarta frame
         // (a captura não confirma os hashes e reenvia), nunca
-        // enfileira vídeo velho — mesma regra do caminho WS.
-        let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(4);
+        // enfileira vídeo velho — mesma regra do caminho WS. Dois
+        // lugares bastam pra absorver jitter; mais que isso vira
+        // latência de vídeo velho em cena pesada (~90 KB/frame).
+        let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(2);
         tokio::spawn(run_signaling(shared.clone(), signal_rx));
         tokio::spawn(run_frame_sender(shared.clone(), frame_rx));
         tokio::spawn(run_metrics(shared.clone()));
@@ -336,8 +338,11 @@ async fn build_peer(
             shared: shared.clone(),
         }))
         // Teto de fila do data channel: send() bloqueia a tarefa de
-        // envio (não a captura) em vez de acumular memória.
-        .with_data_channel_send_buffer_limit(4 * 1024 * 1024)
+        // envio (não a captura) em vez de acumular memória. 512 KB
+        // ≈ meio segundo no pico medido (~1 MB/s); os 4 MB de antes
+        // podiam virar segundos de vídeo velho bufferizado no SCTP
+        // antes do backpressure chegar na captura.
+        .with_data_channel_send_buffer_limit(512 * 1024)
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .build()
         .await?;

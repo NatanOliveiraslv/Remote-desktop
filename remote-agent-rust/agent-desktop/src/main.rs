@@ -1033,8 +1033,12 @@ fn screen_size() -> (u32, u32) {
 /// o frame inteiro de novo — 180–330 ms por volta mesmo com 1–2 tiles
 /// sujas, FPS ~5. Aqui o `StretchBlt` entrega direto em 960×540 numa
 /// DIB section reutilizada (sem GetDIBits, sem alocação por frame);
-/// só resta copiar os pixels trocando B↔R. Se qualquer chamada GDI
-/// falhar, o loop cai pro caminho xcap + downscale manual rápido.
+/// só resta copiar os pixels — em BGRA mesmo, sem trocar B↔R do
+/// frame inteiro: a troca acontece só na extração RGB das tiles
+/// sujas (log de 2026-12-23: captura bruta 25–42 ms é o piso do
+/// BitBlt/DWM; cada ms de cópia fora dele conta). Se qualquer
+/// chamada GDI falhar, o loop cai pro caminho xcap + downscale
+/// manual rápido (esse entrega RGBA; o loop sabe a ordem).
 #[cfg(windows)]
 struct GdiCapture {
     desktop_dc: windows::Win32::Graphics::Gdi::HDC,
@@ -1107,7 +1111,7 @@ impl GdiCapture {
     }
 
     /// Captura o retângulo (x, y, src_w, src_h) da tela já reduzido
-    /// pro tamanho da DIB, escrevendo RGBA em `out` (reutilizado).
+    /// pro tamanho da DIB, escrevendo BGRA em `out` (reutilizado).
     fn capture(&mut self, x: i32, y: i32, src_w: u32, src_h: u32, out: &mut Vec<u8>) -> bool {
         use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, StretchBlt, SRCCOPY};
         unsafe {
@@ -1146,13 +1150,11 @@ impl GdiCapture {
             let _ = GdiFlush();
             let pixels = (self.width * self.height) as usize;
             out.resize(pixels * 4, 0);
-            let src = std::slice::from_raw_parts(self.bits.cast::<u32>(), pixels);
-            let dst = std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), pixels);
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                // BGRA -> RGBA com alfa opaco.
-                *d = (*s & 0xFF00_FF00) | ((*s >> 16) & 0xFF) | ((*s << 16) & 0x00FF_0000)
-                    | 0xFF00_0000;
-            }
+            // Cópia BGRA pura (memcpy): nada de trocar B↔R do frame
+            // inteiro a cada volta — só as tiles sujas são convertidas
+            // pra RGB na extração pro encoder.
+            let src = std::slice::from_raw_parts(self.bits, pixels * 4);
+            out.copy_from_slice(src);
             true
         }
     }
@@ -1236,7 +1238,7 @@ fn capture_loop(
     quality: QualityPreset,
     webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
 ) {
-    use std::io::{Cursor, Write as _};
+    use std::io::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
 
     let monitors = match xcap::Monitor::all() {
@@ -1276,6 +1278,15 @@ fn capture_loop(
     };
     let mut gdi = GdiCapture::new(width, height);
     let mut raw_frame: Vec<u8> = Vec::new();
+    // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
+    // xcap entrega RGBA. A extração RGB das tiles respeita isto.
+    let mut frame_bgra: bool;
+    // Qualidade degradada em cena pesada (fator < 1 / 4:2:0) não pode
+    // ficar na tela depois que a cena assenta: ~700 ms após o último
+    // frame pesado, um keyframe em qualidade cheia recompõe a imagem
+    // (antes só o keyframe periódico de 15 s fazia isso).
+    let mut refresh_pending = false;
+    let mut last_heavy: Option<std::time::Instant> = None;
     let mut hashes: Vec<u64> = Vec::new();
     let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
 
@@ -1291,6 +1302,7 @@ fn capture_loop(
             Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
             None => false,
         };
+        frame_bgra = captured;
         if !captured {
             // Fallback xcap (GDI indisponível/falhou): captura nativa
             // + downscale manual rápido, nunca o resize da `image`.
@@ -1319,7 +1331,12 @@ fn capture_loop(
         st_width = width;
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
+        let refresh_due = refresh_pending
+            && last_heavy
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(700))
+                .unwrap_or(false);
         let keyframe = force_keyframe.load(Relaxed)
+            || refresh_due
             || last_keyframe.elapsed() >= std::time::Duration::from_secs(15)
             || previous_hashes.len() != (cols * rows) as usize;
         st_captures += 1;
@@ -1391,61 +1408,112 @@ fn capture_loop(
             st_dropped += 1;
         } else {
             let encode_started = std::time::Instant::now();
-            // Encode JPEG das tiles sujas em paralelo (uma thread
-            // por núcleo), caminho original pré-correção.
+            // Encode JPEG das tiles sujas em paralelo. Log de
+            // 2026-12-23 (1366×768, vídeo): encode 60–131 ms com
+            // 10–18 tiles era o gargalo que derrubava a captura pra
+            // 5,8–9,9/s, porque captura e encode são seriais na
+            // volta. Melhorias, medidas contra o encoder antigo:
+            // - crate `jpeg-encoder` com SIMD: ~3x mais rápido e
+            //   arquivos 17–28% menores na mesma qualidade;
+            // - extração RGB direta do frame BGRA/RGBA (sem tile
+            //   RGBA intermediária nem conversão RGBA→RGB do encoder);
+            // - 4:2:0 em cena pesada (dirty > 40%): menos ~17% de
+            //   tempo e ~14% de banda; cena leve segue 4:2:2, igual
+            //   a antes, pra texto não borrar;
+            // - balanceamento dinâmico entre threads (índice atômico):
+            //   os chunks fixos de antes deixavam uma thread com
+            //   5 tiles e outra com 2 em frame de 17.
             let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
-            let quality_factor = if dirty_ratio > 0.7 {
-                0.55
-            } else if dirty_ratio > 0.4 {
-                0.75
-            } else {
+            // Keyframe é a imagem de referência: sempre qualidade
+            // cheia e 4:2:2, mesmo com dirty = 100% (antes ele caía
+            // no fator degradado de cena pesada).
+            let quality_factor = if keyframe || dirty_ratio <= 0.4 {
                 1.0
+            } else if dirty_ratio > 0.7 {
+                0.55
+            } else {
+                0.75
             };
+            if quality_factor < 1.0 {
+                refresh_pending = true;
+                last_heavy = Some(std::time::Instant::now());
+            }
             let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+            let sampling = if !keyframe && dirty_ratio > 0.4 {
+                jpeg_encoder::SamplingFactor::R_4_2_0
+            } else {
+                jpeg_encoder::SamplingFactor::R_4_2_2
+            };
             let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
                 let x = col * tile_size;
                 let y = row * tile_size;
                 let w = tile_size.min(width - x);
                 let h = tile_size.min(height - y);
-                // Copia as linhas da tile do frame bruto (sem crop
-                // genérico da crate `image`).
-                let mut tile_raw = Vec::with_capacity((w * h * 4) as usize);
+                // Extrai a tile já em RGB (3 bytes/pixel), trocando
+                // B↔R só aqui quando o frame é BGRA (GDI).
+                let mut tile_rgb = Vec::with_capacity((w * h * 3) as usize);
                 for ty in 0..h {
                     let start = (((y + ty) * width + x) * 4) as usize;
-                    tile_raw.extend_from_slice(&raw_frame[start..start + (w * 4) as usize]);
+                    let line = &raw_frame[start..start + (w * 4) as usize];
+                    if frame_bgra {
+                        for px in line.chunks_exact(4) {
+                            tile_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                        }
+                    } else {
+                        for px in line.chunks_exact(4) {
+                            tile_rgb.extend_from_slice(&px[..3]);
+                        }
+                    }
                 }
-                let tile = image::RgbaImage::from_raw(w, h, tile_raw)?;
-                let mut jpeg = Vec::new();
-                let mut cursor = Cursor::new(&mut jpeg);
-                let encoder =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
-                match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
+                let mut jpeg = Vec::with_capacity((w * h / 8) as usize);
+                let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, jpeg_quality);
+                encoder.set_sampling_factor(sampling);
+                match encoder.encode(
+                    &tile_rgb,
+                    w as u16,
+                    h as u16,
+                    jpeg_encoder::ColorType::Rgb,
+                ) {
                     Ok(()) => Some((col, row, jpeg)),
                     Err(_) => None,
                 }
             };
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(dirty_coords.len().max(1));
-            let chunk = dirty_coords.len().div_ceil(threads);
-            let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = dirty_coords
-                    .chunks(chunk)
-                    .map(|coords| {
-                        scope.spawn(move || {
-                            coords
-                                .iter()
-                                .filter_map(|(col, row)| encode_tile(*col, *row))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
+            let dirty: Vec<(u32, u32, Vec<u8>)> = if dirty_coords.len() <= 2 {
+                // Poucas tiles: sequencial, sem custo de spawn.
+                dirty_coords
+                    .iter()
+                    .filter_map(|(col, row)| encode_tile(*col, *row))
                     .collect()
-            });
+            } else {
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(dirty_coords.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..threads)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let index = next.fetch_add(1, Relaxed);
+                                    let Some((col, row)) = dirty_coords.get(index) else {
+                                        break;
+                                    };
+                                    if let Some(tile) = encode_tile(*col, *row) {
+                                        local.push(tile);
+                                    }
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                })
+            };
             st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
             st_dirty += dirty.len() as u64;
 
@@ -1473,6 +1541,10 @@ fn capture_loop(
                     if keyframe {
                         last_keyframe = std::time::Instant::now();
                         force_keyframe.store(false, Relaxed);
+                        // Keyframe enviado (qualidade cheia) recompõe
+                        // a imagem; se o frame cair por backpressure,
+                        // o refresh segue pendente pra próxima volta.
+                        refresh_pending = false;
                     }
                 }
                 Err(true) => break,

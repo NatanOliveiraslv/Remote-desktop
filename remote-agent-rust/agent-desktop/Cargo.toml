@@ -24,5 +24,10 @@ rfd = "0.15"
 [target.'cfg(windows)'.dependencies]
 xcap = "0.2"
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Encode JPEG das tiles. Medido em 2026-12-23 contra o encoder da
+# crate `image` (escalar, 4:2:2 fixo): ~3x mais rápido com SIMD
+# AVX2 (detecção em runtime, fallback escalar ~2x) e arquivos
+# 17–28% menores na mesma qualidade; expõe a subsamostragem
+# (4:2:0 em cena pesada). A `image` saiu: só era usada aqui.
+jpeg-encoder = { version = "0.6", features = ["simd"] }
 enigo = "0.2"
