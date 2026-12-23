@@ -968,6 +968,182 @@ fn screen_size() -> (u32, u32) {
 /// chunks) e mantém só o inofensivo: heartbeat de tela estática pro
 /// contador de FPS ser honesto, backpressure sem confirmar hashes,
 /// keyframe periódico espaçado e o diagnóstico [fps] a cada 5 s.
+/// Captura GDI própria, já no tamanho alvo do preset.
+///
+/// Por quê (log do usuário, 2026-12-22, preset Baixa = largura 960):
+/// o caminho via xcap capturava 1920×1080 inteiro (BitBlt + GetDIBits
+/// + conversão BGRA→RGBA do frame todo, alocando DC/bitmap/buffer a
+/// cada volta) e depois o `resize` genérico da crate `image` encolhia
+/// o frame inteiro de novo — 180–330 ms por volta mesmo com 1–2 tiles
+/// sujas, FPS ~5. Aqui o `StretchBlt` entrega direto em 960×540 numa
+/// DIB section reutilizada (sem GetDIBits, sem alocação por frame);
+/// só resta copiar os pixels trocando B↔R. Se qualquer chamada GDI
+/// falhar, o loop cai pro caminho xcap + downscale manual rápido.
+#[cfg(windows)]
+struct GdiCapture {
+    desktop_dc: windows::Win32::Graphics::Gdi::HDC,
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+}
+
+// A DIB section só é tocada pela thread de captura que a criou.
+#[cfg(windows)]
+unsafe impl Send for GdiCapture {}
+
+#[cfg(windows)]
+impl GdiCapture {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, GetDC, ReleaseDC, SelectObject,
+            SetStretchBltMode, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS,
+        };
+        unsafe {
+            let desktop_dc = GetDC(None);
+            if desktop_dc.is_invalid() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(desktop_dc);
+            if mem_dc.is_invalid() {
+                ReleaseDC(None, desktop_dc);
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0, // BI_RGB
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                mem_dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .ok()?;
+            if bitmap.is_invalid() || bits.is_null() {
+                return None;
+            }
+            SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ::from(bitmap));
+            // COLORONCOLOR ≈ o Nearest que o resize antigo fazia,
+            // sem custo de filtro; qualidade do preset intacta.
+            SetStretchBltMode(mem_dc, COLORONCOLOR);
+            Some(Self {
+                desktop_dc,
+                mem_dc,
+                bitmap,
+                bits: bits.cast(),
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Captura o retângulo (x, y, src_w, src_h) da tela já reduzido
+    /// pro tamanho da DIB, escrevendo RGBA em `out` (reutilizado).
+    fn capture(&mut self, x: i32, y: i32, src_w: u32, src_h: u32, out: &mut Vec<u8>) -> bool {
+        use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, StretchBlt, SRCCOPY};
+        unsafe {
+            let ok = if src_w == self.width && src_h == self.height {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    self.desktop_dc,
+                    x,
+                    y,
+                    SRCCOPY,
+                )
+                .is_ok()
+            } else {
+                StretchBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    self.desktop_dc,
+                    x,
+                    y,
+                    src_w as i32,
+                    src_h as i32,
+                    SRCCOPY,
+                )
+                .as_bool()
+            };
+            if !ok {
+                return false;
+            }
+            let _ = GdiFlush();
+            let pixels = (self.width * self.height) as usize;
+            out.resize(pixels * 4, 0);
+            let src = std::slice::from_raw_parts(self.bits.cast::<u32>(), pixels);
+            let dst = std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), pixels);
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                // BGRA -> RGBA com alfa opaco.
+                *d = (*s & 0xFF00_FF00) | ((*s >> 16) & 0xFF) | ((*s << 16) & 0x00FF_0000)
+                    | 0xFF00_0000;
+            }
+            true
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GdiCapture {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, ReleaseDC};
+        unsafe {
+            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ::from(self.bitmap));
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(None, self.desktop_dc);
+        }
+    }
+}
+
+/// Downscale nearest manual (fallback xcap): cópia de pixels u32 com
+/// passo inteiro, sem o resize genérico da crate `image` (que custava
+/// centenas de ms por frame num notebook fraco).
+#[cfg(windows)]
+fn downscale_nearest(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut Vec<u8>,
+) {
+    out.resize((dst_w * dst_h * 4) as usize, 0);
+    let src_px: &[u32] = unsafe {
+        std::slice::from_raw_parts(src.as_ptr().cast::<u32>(), (src_w * src_h) as usize)
+    };
+    let dst_px: &mut [u32] = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), (dst_w * dst_h) as usize)
+    };
+    for dy in 0..dst_h {
+        let sy = (dy as u64 * src_h as u64 / dst_h as u64) as u32;
+        let src_row = (sy * src_w) as usize;
+        let dst_row = (dy * dst_w) as usize;
+        for dx in 0..dst_w {
+            let sx = (dx as u64 * src_w as u64 / dst_w as u64) as u32;
+            dst_px[dst_row + dx as usize] = src_px[src_row + sx as usize];
+        }
+    }
+}
+
 #[cfg(windows)]
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
@@ -999,7 +1175,24 @@ fn capture_loop(
     let mut stats_since = std::time::Instant::now();
     let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) = (0u64, 0u64, 0u64, 0u64);
     let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) = (0f64, 0f64, 0u64, 0u64);
+    // Tempos por etapa pra provar onde o tempo vai: captura bruta,
+    // resize (só fallback xcap) e diff/hash.
+    let (mut st_raw_ms, mut st_resize_ms, mut st_diff_ms) = (0f64, 0f64, 0f64);
     let mut st_width: u32;
+    // Geometria da tela e tamanho alvo do preset (teto, nunca alvo
+    // de redução adaptativa: largura 960 = preset Baixa salvo).
+    let (mon_x, mon_y) = (monitor.x(), monitor.y());
+    let (src_w, src_h) = (monitor.width(), monitor.height());
+    let width = src_w.min(quality.max_width());
+    let height = if src_w > width {
+        src_h * width / src_w
+    } else {
+        src_h
+    };
+    let mut gdi = GdiCapture::new(width, height);
+    let mut raw_frame: Vec<u8> = Vec::new();
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
 
     while !stop.load(Relaxed) {
         let started = std::time::Instant::now();
@@ -1007,26 +1200,37 @@ fn capture_loop(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let Ok(frame) = monitor.capture_image() else {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            continue;
+        let raw_started = std::time::Instant::now();
+        let mut resize_ms = 0f64;
+        let captured = match gdi.as_mut() {
+            Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
+            None => false,
         };
-        // Preset do usuário é teto, nunca alvo de redução: só
-        // redimensiona se a tela for maior que o preset (no caminho
-        // comum, frame do tamanho do preset, zero cópia/resize).
-        let rgba = if frame.width() > quality.max_width() {
-            let height = frame.height() * quality.max_width() / frame.width();
-            image::DynamicImage::ImageRgba8(frame)
-                .resize(
-                    quality.max_width(),
+        if !captured {
+            // Fallback xcap (GDI indisponível/falhou): captura nativa
+            // + downscale manual rápido, nunca o resize da `image`.
+            gdi = None;
+            let Ok(frame) = monitor.capture_image() else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            };
+            if frame.width() == width && frame.height() == height {
+                raw_frame = frame.into_raw();
+            } else {
+                let resize_started = std::time::Instant::now();
+                downscale_nearest(
+                    frame.as_raw(),
+                    frame.width(),
+                    frame.height(),
+                    width,
                     height,
-                    image::imageops::FilterType::Nearest,
-                )
-                .into_rgba8()
-        } else {
-            frame
-        };
-        let (width, height) = (rgba.width(), rgba.height());
+                    &mut raw_frame,
+                );
+                resize_ms = resize_started.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        st_raw_ms += raw_started.elapsed().as_secs_f64() * 1000.0 - resize_ms;
+        st_resize_ms += resize_ms;
         st_width = width;
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
@@ -1035,7 +1239,8 @@ fn capture_loop(
             || previous_hashes.len() != (cols * rows) as usize;
         st_captures += 1;
 
-        let raw = rgba.as_raw();
+        let diff_started = std::time::Instant::now();
+        let raw = &raw_frame;
         let stride = (width * 4) as usize;
         let tile_hash = |col: u32, row: u32| -> u64 {
             // FNV-1a amostrado: lê 1 a cada 16 bytes da tile.
@@ -1054,8 +1259,8 @@ fn capture_loop(
             hash
         };
 
-        let mut hashes: Vec<u64> = Vec::with_capacity((cols * rows) as usize);
-        let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
+        hashes.clear();
+        dirty_coords.clear();
         for row in 0..rows {
             for col in 0..cols {
                 let hash = tile_hash(col, row);
@@ -1066,6 +1271,7 @@ fn capture_loop(
                 hashes.push(hash);
             }
         }
+        st_diff_ms += diff_started.elapsed().as_secs_f64() * 1000.0;
         let capture_ms = started.elapsed().as_secs_f64() * 1000.0;
         st_capture_ms += capture_ms;
 
@@ -1084,7 +1290,7 @@ fn capture_loop(
             // Tela estática: frame vazio de 16 bytes pro FPS e a
             // latência do client refletirem a taxa real de captura,
             // sem enviar pixel nenhum.
-            previous_hashes = hashes;
+            previous_hashes.clone_from(&hashes);
             match commands.try_send(AgentCommand::Binary(header(false, 0))) {
                 Ok(()) => st_heartbeats += 1,
                 Err(_) if commands.is_closed() => break,
@@ -1114,7 +1320,14 @@ fn capture_loop(
                 let y = row * tile_size;
                 let w = tile_size.min(width - x);
                 let h = tile_size.min(height - y);
-                let tile = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
+                // Copia as linhas da tile do frame bruto (sem crop
+                // genérico da crate `image`).
+                let mut tile_raw = Vec::with_capacity((w * h * 4) as usize);
+                for ty in 0..h {
+                    let start = (((y + ty) * width + x) * 4) as usize;
+                    tile_raw.extend_from_slice(&raw_frame[start..start + (w * 4) as usize]);
+                }
+                let tile = image::RgbaImage::from_raw(w, h, tile_raw)?;
                 let mut jpeg = Vec::new();
                 let mut cursor = Cursor::new(&mut jpeg);
                 let encoder =
@@ -1168,7 +1381,7 @@ fn capture_loop(
                     // Só confirma os hashes com o frame aceito e
                     // completo; senão a próxima captura reenvia.
                     if dirty.len() == dirty_coords.len() {
-                        previous_hashes = hashes;
+                        previous_hashes.clone_from(&hashes);
                     }
                     if keyframe {
                         last_keyframe = std::time::Instant::now();
@@ -1182,10 +1395,21 @@ fn capture_loop(
 
         if stats_since.elapsed() >= std::time::Duration::from_secs(5) {
             let secs = stats_since.elapsed().as_secs_f64();
+            let per_capture = |total: f64| {
+                if st_captures > 0 {
+                    (total / st_captures as f64).round() as i64
+                } else {
+                    0
+                }
+            };
             let line = format!(
-                "[fps] captura {:.1}/s ({} ms) | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}",
+                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}",
                 st_captures as f64 / secs,
-                if st_captures > 0 { (st_capture_ms / st_captures as f64).round() as i64 } else { 0 },
+                per_capture(st_capture_ms),
+                per_capture(st_raw_ms),
+                per_capture(st_resize_ms),
+                per_capture(st_diff_ms),
+                if gdi.is_some() { "GDI" } else { "xcap" },
                 st_sent as f64 / secs,
                 st_heartbeats as f64 / secs,
                 if st_sent > 0 { (st_encode_ms / st_sent as f64).round() as i64 } else { 0 },
@@ -1204,6 +1428,9 @@ fn capture_loop(
             st_heartbeats = 0;
             st_dropped = 0;
             st_capture_ms = 0.0;
+            st_raw_ms = 0.0;
+            st_resize_ms = 0.0;
+            st_diff_ms = 0.0;
             st_encode_ms = 0.0;
             st_dirty = 0;
             st_bytes = 0;
