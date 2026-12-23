@@ -45,6 +45,7 @@ interface RemoteScreenProps {
   fps: number;
   latencyMs: number | null;
   transport: Transport;
+  filesChannel: RTCDataChannel | null;
   socketRef: RefObject<WebSocket | null>;
   sendControl: (message: Record<string, unknown>) => void;
   onDisconnect: () => void;
@@ -121,6 +122,7 @@ export function RemoteScreen({
   fps,
   latencyMs,
   transport,
+  filesChannel,
   socketRef,
   sendControl,
   onDisconnect,
@@ -174,7 +176,7 @@ export function RemoteScreen({
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
 
-  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId);
+  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId, filesChannel);
 
   useEffect(() => {
     if (!window.matchMedia) return;
@@ -284,8 +286,8 @@ export function RemoteScreen({
     }
   }
 
-  // Envia controle/input ao Agent: data channel WebRTC quando o
-  // spike (#23) está aberto, senão WebSocket via servidor.
+  // Envia controle/input ao Agent: data channel WebRTC (#23)
+  // quando aberto, senão WebSocket via servidor.
   function send(message: Record<string, unknown>) {
     if (!remoteSessionId) return;
     sendControl(message);

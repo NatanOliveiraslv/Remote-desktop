@@ -1,8 +1,8 @@
-# WebRTC (#23) — desenho e spike
+# WebRTC (#23) — desenho e consolidação
 
-- **Status:** desenho aprovado pelo Natan em 2026-12-22; spike na branch `spike/webrtc` (a partir da `main` em `dcea562`).
-- **Objetivo:** tirar mídia e input do relay WebSocket e levá-los para uma conexão P2P WebRTC entre o agent e o client, mantendo o servidor Java como dono de contas, PIN/aprovação, ticket e sessão — e o caminho WebSocket atual como fallback automático.
-- **Não-objetivo desta etapa:** trocar o codec (continua tile JPEG), subir TURN, mover arquivos/clipboard para o data channel ou remover o relay. Isso é das etapas seguintes (seção 10).
+- **Status:** desenho aprovado pelo Natan em 2026-12-22; spike validado ao vivo por ele em 2026-12-23 ("ficou bem melhor") e consolidado na branch `spike/webrtc` no mesmo dia, aguardando validação final antes do merge.
+- **Objetivo:** tirar mídia, input e arquivos do relay WebSocket e levá-los para uma conexão P2P WebRTC entre o agent e o client, mantendo o servidor Java como dono de contas, PIN/aprovação, ticket e sessão — e o caminho WebSocket atual como fallback automático.
+- **Não-objetivo desta etapa:** trocar o codec (continua tile JPEG), subir TURN, clipboard no data channel ou remover o relay. Isso é das etapas seguintes (seção 8).
 
 ## 1. Estado atual (ponto de partida)
 
@@ -34,8 +34,8 @@ O relay funciona e é o caminho conhecido: qualquer regressão do WebRTC tem par
                  └───────┬──────┘ └─────┬────────┘
                          │              │
                          └── WebRTC P2P ┘
-                     data channels: tiles · input
-                     (depois: arquivos · clipboard)
+                     data channels: tiles · input · files
+                     (depois: clipboard)
 ```
 
 Regras do desenho:
@@ -43,7 +43,7 @@ Regras do desenho:
 1. **O servidor continua dono da sessão.** Contas, PIN/aprovação, ticket de uso único e o ciclo de vida da sessão não mudam. WebRTC não é um caminho de entrada: ele só existe dentro de uma sessão já autorizada e ativa.
 2. **O servidor só repassa sinalização** (offer/answer/ICE) dessa sessão, amarrada ao `remoteSessionId` e conferindo o remetente: de um lado o client dono da sessão, do outro o agent da sessão. Sinal de sessão inexistente, encerrada, não autorizada ou de remetente errado é descartado.
 3. **Mídia e input vão P2P** pelos data channels. O servidor não vê tiles nem teclas no caminho feliz.
-4. **WebSocket é o fallback automático.** Se o ICE não conectar num timeout curto (no spike: 10s), a sessão segue pelo WebSocket atual, **sem pedir PIN de novo** e sem o usuário fazer nada. O mesmo vale se o data channel cair no meio: tiles/input voltam ao WebSocket (com keyframe forçado na troca de transporte).
+4. **WebSocket é o fallback automático.** Se o ICE não conectar num timeout curto (10s), o client tenta ICE restart e a sessão segue pelo WebSocket atual, **sem pedir PIN de novo** e sem o usuário fazer nada. O mesmo vale se o data channel cair no meio: tiles/input voltam ao WebSocket (com keyframe forçado na troca de transporte) e arquivos reenviam pelo canal que estiver vivo.
 
 ## 3. Sinalização
 
@@ -64,43 +64,56 @@ Validações no servidor antes de repassar:
 - `kind` está na lista permitida (`offer`, `answer`, `ice`);
 - o tamanho da mensagem respeita um limite definido no servidor (SDP/candidato acima do limite é descartado, não repassado).
 
-## 4. Spike — etapa 1 (esta branch)
+## 4. Estado consolidado (esta branch)
 
-O spike roda **atrás de flag dos dois lados**; com as flags desligadas, o comportamento é 100% o atual.
+O WebRTC é o **caminho padrão** da sessão, sem flags. Opt-out só para diagnóstico:
 
-| Lado | Como ligar |
+| Lado | Como desligar |
 |---|---|
-| Agent | Variável de ambiente `ORBITA_WEBRTC_SPIKE=1` |
-| Client | Query `?webrtc=1` ou `localStorage` com `orbita-webrtc-spike=1` |
+| Agent | Variável de ambiente `ORBITA_WEBRTC=0` |
+| Client | Query `?webrtc=0` ou `localStorage` com `orbita-webrtc=0` |
 
-Com as flags ligadas, o client cria um `RTCPeerConnection` e três data channels:
+Com o opt-out num dos lados, o comportamento é 100% o anterior à #23 (WebSocket puro). Sem opt-out, ao aceitar a sessão o client cria um `RTCPeerConnection` e três data channels:
 
-| Canal | Configuração | Uso no spike |
+| Canal | Configuração | Uso |
 |---|---|---|
-| `tiles` | Ordenado/confiável | Tiles JPEG atuais (mesmo formato, header de 16B) quando o canal está aberto; senão, WebSocket. Keyframe forçado na abertura do canal |
+| `tiles` | Ordenado/confiável | Tiles JPEG atuais (mesmo formato, header de 16B) quando o canal está aberto; senão, WebSocket. Keyframe forçado na abertura e na retomada do canal |
 | `input` | Ordenado/confiável | Input em JSON, idêntico ao protocolo atual, quando o canal está aberto; senão, WebSocket |
-| `files` | Confiável | Só abre e loga. A transferência de arquivos **continua no WebSocket** nesta etapa |
+| `files` | Ordenado/confiável | Transferência de arquivos nos dois sentidos, mesmo protocolo do canal WebSocket dedicado (JSON de controle + frames binários com header de 16B), quando aberto; senão, o canal WebSocket dedicado |
+
+Arquivos no canal direto:
+
+- **Mesmas garantias:** consentimento no PC, SHA-256 calculado durante o stream e conferido no fim, progresso, cancelamento e confirmação de salvamento — nada muda para o usuário além da velocidade.
+- **Transporte por transferência:** a resposta (aceite/recusa/chunks/confirmação) volta pelo mesmo transporte do pedido. Pedido novo prefere o canal direto quando aberto.
+- **Chunk de 256 KB em sub-frames de 64 KB** no data channel (teto de tamanho de mensagem do navegador ~256 KB), mesmo header de 16B; o outro lado só concatena os dados.
+- **Queda no meio:** envio do client que estava no canal direto volta a pendente (memória do módulo + IndexedDB, como já era) e reenvia sozinho pelo WebSocket ou pelo canal direto quando ele voltar — inclusive com o seletor de arquivos aberto por muito tempo no celular. O agent limpa a transferência que estava no canal direto ao ele cair, para o reenvio não esbarrar em "outra transferência em andamento".
+- **Backpressure:** fila curta dos dois lados (agent: 16 mensagens; client: `bufferedAmount`), sem acumular o arquivo na memória.
+
+Reconexão:
+
+- **ICE restart** iniciado pelo client (offer com `restart: true`, mesmo peer e mesmos canais no agent) ao peer cair para `disconnected`/`failed`, ao canal de tiles fechar, ao voltar da suspensão e quando o canal não abre no timeout inicial. Até 3 tentativas por episódio de queda; o contador zera quando o P2P volta.
+- **Graça de 90s reaproveitada:** se o WebSocket de sinalização também caiu (suspensão mobile), o restart espera ele voltar; no `CONNECTION_ACCEPTED` da reconexão, peer vivo é mantido, peer caído tenta restart e peer morto é substituído — sem novo PIN em nenhum caso.
+- **Fallback durante a queda:** tiles/input voltam ao WebSocket imediatamente (keyframe forçado); a sessão nunca espera o P2P para continuar.
 
 Detalhes:
 
-- **ICE:** apenas STUN público (`stun:stun.l.google.com:19302`). Sem TURN no spike — rede que exige relay cai no fallback WebSocket, e isso é um resultado válido do teste, não um bug.
-- **Timeout de conexão:** 10s. Se o ICE/data channel não abrir nesse prazo, o `RTCPeerConnection` é descartado e a sessão continua no WebSocket, sem novo PIN.
-- **Troca de transporte:** tile e input escolhem o transporte na hora do envio (data channel aberto → P2P; fechado → WebSocket). Ao abrir o canal `tiles`, o agent força um keyframe para o client não ficar com a tela parcial.
-- **Indicador na UI:** o client mostra o transporte em uso (WS/WebRTC), para o teste ao vivo não depender de adivinhação.
+- **ICE:** apenas STUN público (`stun:stun.l.google.com:19302`). Sem TURN nesta etapa — rede que exige relay cai no fallback WebSocket, e isso é comportamento esperado, não bug. TURN entra na etapa do deploy (seção 8).
+- **Timeout de conexão:** 10s para o canal de tiles abrir; estourado, tenta ICE restart e o WebSocket segue carregando.
+- **Indicador na UI:** o client mostra o transporte em uso (WS/WebRTC) ao lado do FPS.
 
-### Métricas do spike
+### Métricas
 
 | Onde | O que registrar |
 |---|---|
-| Agent | Log `[webrtc]`: estados da conexão ICE/peer, abertura dos canais, frames e bytes enviados pelo data channel |
+| Agent | Log `[webrtc]`: estados da conexão ICE/peer, abertura/fechamento dos canais, frames e bytes pelo canal de tiles a cada 5s |
 | Client | Console `[webrtc]` com os mesmos eventos + `getStats()` a cada 5s: candidate pair selecionado, RTT e bytes |
 
 SDP e candidatos completos **não** vão para log (contêm IPs — seção 6). Loga-se tipo/estado/contagem, não o payload.
 
 ## 5. Escolha da crate
 
-- **`webrtc` (webrtc-rs) fixada em `=0.21.0`**, isolada num módulo próprio do agent-desktop (`webrtc_spike.rs`), para poder trocar a implementação sem espalhar a dependência pelo agent.
-- **`str0m` descartado por ora:** o foco dele é SFU e ele exige loop de rede manual — custo que não se justifica para um spike P2P 1:1. Fica como alternativa se o webrtc-rs virar problema.
+- **`webrtc` (webrtc-rs) fixada em `=0.21.0`**, isolada num módulo próprio do agent-desktop (`webrtc.rs`), para poder trocar a implementação sem espalhar a dependência pelo agent.
+- **`str0m` descartado por ora:** o foco dele é SFU e ele exige loop de rede manual — custo que não se justifica para um P2P 1:1. Fica como alternativa se o webrtc-rs virar problema.
 - A crate é **pré-1.0**: minor pode quebrar API. Por isso o pin é exato (`=0.21.0`) e o `Cargo.lock` vai junto — atualizar é uma decisão consciente, com teste, não um efeito colateral de `cargo update`.
 
 ## 6. Segurança e privacidade
@@ -115,48 +128,49 @@ SDP e candidatos completos **não** vão para log (contêm IPs — seção 6). L
 
 | Risco | Impacto | Mitigação / onde é tratado |
 |---|---|---|
-| NAT simétrico sem TURN | ICE não conecta em algumas redes | Fallback WebSocket no spike; TURN próprio na etapa 3 |
-| UDP bloqueado (rede corporativa, firewall) | Idem: sem P2P | Fallback WebSocket; TURN sobre TLS/443 como opção na etapa 3 |
-| Crate pré-1.0 (`webrtc` 0.21) | Minor pode quebrar API | Pin exato `=0.21.0` + `Cargo.lock`; módulo isolado `webrtc_spike.rs` |
-| SCTP ordenado/confiável | Perda de pacote gera head-of-line blocking: tiles novos esperam retransmissão de tile velho | Avaliar `maxRetransmits`/`maxPacketLifeTime` no canal `tiles` com keyframe de recuperação (pós-spike, com dados de perda real) |
+| NAT simétrico sem TURN | ICE não conecta em algumas redes | Fallback WebSocket; TURN próprio na etapa do deploy |
+| UDP bloqueado (rede corporativa, firewall) | Idem: sem P2P | Fallback WebSocket; TURN sobre TLS/443 como opção na etapa do deploy |
+| Crate pré-1.0 (`webrtc` 0.21) | Minor pode quebrar API | Pin exato `=0.21.0` + `Cargo.lock`; módulo isolado `webrtc.rs` |
+| SCTP ordenado/confiável | Perda de pacote gera head-of-line blocking: tiles novos esperam retransmissão de tile velho | Avaliar `maxRetransmits`/`maxPacketLifeTime` no canal `tiles` com keyframe de recuperação, com dados de perda real |
 | Relógios diferentes entre máquinas | Latência medida por timestamp agent→client sai errada | Não subtrair relógios de máquinas distintas; usar RTT do `getStats()` e percepção no teste comparativo |
 | Notebook fraco (agent) | Encode JPEG + SCTP competem por CPU | Medir no teste comparativo; H.264 por hardware na etapa 2 alivia o encode |
-| mDNS/host candidates em LAN | Navegador pode mascarar IP local via mDNS; agent precisa resolver para conectar na mesma rede | Verificar no spike em LAN; se falhar, cai no fallback e vira item da etapa 3 |
-| Navegador mobile suspendendo | Aba suspensa derruba ICE/data channel | Graça de 90s já existe; ICE restart na reconexão na etapa 3; no spike, volta ao WebSocket |
+| mDNS/host candidates em LAN | Navegador pode mascarar IP local via mDNS; agent precisa resolver para conectar na mesma rede | Validado em LAN no spike; se falhar numa rede, cai no fallback |
+| Navegador mobile suspendendo | Aba suspensa derruba ICE/data channel | Graça de 90s + ICE restart na volta; enquanto isso, WebSocket carrega a sessão |
 
 ## 8. Etapas seguintes
 
 | Etapa | Escopo |
 |---|---|
-| **1 — Spike (esta branch)** | Data channels `tiles`/`input` com JPEG atual, STUN público, fallback WebSocket, métricas. Atrás de flag |
-| **2 — H.264** | Trocar tile JPEG por vídeo H.264. Software só como medição; o definitivo é encode por hardware via Media Foundation + captura DXGI da #34, com sondagem de encoder e fallback quando não houver hardware |
-| **3 — TURN e reconexão** | TURN próprio (coturn) com credenciais temporárias emitidas pelo servidor — nunca credencial fixa no client. ICE restart na reconexão mobile reaproveitando a graça de 90s. Arquivos e clipboard no data channel, mantendo consentimento + SHA-256 |
-| **4 — Remoção do relay** | Tirar o relay de mídia do servidor (WebSocket fica para controle/sinalização) e modos de stream por intenção (ex.: uso normal vs. modo game #34) |
+| **1 — Spike (validado)** | Data channels `tiles`/`input` com JPEG atual, STUN público, fallback WebSocket, métricas. Atrás de flag |
+| **2 — Consolidação (esta branch)** | WebRTC padrão sem flags (opt-out de diagnóstico), arquivos no canal `files`, ICE restart com a graça de 90s, limpeza dos nomes de spike |
+| **3 — H.264** | Trocar tile JPEG por vídeo H.264. Software só como medição; o definitivo é encode por hardware via Media Foundation + captura DXGI da #34, com sondagem de encoder e fallback quando não houver hardware |
+| **4 — TURN no deploy** | TURN próprio (coturn) com credenciais temporárias emitidas pelo servidor — nunca credencial fixa no client. Clipboard no data channel |
+| **5 — Remoção do relay** | Tirar o relay de mídia do servidor (WebSocket fica para controle/sinalização) e modos de stream por intenção (ex.: uso normal vs. modo game #34) |
 
-A ordem importa: H.264 por hardware depende da captura DXGI da #34, e remover o relay só faz sentido depois que TURN + ICE restart cobrirem as redes onde o P2P puro falha.
+A ordem importa: H.264 por hardware depende da captura DXGI da #34, e remover o relay só faz sentido depois que o TURN cobrir as redes onde o P2P puro falha.
 
 ## 9. Critérios de aceite
 
-### Spike (etapa 1)
+### Consolidação (esta branch)
 
-- [ ] Com as flags desligadas, nada muda: sessão, tiles, input, arquivos e reconexão idênticos ao atual.
-- [ ] Com as flags ligadas e rede favorável, o data channel abre, o indicador mostra WebRTC e tiles/input passam pelo P2P (confirmado nos logs `[webrtc]` dos dois lados).
-- [ ] Keyframe forçado na abertura do canal: a tela aparece completa sem esperar diff.
-- [ ] ICE falhando (ex.: UDP bloqueado), em até 10s a sessão segue no WebSocket, sem pedir PIN de novo e sem travar a tela.
-- [ ] Arquivos continuam transferindo pelo WebSocket com consentimento + SHA-256, com o spike ligado.
+- [ ] Sem nenhuma flag, conectar normalmente: indicador vira WebRTC e tiles/input passam pelo P2P (logs `[webrtc]` dos dois lados).
+- [ ] Arquivo do celular para o PC e do PC para o celular pelo canal direto, com consentimento, progresso e SHA-256 conferido.
+- [ ] Seletor de arquivos aberto por muito tempo no celular: ao escolher, o arquivo envia sozinho (canal direto ou fallback), sem selecionar de novo.
+- [ ] Queda/reconexão (suspensão, troca de rede, Wi-Fi desligado e religado): sessão não cai, sem novo PIN; P2P retoma via ICE restart ou o WebSocket carrega.
+- [ ] ICE falhando (ex.: opt-out no agent, `ORBITA_WEBRTC=0`): sessão segue no WebSocket, sem pedir PIN de novo e sem travar a tela.
+- [ ] Opt-out no client (`?webrtc=0`): idem, WebSocket puro.
 - [ ] Sinalização de sessão não autorizada/encerrada ou de remetente errado é descartada pelo servidor.
 - [ ] Nenhum log (agent, client, servidor) contém SDP ou candidatos completos.
-- [ ] Teste comparativo da seção 10 executado e registrado.
 
 ### Etapas seguintes (resumo)
 
-- **Etapa 2:** H.264 por hardware quando disponível (sondagem com fallback), FPS/latência iguais ou melhores que o tile JPEG no mesmo cenário, CPU do agent menor que no encode JPEG.
-- **Etapa 3:** sessão conecta via TURN em rede com NAT simétrico/UDP bloqueado; credencial TURN é temporária e emitida pelo servidor; reconexão mobile com ICE restart dentro da graça de 90s sem novo PIN; arquivos/clipboard no data channel com consentimento + SHA-256 mantidos.
-- **Etapa 4:** relay de mídia removido sem regressão nas redes testadas; WebSocket restrito a controle/sinalização.
+- **H.264:** encode por hardware quando disponível (sondagem com fallback), FPS/latência iguais ou melhores que o tile JPEG no mesmo cenário, CPU do agent menor que no encode JPEG.
+- **TURN:** sessão conecta via TURN em rede com NAT simétrico/UDP bloqueado; credencial TURN é temporária e emitida pelo servidor; clipboard no data channel.
+- **Remoção do relay:** relay de mídia removido sem regressão nas redes testadas; WebSocket restrito a controle/sinalização.
 
-## 10. Plano de teste comparativo WS × WebRTC
+## 10. Plano de teste comparativo WS × WebRTC (spike, já executado)
 
-Mesmo cenário, mesmo preset, mesma rede, duas rodadas: uma só WebSocket (flags desligadas) e uma com o spike ligado. Coletar nas duas: log `[fps]` do agent, log `[webrtc]` do agent, console `[webrtc]` + `getStats()` do client.
+Mesmo cenário, mesmo preset, mesma rede, duas rodadas: uma só WebSocket (opt-out) e uma com WebRTC. Executado no spike e validado ao vivo pelo Natan em 2026-12-23; mantido aqui como referência para regressões. Coletar nas duas: log `[fps]` do agent, log `[webrtc]` do agent, console `[webrtc]` + `getStats()` do client.
 
 | Cenário | O que fazer | O que observar |
 |---|---|---|
@@ -164,28 +178,28 @@ Mesmo cenário, mesmo preset, mesma rede, duas rodadas: uma só WebSocket (flags
 | Digitar/rolar | Digitar texto e rolar uma página longa | Latência percebida do input, fluidez da rolagem, RTT do `getStats()`, frames/bytes no `[webrtc]` |
 | Vídeo | Reproduzir um vídeo em tela cheia por ~1 min | FPS sustentado, bytes/s, CPU do agent, travamentos por head-of-line blocking |
 
-Registrar junto: tipo do candidate pair selecionado (host/srflx — relay não existe no spike), preset usado e rede (LAN ou internet). Latência não se mede subtraindo relógio do agent do relógio do client (seção 7): vale o RTT do `getStats()` e a percepção lado a lado.
+Registrar junto: tipo do candidate pair selecionado (host/srflx — relay ainda não existe), preset usado e rede (LAN ou internet). Latência não se mede subtraindo relógio do agent do relógio do client (seção 7): vale o RTT do `getStats()` e a percepção lado a lado.
 
 ## 11. Rollback
 
-Desligar as flags (`ORBITA_WEBRTC_SPIKE` no agent; `?webrtc=1`/`localStorage` no client) volta **100% ao caminho atual**: nenhum tile, input ou arquivo depende do WebRTC nesta etapa, e a sinalização extra simplesmente não é gerada. Não há migração de dados nem mudança de protocolo no caminho WebSocket para desfazer.
+Opt-out num dos lados (`ORBITA_WEBRTC=0` no agent; `?webrtc=0`/`localStorage` no client) volta **100% ao caminho WebSocket**: nenhum tile, input ou arquivo depende do WebRTC para funcionar, e a sinalização extra simplesmente não é gerada ou é ignorada. Não há migração de dados nem mudança de protocolo no caminho WebSocket para desfazer.
 
-## 12. O que o spike prova — e o que não prova
+## 12. O que está provado — e o que não está
 
-**Prova:**
+**Provado (spike validado ao vivo em 2026-12-23):**
 
-- que agent (webrtc-rs) e client (navegador) fecham P2P com data channels nas redes testadas, e com qual candidate pair;
-- que tiles JPEG e input atuais funcionam sobre data channel sem mudar o formato;
-- o ganho (ou não) de latência/FPS contra o relay, no mesmo cenário;
-- que o fallback para WebSocket é automático e invisível para o usuário.
+- agent (webrtc-rs) e client (navegador) fecham P2P com data channels nas redes testadas;
+- tiles JPEG e input atuais funcionam sobre data channel sem mudar o formato;
+- ganho de fluidez contra o relay no uso real do Natan, com encode SIMD das tiles;
+- fallback para WebSocket automático e invisível para o usuário.
 
-**Não prova:**
+**Não provado (validação da consolidação e etapas seguintes):**
 
-- comportamento em NAT simétrico/UDP bloqueado (sem TURN, essas redes caem no fallback — cobertura é da etapa 3);
-- desempenho de H.264 ou de captura DXGI (etapa 2/#34);
-- arquivos/clipboard no data channel (etapa 3);
-- estabilidade de longa duração, reconexão mobile com ICE restart, nem escala no servidor (o relay continua existindo);
-- que SCTP ordenado/confiável é a configuração final do canal `tiles` — isso se decide com dados de perda do teste comparativo.
+- arquivos no canal direto e ICE restart na suspensão mobile (esta branch, aguardando validação);
+- comportamento em NAT simétrico/UDP bloqueado (sem TURN, essas redes caem no fallback — cobertura é da etapa do deploy);
+- desempenho de H.264 ou de captura DXGI (etapa 3/#34);
+- estabilidade de longa duração e escala no servidor (o relay continua existindo);
+- que SCTP ordenado/confiável é a configuração final do canal `tiles` — isso se decide com dados de perda real.
 
 ## 13. Referências
 

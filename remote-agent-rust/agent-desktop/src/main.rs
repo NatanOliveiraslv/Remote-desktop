@@ -13,14 +13,14 @@ use agent_core::consent::{decide, ConsentDecision};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
 use agent_core::files::{
-    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher, FileMessage,
-    IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
+    chunk_frame, file_message_json, is_valid_file_name, parse_file_message, split_chunk_frame,
+    FileHasher, FileMessage, IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
 };
 use agent_core::protocol::{AgentMessage, ServerMessage};
 use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
-mod webrtc_spike;
+mod webrtc;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -56,8 +56,9 @@ struct AppState {
     active_session: Option<String>,
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    // Spike WebRTC (#23): só existe com ORBITA_WEBRTC_SPIKE=1.
-    webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
+    // WebRTC (#23): caminho padrão da sessão; só fica de fora com o
+    // opt-out de diagnóstico ORBITA_WEBRTC=0.
+    webrtc: Option<std::sync::Arc<webrtc::WebRtcSession>>,
     connected: bool,
     connected_since: Option<u64>,
     last_connection_error: Option<String>,
@@ -66,8 +67,22 @@ struct AppState {
     file_task: Option<tauri::async_runtime::JoinHandle<()>>,
     file_commands: Option<mpsc::Sender<FileCommand>>,
     pending_file: Option<PendingFile>,
-    incoming_file: Option<(String, IncomingFileWriter)>, // (transfer_id, writer)
+    incoming_file: Option<(String, IncomingFileWriter, FileTransport)>, // (transfer_id, writer, transporte)
     outgoing_file: Option<OutgoingFile>,
+    // Último progresso de arquivo emitido pro overlay (throttle:
+    // sub-frame de 64 KB no canal direto não vira evento a cada um).
+    last_file_progress_emit: Option<std::time::Instant>,
+}
+
+/// Transporte de uma transferência de arquivo: canal direto
+/// WebRTC quando aberto, senão o canal WebSocket dedicado. A
+/// resposta (aceite/recusa/chunks/confirmação) volta pelo mesmo
+/// transporte do pedido.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FileTransport {
+    #[default]
+    WebSocket,
+    WebRtc,
 }
 
 #[derive(Clone, Serialize)]
@@ -76,6 +91,8 @@ struct PendingFile {
     file_name: String,
     file_size: u64,
     sha256: String,
+    #[serde(skip)]
+    transport: FileTransport,
 }
 
 struct OutgoingFile {
@@ -84,6 +101,7 @@ struct OutgoingFile {
     file_name: String,
     file_size: u64,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    transport: FileTransport,
 }
 
 type SharedState = Mutex<AppState>;
@@ -711,11 +729,11 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
             remote_session_id,
             signal,
         } => {
-            // Sinalização do spike WebRTC (#23). Só da sessão ativa e
-            // só com a flag ligada; sem flag, ignorada (o client cai
-            // no fallback WebSocket por timeout).
-            if webrtc_spike::enabled() {
-                let spike = {
+            // Sinalização WebRTC (#23). Só da sessão ativa; com o
+            // opt-out ORBITA_WEBRTC=0 é ignorada e o client cai no
+            // fallback WebSocket por timeout.
+            if webrtc::enabled() {
+                let session = {
                     let state = app.state::<SharedState>();
                     let guard = state.lock().unwrap();
                     if guard.active_session.as_deref() == Some(remote_session_id.as_str()) {
@@ -724,8 +742,8 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                         None
                     }
                 };
-                if let Some(spike) = spike {
-                    spike.handle_signal(signal);
+                if let Some(session) = session {
+                    session.handle_signal(signal);
                 }
             }
         }
@@ -739,7 +757,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
 }
 
 /// Input/controle do client, venha pelo WebSocket ou pelo data
-/// channel `input` do spike WebRTC: mesmo tratamento.
+/// channel `input` do WebRTC: mesmo tratamento.
 fn handle_input_message(app: &AppHandle, message: ServerMessage) {
     match message {
         ServerMessage::RequestKeyframe => {
@@ -783,19 +801,43 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     if let Some(commands) = commands {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        // Spike WebRTC (#23): armado na sessão aceita, aguardando a
-        // offer do client. Sem a flag, nada muda no caminho atual.
-        let webrtc = if webrtc_spike::enabled() {
+        // WebRTC (#23): armado na sessão aceita, aguardando a offer
+        // do client. Tiles/input/arquivos tentam o canal direto e
+        // caem pro WebSocket automaticamente se ele não abrir.
+        // ORBITA_WEBRTC=0 desliga (diagnóstico).
+        let webrtc = if webrtc::enabled() {
             let app_handle = app.clone();
-            let spike = webrtc_spike::WebRtcSpike::start(
+            let app_handle_files = app.clone();
+            let session = webrtc::WebRtcSession::start(
                 session_id.clone(),
                 commands.clone(),
                 std::sync::Arc::new(move |message| {
                     handle_input_message(&app_handle, message)
                 }),
+                std::sync::Arc::new(move |event| match event {
+                    webrtc::FileChannelEvent::Text(text) => {
+                        if let Some(parsed) = parse_file_message(&text) {
+                            handle_file_event(
+                                &app_handle_files,
+                                FileEvent::Message(parsed),
+                                FileTransport::WebRtc,
+                            );
+                        }
+                    }
+                    webrtc::FileChannelEvent::Binary(frame) => {
+                        handle_file_event(
+                            &app_handle_files,
+                            FileEvent::Binary(frame),
+                            FileTransport::WebRtc,
+                        );
+                    }
+                    webrtc::FileChannelEvent::Closed => {
+                        handle_webrtc_files_closed(&app_handle_files);
+                    }
+                }),
                 force_keyframe.clone(),
             );
-            Some(spike)
+            Some(session)
         } else {
             None
         };
@@ -936,8 +978,8 @@ fn end_session(app: &AppHandle) {
     if let Some(stop) = guard.capture_stop.take() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    if let Some(spike) = guard.webrtc.take() {
-        spike.shutdown();
+    if let Some(session) = guard.webrtc.take() {
+        session.shutdown();
     }
     guard.force_keyframe = None;
 }
@@ -1202,19 +1244,19 @@ fn downscale_nearest(
     }
 }
 
-/// Roteia um frame de tiles: data channel WebRTC quando o spike
-/// está aberto, WebSocket (caminho atual/fallback) nos demais casos.
+/// Roteia um frame de tiles: data channel WebRTC quando aberto,
+/// WebSocket (fallback) nos demais casos.
 /// `Err(true)` = canal de comandos fechado (encerrar a captura);
 /// `Err(false)` = descartado por backpressure (não confirmar hashes).
 #[cfg(windows)]
 fn route_frame(
     commands: &mpsc::Sender<AgentCommand>,
-    webrtc: &Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
+    webrtc: &Option<std::sync::Arc<webrtc::WebRtcSession>>,
     payload: Vec<u8>,
 ) -> Result<(), bool> {
-    if let Some(spike) = webrtc {
-        if spike.tiles_open() {
-            return if spike.try_send_frame(payload) {
+    if let Some(session) = webrtc {
+        if session.tiles_open() {
+            return if session.try_send_frame(payload) {
                 Ok(())
             } else {
                 Err(false)
@@ -1236,7 +1278,7 @@ fn capture_loop(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quality: QualityPreset,
-    webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
+    webrtc: Option<std::sync::Arc<webrtc::WebRtcSession>>,
 ) {
     use std::io::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
@@ -1612,7 +1654,7 @@ fn capture_loop(
     _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _quality: QualityPreset,
-    _webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
+    _webrtc: Option<std::sync::Arc<webrtc::WebRtcSession>>,
 ) {
 }
 
@@ -1750,8 +1792,38 @@ fn send_file_command_blocking(app: &AppHandle, command: FileCommand) {
     }
 }
 
-fn send_file_json(app: &AppHandle, fields: &[(&str, serde_json::Value)]) {
-    send_file_command(app, FileCommand::Text(file_message_json(fields)));
+fn webrtc_handle(app: &AppHandle) -> Option<std::sync::Arc<webrtc::WebRtcSession>> {
+    let state = app.try_state::<SharedState>()?;
+    let guard = state.lock().unwrap();
+    guard.webrtc.clone()
+}
+
+/// Transporte preferido para um pedido novo de arquivo: canal
+/// direto quando aberto, senão o WebSocket dedicado.
+fn preferred_file_transport(app: &AppHandle) -> FileTransport {
+    match webrtc_handle(app) {
+        Some(session) if session.files_open() => FileTransport::WebRtc,
+        _ => FileTransport::WebSocket,
+    }
+}
+
+/// Envia controle de arquivo pelo transporte da transferência. Se o
+/// canal direto caiu entre a decisão e o envio, cai pro WebSocket:
+/// o outro lado continua ouvindo lá e a transferência não some.
+fn send_file_json_via(
+    app: &AppHandle,
+    transport: FileTransport,
+    fields: &[(&str, serde_json::Value)],
+) {
+    let text = file_message_json(fields);
+    if transport == FileTransport::WebRtc {
+        if let Some(session) = webrtc_handle(app) {
+            if session.send_file_text(text.clone()) {
+                return;
+            }
+        }
+    }
+    send_file_command(app, FileCommand::Text(text));
 }
 
 /// Progresso na barra de sessão (layout 7b/7c): emite o evento e
@@ -1823,7 +1895,7 @@ fn start_file_channel(app: &AppHandle, session_id: &str) {
     let task = tauri::async_runtime::spawn(async move {
         let forward = tauri::async_runtime::spawn(async move {
             while let Some(event) = events_rx.recv().await {
-                handle_file_event(&app_handle, event);
+                handle_file_event(&app_handle, event, FileTransport::WebSocket);
             }
         });
         run_file_connection(credentials, session_id, events_tx, commands_rx).await;
@@ -1846,7 +1918,7 @@ fn stop_file_channel(app: &AppHandle) {
         guard.pending_file = None;
         (guard.incoming_file.take(), guard.outgoing_file.take())
     };
-    if let Some((_, writer)) = incoming {
+    if let Some((_, writer, _)) = incoming {
         writer.cleanup_failed();
     }
     if let Some(outgoing) = outgoing {
@@ -1856,9 +1928,10 @@ fn stop_file_channel(app: &AppHandle) {
     }
 }
 
-fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str) {
-    send_file_json(
+fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str, transport: FileTransport) {
+    send_file_json_via(
         app,
+        transport,
         &[
             ("type", serde_json::json!("FILE_TRANSFER_REJECT")),
             ("transferId", serde_json::json!(transfer_id)),
@@ -1867,7 +1940,7 @@ fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str) {
     );
 }
 
-fn handle_file_event(app: &AppHandle, event: FileEvent) {
+fn handle_file_event(app: &AppHandle, event: FileEvent, transport: FileTransport) {
     match event {
         FileEvent::Message(FileMessage::ChannelReady) => {
             eprintln!("[agent] canal de arquivos pronto");
@@ -1879,15 +1952,50 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
             sha256,
         }) => {
             if !is_valid_file_name(&file_name) || file_size == 0 {
-                reject_file(app, &transfer_id, "Invalid file metadata");
+                reject_file(app, &transfer_id, "Invalid file metadata", transport);
                 return;
             }
             let timeout = {
                 let state = app.state::<SharedState>();
                 let mut guard = state.lock().unwrap();
+                // Reenvio após queda do canal direto pode chegar
+                // antes da limpeza do Closed: transferência antiga
+                // no WebRTC com o canal já fechado não bloqueia o
+                // pedido novo (senão o pendente do client morreria
+                // com "outra transferência em andamento").
+                let webrtc_files_open = guard
+                    .webrtc
+                    .as_ref()
+                    .map(|session| session.files_open())
+                    .unwrap_or(false);
+                if !webrtc_files_open {
+                    if guard
+                        .pending_file
+                        .as_ref()
+                        .map(|p| p.transport == FileTransport::WebRtc)
+                        .unwrap_or(false)
+                    {
+                        guard.pending_file = None;
+                    }
+                    if guard
+                        .incoming_file
+                        .as_ref()
+                        .map(|(_, _, t)| *t == FileTransport::WebRtc)
+                        .unwrap_or(false)
+                    {
+                        if let Some((_, writer, _)) = guard.incoming_file.take() {
+                            writer.cleanup_failed();
+                        }
+                    }
+                }
                 if guard.pending_file.is_some() || guard.incoming_file.is_some() {
                     drop(guard);
-                    reject_file(app, &transfer_id, "Outra transferência em andamento");
+                    reject_file(
+                        app,
+                        &transfer_id,
+                        "Outra transferência em andamento",
+                        transport,
+                    );
                     return;
                 }
                 guard.pending_file = Some(PendingFile {
@@ -1895,6 +2003,7 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                     file_name,
                     file_size,
                     sha256,
+                    transport,
                 });
                 guard.settings.consent_timeout_seconds
             };
@@ -1923,7 +2032,7 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                 };
                 if expired {
                     close_window(&app_handle, "file-consent");
-                    reject_file(&app_handle, &transfer_id, "Tempo esgotado");
+                    reject_file(&app_handle, &transfer_id, "Tempo esgotado", transport);
                 }
             });
         }
@@ -1941,10 +2050,11 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                             o.file_name.clone(),
                             o.file_size,
                             o.cancelled.clone(),
+                            o.transport,
                         )
                     })
             };
-            if let Some((path, file_name, file_size, cancelled)) = outgoing {
+            if let Some((path, file_name, file_size, cancelled, outgoing_transport)) = outgoing {
                 let app_handle = app.clone();
                 std::thread::spawn(move || {
                     stream_outgoing_file(
@@ -1954,6 +2064,7 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                         &file_name,
                         file_size,
                         &cancelled,
+                        outgoing_transport,
                     );
                 });
             }
@@ -2013,7 +2124,7 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
     let progress = {
         let state = app.state::<SharedState>();
         let mut guard = state.lock().unwrap();
-        let Some((active_id, writer)) = guard.incoming_file.as_mut() else {
+        let Some((active_id, writer, _)) = guard.incoming_file.as_mut() else {
             return;
         };
         if *active_id != transfer_id {
@@ -2026,7 +2137,7 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
                 writer.expected_size,
             )),
             Err(error) => {
-                let (_, writer) = guard.incoming_file.take().unwrap();
+                let (_, writer, incoming_transport) = guard.incoming_file.take().unwrap();
                 let file_name = writer.file_name.clone();
                 let total = writer.expected_size;
                 writer.cleanup_failed();
@@ -2042,8 +2153,9 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
                     Some("Erro ao gravar o arquivo"),
                 );
                 eprintln!("[agent] erro gravando chunk: {error}");
-                send_file_json(
+                send_file_json_via(
                     app,
+                    incoming_transport,
                     &[
                         ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
                         ("transferId", serde_json::json!(transfer_id)),
@@ -2054,7 +2166,23 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
         }
     };
     if let Some((file_name, received, total)) = progress {
-        emit_progress(app, &file_name, true, received, total, false, false, None);
+        let should_emit = {
+            let state = app.state::<SharedState>();
+            let mut guard = state.lock().unwrap();
+            let due = guard
+                .last_file_progress_emit
+                .map(|at| at.elapsed() >= std::time::Duration::from_millis(200))
+                .unwrap_or(true);
+            if due || received >= total {
+                guard.last_file_progress_emit = Some(std::time::Instant::now());
+                true
+            } else {
+                false
+            }
+        };
+        if should_emit {
+            emit_progress(app, &file_name, true, received, total, false, false, None);
+        }
     }
 }
 
@@ -2063,14 +2191,14 @@ fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) 
         let state = app.state::<SharedState>();
         let mut guard = state.lock().unwrap();
         match guard.incoming_file.take() {
-            Some((id, writer)) if id == transfer_id => Some(writer),
+            Some((id, writer, transport)) if id == transfer_id => Some((writer, transport)),
             other => {
                 guard.incoming_file = other;
                 None
             }
         }
     };
-    let Some(writer) = incoming else {
+    let Some((writer, transport)) = incoming else {
         return;
     };
     let file_name = writer.file_name.clone();
@@ -2084,8 +2212,9 @@ fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) 
         Ok(saved) => {
             eprintln!("[agent] arquivo salvo: {}", saved.display());
             emit_progress(app, &file_name, true, total, total, true, true, None);
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_RECEIVED")),
                     ("remoteSessionId", serde_json::json!(session_id)),
@@ -2105,8 +2234,9 @@ fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) 
                 false,
                 Some("Falha na verificação"),
             );
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_FAILED")),
                     ("remoteSessionId", serde_json::json!(session_id)),
@@ -2127,7 +2257,7 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
         };
         let mut guard = state.lock().unwrap();
         let incoming = match guard.incoming_file.take() {
-            Some((id, writer)) if id == transfer_id => Some(writer),
+            Some((id, writer, transport)) if id == transfer_id => Some((writer, transport)),
             other => {
                 guard.incoming_file = other;
                 None
@@ -2142,7 +2272,9 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
         };
         (incoming, outgoing)
     };
-    if let Some(writer) = incoming {
+    let mut notify_transport = preferred_file_transport(app);
+    if let Some((writer, transport)) = incoming {
+        notify_transport = transport;
         let file_name = writer.file_name.clone();
         let total = writer.expected_size;
         writer.cleanup_failed();
@@ -2158,6 +2290,7 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
         );
     }
     if let Some(outgoing) = outgoing {
+        notify_transport = outgoing.transport;
         outgoing
             .cancelled
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2173,12 +2306,81 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
         );
     }
     if notify_peer {
-        send_file_json(
+        send_file_json_via(
             app,
+            notify_transport,
             &[
                 ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
                 ("transferId", serde_json::json!(transfer_id)),
             ],
+        );
+    }
+}
+
+/// Canal direto de arquivos caiu (peer falhou/fechou ou foi
+/// substituído): limpa só o que estava nele. O client mantém o
+/// arquivo pendente e reenvia pelo WebSocket (ou pelo canal direto
+/// quando ele voltar), sem esbarrar em transferência fantasma.
+fn handle_webrtc_files_closed(app: &AppHandle) {
+    let (pending, incoming, outgoing) = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let mut guard = state.lock().unwrap();
+        let pending = match guard.pending_file.take() {
+            Some(p) if p.transport == FileTransport::WebRtc => Some(p),
+            other => {
+                guard.pending_file = other;
+                None
+            }
+        };
+        let incoming = match guard.incoming_file.take() {
+            Some((id, writer, FileTransport::WebRtc)) => Some((id, writer)),
+            other => {
+                guard.incoming_file = other;
+                None
+            }
+        };
+        let outgoing = match guard.outgoing_file.take() {
+            Some(o) if o.transport == FileTransport::WebRtc => Some(o),
+            other => {
+                guard.outgoing_file = other;
+                None
+            }
+        };
+        (pending, incoming, outgoing)
+    };
+    if pending.is_some() {
+        close_window(app, "file-consent");
+    }
+    if let Some((_, writer)) = incoming {
+        let file_name = writer.file_name.clone();
+        let total = writer.expected_size;
+        writer.cleanup_failed();
+        emit_progress(
+            app,
+            &file_name,
+            true,
+            0,
+            total,
+            true,
+            false,
+            Some("Conexão interrompida"),
+        );
+    }
+    if let Some(outgoing) = outgoing {
+        outgoing
+            .cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        emit_progress(
+            app,
+            &outgoing.file_name,
+            false,
+            0,
+            outgoing.file_size,
+            true,
+            false,
+            Some("Conexão interrompida"),
         );
     }
 }
@@ -2190,6 +2392,7 @@ fn stream_outgoing_file(
     file_name: &str,
     file_size: u64,
     cancelled: &std::sync::atomic::AtomicBool,
+    transport: FileTransport,
 ) {
     use std::io::Read;
     let id_bytes = parse_uuid_bytes(transfer_id).unwrap_or([0u8; 16]);
@@ -2207,10 +2410,28 @@ fn stream_outgoing_file(
                 break;
             }
             hasher.update(&buffer[..read]);
-            send_file_command_blocking(
-                app,
-                FileCommand::Binary(chunk_frame(&id_bytes, &buffer[..read])),
-            );
+            if transport == FileTransport::WebRtc {
+                // Data channel tem teto de tamanho de mensagem
+                // (navegador ~256 KB): o chunk de 256 KB vai em
+                // sub-frames de 64 KB com o mesmo header; o outro
+                // lado só concatena os dados, hash inalterado.
+                let session = webrtc_handle(app).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "canal direto caiu")
+                })?;
+                for sub in buffer[..read].chunks(64 * 1024) {
+                    if !session.send_file_binary_blocking(chunk_frame(&id_bytes, sub)) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "canal direto caiu",
+                        ));
+                    }
+                }
+            } else {
+                send_file_command_blocking(
+                    app,
+                    FileCommand::Binary(chunk_frame(&id_bytes, &buffer[..read])),
+                );
+            }
             sent += read as u64;
             emit_progress(app, file_name, false, sent, file_size, false, false, None);
             std::thread::sleep(std::time::Duration::from_millis(CHUNK_PACE_MS));
@@ -2235,8 +2456,9 @@ fn stream_outgoing_file(
     }
     match result {
         Ok(()) => {
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_COMPLETE")),
                     ("transferId", serde_json::json!(transfer_id)),
@@ -2257,8 +2479,9 @@ fn stream_outgoing_file(
                 false,
                 Some("Erro ao enviar"),
             );
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
                     ("transferId", serde_json::json!(transfer_id)),
@@ -2324,7 +2547,7 @@ async fn file_consent_response(
         return Ok(());
     };
     if !accept {
-        reject_file(&app, &pending.transfer_id, "User declined file transfer");
+        reject_file(&app, &pending.transfer_id, "User declined file transfer", pending.transport);
         return Ok(());
     }
     match IncomingFileWriter::new(
@@ -2337,10 +2560,11 @@ async fn file_consent_response(
         Ok(writer) => {
             {
                 let mut guard = state.lock().unwrap();
-                guard.incoming_file = Some((pending.transfer_id.clone(), writer));
+                guard.incoming_file = Some((pending.transfer_id.clone(), writer, pending.transport));
             }
-            send_file_json(
+            send_file_json_via(
                 &app,
+                pending.transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_ACCEPT")),
                     ("transferId", serde_json::json!(pending.transfer_id)),
@@ -2359,7 +2583,7 @@ async fn file_consent_response(
         }
         Err(error) => {
             eprintln!("[agent] não foi possível preparar o destino: {error}");
-            reject_file(&app, &pending.transfer_id, "Failed to create local file");
+            reject_file(&app, &pending.transfer_id, "Failed to create local file", pending.transport);
         }
     }
     Ok(())
@@ -2402,6 +2626,7 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
         return Ok(());
     }
     let transfer_id = uuid_string(&random_uuid_bytes());
+    let transport = preferred_file_transport(&app);
     {
         let mut guard = state.lock().unwrap();
         guard.outgoing_file = Some(OutgoingFile {
@@ -2410,10 +2635,12 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
             file_name: file_name.clone(),
             file_size,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            transport,
         });
     }
-    send_file_json(
+    send_file_json_via(
         &app,
+        transport,
         &[
             ("type", serde_json::json!("FILE_TRANSFER_REQUEST")),
             ("remoteSessionId", serde_json::json!(session_id)),
@@ -2434,7 +2661,7 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, SharedState>) -> Resul
         guard
             .incoming_file
             .as_ref()
-            .map(|(id, _)| id.clone())
+            .map(|(id, _, _)| id.clone())
             .or_else(|| guard.outgoing_file.as_ref().map(|o| o.transfer_id.clone()))
     };
     if let Some(transfer_id) = transfer_id {

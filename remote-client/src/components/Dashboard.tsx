@@ -268,6 +268,7 @@ export function Dashboard() {
           fps={session.fps}
           latencyMs={session.latencyMs}
           transport={session.transport}
+          filesChannel={session.filesChannel}
           socketRef={session.socketRef}
           sendControl={session.sendControl}
           onDisconnect={session.disconnect}

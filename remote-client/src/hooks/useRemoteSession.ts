@@ -20,21 +20,26 @@ const KEEPALIVE_MS = 20_000;
 // Reconexão automática após queda inesperada: o servidor segura a
 // sessão por um período de graça aguardando o RECONNECT.
 const RECONNECT_WINDOW_MS = 90_000;
-// Spike WebRTC (#23): atrás de flag (?webrtc=1 ou localStorage
-// orbita-webrtc-spike=1) e com ORBITA_WEBRTC_SPIKE=1 no agent.
-// Tiles/input vão P2P por data channel quando ele abre; até lá — e
-// se o ICE falhar — o WebSocket atual carrega tudo (fallback).
+// WebRTC (#23): caminho padrão da sessão. Tiles/input/arquivos vão
+// P2P por data channel quando ele abre; até lá — e se o ICE falhar
+// ou cair — o WebSocket carrega tudo (fallback automático, sem
+// pedir PIN de novo). Opt-out de diagnóstico: ?webrtc=0 na URL ou
+// localStorage orbita-webrtc=0 (no agent, ORBITA_WEBRTC=0).
 const WEBRTC_FALLBACK_TIMEOUT_MS = 10_000;
 const WEBRTC_STUN_URL = "stun:stun.l.google.com:19302";
+// ICE restart: tentativas por episódio de queda (o contador zera
+// quando o canal de tiles volta a abrir). Depois disso, a sessão
+// segue no WebSocket — que já estava carregando tudo.
+const WEBRTC_MAX_RESTARTS = 3;
 
-function webrtcSpikeEnabled(): boolean {
+function webrtcEnabled(): boolean {
   try {
     return (
-      new URLSearchParams(window.location.search).get("webrtc") === "1" ||
-      window.localStorage.getItem("orbita-webrtc-spike") === "1"
+      new URLSearchParams(window.location.search).get("webrtc") !== "0" &&
+      window.localStorage.getItem("orbita-webrtc") !== "0"
     );
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -95,9 +100,13 @@ export interface RemoteSessionState {
   // nenhum quadro com cabeçalho de timestamp chegou ainda.
   fps: number;
   latencyMs: number | null;
-  // Transporte carregando tiles/input agora: WebSocket (atual e
-  // fallback) ou WebRTC P2P (spike #23).
+  // Transporte carregando tiles/input agora: WebSocket (fallback)
+  // ou WebRTC P2P (#23).
   transport: Transport;
+  // Canal direto de arquivos quando aberto (null = arquivos pelo
+  // WebSocket dedicado). Quem transfere decide o transporte na
+  // hora do envio e responde pelo mesmo canal do pedido.
+  filesChannel: RTCDataChannel | null;
   socketRef: RefObject<WebSocket | null>;
   // Envia controle/input pelo data channel quando aberto, senão WS.
   sendControl: (message: Record<string, unknown>) => void;
@@ -122,6 +131,7 @@ export function useRemoteSession(): RemoteSessionState {
   const [fps, setFps] = useState(0);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [transport, setTransport] = useState<Transport>("websocket");
+  const [filesChannel, setFilesChannel] = useState<RTCDataChannel | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // Pintura de frames limitada: no máximo um frame pintando e um
@@ -170,12 +180,16 @@ export function useRemoteSession(): RemoteSessionState {
   // = socket meio-aberto (página suspensa no celular).
   const lastMessageAtRef = useRef(0);
   const userDisconnectedRef = useRef(false);
-  // Spike WebRTC (#23): peer e canais da sessão atual.
+  // WebRTC (#23): peer e canais da sessão atual.
   const peerRef = useRef<RTCPeerConnection | null>(null);
   const tilesChannelRef = useRef<RTCDataChannel | null>(null);
   const inputChannelRef = useRef<RTCDataChannel | null>(null);
+  const filesChannelRef = useRef<RTCDataChannel | null>(null);
   const webrtcSessionRef = useRef<string | null>(null);
   const webrtcStatsTimerRef = useRef<number | null>(null);
+  const webrtcRestartTimerRef = useRef<number | null>(null);
+  const webrtcRestartsRef = useRef(0);
+  const webrtcSendSignalRef = useRef<((signal: Record<string, unknown>) => void) | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
 
   function closeWebRtc(reason: string) {
@@ -183,9 +197,16 @@ export function useRemoteSession(): RemoteSessionState {
       window.clearInterval(webrtcStatsTimerRef.current);
       webrtcStatsTimerRef.current = null;
     }
+    if (webrtcRestartTimerRef.current !== null) {
+      window.clearTimeout(webrtcRestartTimerRef.current);
+      webrtcRestartTimerRef.current = null;
+    }
     tilesChannelRef.current = null;
     inputChannelRef.current = null;
+    filesChannelRef.current = null;
+    setFilesChannel(null);
     webrtcSessionRef.current = null;
+    webrtcSendSignalRef.current = null;
     pendingIceRef.current = [];
     const peer = peerRef.current;
     peerRef.current = null;
@@ -211,16 +232,93 @@ export function useRemoteSession(): RemoteSessionState {
     }
   }
 
-  // Spike WebRTC (#23): cria o peer e os canais, manda a offer pela
+  // ICE restart no mesmo peer (suspensão/troca de rede no celular):
+  // nova offer com iceRestart, sinalizada pela sessão já autorizada.
+  // Se o peer morreu de vez ou as tentativas acabaram, a sessão
+  // segue no WebSocket — sem derrubar nada e sem novo PIN.
+  async function attemptIceRestart(peer: RTCPeerConnection, remoteSessionId: string) {
+    if (peerRef.current !== peer || userDisconnectedRef.current) return;
+    if (sessionRef.current?.remoteSessionId !== remoteSessionId) return;
+    if (webrtcRestartsRef.current >= WEBRTC_MAX_RESTARTS) {
+      console.warn("[webrtc] tentativas de ICE restart esgotadas; seguindo no WebSocket");
+      return;
+    }
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      // Sem sinalização não há restart: quando o WebSocket voltar
+      // (graça de 90s), o CONNECTION_ACCEPTED chama startWebRtc e
+      // a recuperação acontece lá.
+      console.info("[webrtc] ICE restart aguardando o WebSocket de sinalização");
+      return;
+    }
+    webrtcRestartsRef.current++;
+    console.info(
+      "[webrtc] ICE restart, tentativa",
+      webrtcRestartsRef.current,
+      "de",
+      WEBRTC_MAX_RESTARTS
+    );
+    try {
+      const offer = await peer.createOffer({ iceRestart: true });
+      if (peerRef.current !== peer) return;
+      await peer.setLocalDescription(offer);
+      webrtcSendSignalRef.current?.({
+        kind: "offer",
+        restart: true,
+        description: peer.localDescription,
+      });
+    } catch (error) {
+      console.warn("[webrtc] ICE restart falhou; seguindo no WebSocket", error);
+    }
+  }
+
+  function scheduleWebRtcRecovery(remoteSessionId: string, delayMs: number) {
+    if (webrtcRestartTimerRef.current !== null) return;
+    webrtcRestartTimerRef.current = window.setTimeout(() => {
+      webrtcRestartTimerRef.current = null;
+      if (userDisconnectedRef.current) return;
+      if (sessionRef.current?.remoteSessionId !== remoteSessionId) return;
+      // Canal "open" com peer disconnected/failed não é P2P vivo:
+      // o readyState do canal não muda na queda do ICE.
+      if (
+        tilesChannelRef.current?.readyState === "open" &&
+        peerRef.current?.connectionState === "connected"
+      ) {
+        return;
+      }
+      void startWebRtc(remoteSessionId);
+    }, delayMs);
+  }
+
+  // WebRTC (#23): cria o peer e os canais, manda a offer pela
   // sinalização do servidor e espera answer/ICE. Se o canal de
-  // tiles não abrir no timeout, loga e segue no WebSocket — que já
-  // está carregando a sessão desde o aceite.
+  // tiles não abrir no timeout, tenta ICE restart e segue no
+  // WebSocket — que já está carregando a sessão desde o aceite.
+  // Chamado de novo na reconexão da sessão (graça de 90s): peer
+  // vivo com tiles aberto é mantido; peer caído tenta restart;
+  // peer morto é substituído por um novo.
   async function startWebRtc(remoteSessionId: string) {
-    if (!webrtcSpikeEnabled()) return;
-    if (peerRef.current && webrtcSessionRef.current === remoteSessionId) return;
-    closeWebRtc("nova tentativa WebRTC");
+    if (!webrtcEnabled()) return;
+    const existing = peerRef.current;
+    if (existing && webrtcSessionRef.current === remoteSessionId) {
+      if (
+        tilesChannelRef.current?.readyState === "open" &&
+        existing.connectionState === "connected"
+      ) {
+        return;
+      }
+      if (existing.connectionState === "closed") {
+        closeWebRtc("peer fechado, criando outro");
+      } else {
+        await attemptIceRestart(existing, remoteSessionId);
+        return;
+      }
+    } else if (existing) {
+      closeWebRtc("nova sessão WebRTC");
+    }
     webrtcSessionRef.current = remoteSessionId;
-    console.info("[webrtc] iniciando spike P2P para a sessão");
+    webrtcRestartsRef.current = 0;
+    console.info("[webrtc] iniciando P2P para a sessão");
 
     const peer = new RTCPeerConnection({
       iceServers: [{ urls: WEBRTC_STUN_URL }],
@@ -229,12 +327,14 @@ export function useRemoteSession(): RemoteSessionState {
 
     const tiles = peer.createDataChannel("tiles", { ordered: true });
     const input = peer.createDataChannel("input", { ordered: true });
-    // Arquivos/clipboard: canal criado e logado nesta etapa; a
-    // transferência continua no WebSocket dedicado.
+    // Arquivos pelo canal direto quando aberto; senão, o canal
+    // WebSocket dedicado continua valendo (useFileTransfer decide).
     const files = peer.createDataChannel("files", { ordered: true });
     tiles.binaryType = "arraybuffer";
+    files.binaryType = "arraybuffer";
     tilesChannelRef.current = tiles;
     inputChannelRef.current = input;
+    filesChannelRef.current = files;
 
     const sendSignal = (signal: Record<string, unknown>) => {
       const socket = socketRef.current;
@@ -244,6 +344,7 @@ export function useRemoteSession(): RemoteSessionState {
         );
       }
     };
+    webrtcSendSignalRef.current = sendSignal;
 
     peer.onicecandidate = (event) => {
       sendSignal({ kind: "ice", candidate: event.candidate?.toJSON() ?? null });
@@ -253,21 +354,34 @@ export function useRemoteSession(): RemoteSessionState {
     };
     peer.onconnectionstatechange = () => {
       console.info("[webrtc] peer:", peer.connectionState);
-      if (
-        peer.connectionState === "failed" ||
-        peer.connectionState === "closed"
-      ) {
-        if (peerRef.current === peer) {
-          console.warn("[webrtc] P2P falhou; seguindo no WebSocket");
-          closeWebRtc("peer falhou");
+      if (peerRef.current !== peer) return;
+      if (peer.connectionState === "connected") {
+        webrtcRestartsRef.current = 0;
+        if (tiles.readyState === "open") {
+          setTransport("webrtc");
           lastKeyframeRequestAtRef.current = 0;
           requestKeyframe();
         }
+      } else if (peer.connectionState === "disconnected") {
+        // Suspensão/troca de rede: tela volta ao WebSocket já e o
+        // ICE restart tenta retomar o mesmo peer em seguida.
+        setTransport("websocket");
+        lastKeyframeRequestAtRef.current = 0;
+        requestKeyframe();
+        scheduleWebRtcRecovery(remoteSessionId, 3_000);
+      } else if (peer.connectionState === "failed") {
+        setTransport("websocket");
+        lastKeyframeRequestAtRef.current = 0;
+        requestKeyframe();
+        scheduleWebRtcRecovery(remoteSessionId, 1_000);
+      } else if (peer.connectionState === "closed") {
+        setTransport("websocket");
       }
     };
 
     tiles.onopen = () => {
       console.info("[webrtc] canal tiles aberto — P2P carregando a tela");
+      webrtcRestartsRef.current = 0;
       setTransport("webrtc");
       lastKeyframeRequestAtRef.current = 0;
       requestKeyframe();
@@ -277,6 +391,9 @@ export function useRemoteSession(): RemoteSessionState {
       console.info("[webrtc] canal tiles fechado");
       if (tilesChannelRef.current === tiles) {
         setTransport("websocket");
+        lastKeyframeRequestAtRef.current = 0;
+        requestKeyframe();
+        scheduleWebRtcRecovery(remoteSessionId, 2_000);
       }
     };
     tiles.onmessage = (event: MessageEvent) => {
@@ -286,16 +403,23 @@ export function useRemoteSession(): RemoteSessionState {
       }
     };
     input.onopen = () => console.info("[webrtc] canal input aberto");
-    files.onopen = () =>
-      console.info("[webrtc] canal files aberto (transferência segue no WS nesta etapa)");
+    files.onopen = () => {
+      console.info("[webrtc] canal files aberto — arquivos pelo canal direto");
+      if (filesChannelRef.current === files) setFilesChannel(files);
+    };
+    files.onclose = () => {
+      console.info("[webrtc] canal files fechado");
+      if (filesChannelRef.current === files) setFilesChannel(null);
+    };
 
     window.setTimeout(() => {
       if (peerRef.current === peer && tiles.readyState !== "open") {
         console.warn(
           "[webrtc] tiles não abriu em",
           WEBRTC_FALLBACK_TIMEOUT_MS / 1000,
-          "s; fallback WebSocket (agent com ORBITA_WEBRTC_SPIKE=1?)"
+          "s; tentando ICE restart (fallback WebSocket carregando)"
         );
+        void attemptIceRestart(peer, remoteSessionId);
       }
     }, WEBRTC_FALLBACK_TIMEOUT_MS);
 
@@ -718,8 +842,11 @@ export function useRemoteSession(): RemoteSessionState {
               lastKeyframeRequestAtRef.current = 0;
               requestKeyframe();
             }
-            // Spike WebRTC (#23): sessão autorizada e ativa é o
-            // único momento em que a sinalização pode começar.
+            // WebRTC (#23): sessão autorizada e ativa é o único
+            // momento em que a sinalização pode começar. Na
+            // reconexão dentro da graça, startWebRtc mantém o peer
+            // vivo, tenta ICE restart no caído ou cria um novo —
+            // sem novo PIN em nenhum dos casos.
             if (data.remoteSessionId) {
               void startWebRtc(data.remoteSessionId);
             }
@@ -922,6 +1049,17 @@ export function useRemoteSession(): RemoteSessionState {
   useEffect(() => {
     const onResume = () => {
       if (document.visibilityState !== "visible") return;
+      // Voltou da suspensão (seletor de arquivos, tela bloqueada):
+      // se o P2P caiu, tenta retomar sem derrubar a sessão.
+      const session = sessionRef.current;
+      if (
+        session &&
+        !userDisconnectedRef.current &&
+        (tilesChannelRef.current?.readyState !== "open" ||
+          peerRef.current?.connectionState !== "connected")
+      ) {
+        scheduleWebRtcRecovery(session.remoteSessionId, 1_000);
+      }
       const socket = socketRef.current;
       if (
         socket &&
@@ -939,6 +1077,8 @@ export function useRemoteSession(): RemoteSessionState {
       document.removeEventListener("visibilitychange", onResume);
       window.removeEventListener("online", onResume);
     };
+    // onResume só usa refs e funções estáveis do hook.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -967,6 +1107,7 @@ export function useRemoteSession(): RemoteSessionState {
     fps,
     latencyMs,
     transport,
+    filesChannel,
     socketRef,
     sendControl,
     connect,
