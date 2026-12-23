@@ -19,6 +19,7 @@ import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
+import com.br.remote_server.websocket.SessionSends;
 import com.br.remote_server.websocket.registry.ActiveRemoteSession;
 import com.br.remote_server.websocket.registry.ComputerConnectionRegistry;
 import com.br.remote_server.websocket.registry.RemoteSessionRegistry;
@@ -202,7 +203,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
             return;
         }
 
-        agentSession.sendMessage(new TextMessage(objectMapper.writeValueAsString(json)));
+        SessionSends.send(agentSession, new TextMessage(objectMapper.writeValueAsString(json)));
 
     }
 
@@ -220,7 +221,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
         WebSocketSession agentSession = connectionRegistry.get(computerId);
 
         if (agentSession == null || !agentSession.isOpen()) {
-            clientSession.sendMessage(new TextMessage("{\"type\":\"ERROR\",\"message\":\"Computer offline\"}"));
+            SessionSends.send(clientSession, new TextMessage("{\"type\":\"ERROR\",\"message\":\"Computer offline\"}"));
             return;
         }
 
@@ -328,7 +329,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
 
     private void sendJson(WebSocketSession session, Map<String, Object> data) throws IOException {
 
-        session.sendMessage(new TextMessage(objectMapper.writeValueAsString(data)));
+        SessionSends.send(session, new TextMessage(objectMapper.writeValueAsString(data)));
     }
 
     private User getUser(WebSocketSession session) {

@@ -953,20 +953,21 @@ fn screen_size() -> (u32, u32) {
 /// Captura e transmite frames no formato de tiles que o client atual
 /// entende (ver DirtyRectEngine.java): header de 16 bytes + tiles JPEG.
 ///
-/// FPS estável (correção de 2026-12-22): o contador do client mede
-/// frames recebidos por segundo e, com diff de tiles, tela estática
-/// não enviava frame nenhum — o número caía pra 2–3 sem problema
-/// real. Agora, sem tile suja, vai um frame vazio de 16 bytes no
-/// mesmo ritmo da captura: o FPS exibido é a taxa real de
-/// captura/atualização e a latência continua fresca. Gargalos reais
-/// tratados aqui: pacing por deadline (o sleep do Windows arredonda
-/// pra ~15,6 ms e fazia o ritmo oscilar), fila do canal limitada
-/// (frame velho é descartado e redetectado, nunca enfileira segundos
-/// de vídeo atrasado), hashes só confirmados após envio aceito,
-/// encode JPEG direto de buffer RGB com balanceamento entre threads,
-/// keyframe periódico espaçado (era a cada 60 capturas, um pico de
-/// encode de tela cheia a cada ~3 s) e resolução adaptativa quando
-/// captura+encode não cabem no orçamento do frame (vídeo).
+/// Correção de 2026-12-22 (revisão): a primeira tentativa de estabilizar
+/// o FPS piorou tudo no PC do usuário (log em %TEMP%\orbita-fps.log:
+/// captura despencando pra ~1/s e largura travada em 960). Causas:
+/// (1) a resolução adaptativa forçava resize do frame inteiro a cada
+/// captura — o resize genérico da crate `image`, mesmo Nearest, custa
+/// centenas de ms num notebook fraco; como o custo medido incluía o
+/// resize, a escala só descia e nunca voltava (qualidade destruída sem
+/// recuperar FPS); (2) o pacing por deadline somava um período a um
+/// deadline já futuro a cada frame pesado, inserindo ~um período de
+/// espera extra em voltas alternadas. Esta versão volta ao caminho
+/// comprovado pré-correção (preset respeitado, sem resize quando o
+/// frame já cabe, pacing simples sleep(50ms - trabalho), encode por
+/// chunks) e mantém só o inofensivo: heartbeat de tela estática pro
+/// contador de FPS ser honesto, backpressure sem confirmar hashes,
+/// keyframe periódico espaçado e o diagnóstico [fps] a cada 5 s.
 #[cfg(windows)]
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
@@ -985,45 +986,20 @@ fn capture_loop(
         return;
     };
     let tile_size: u32 = 256;
-    let period = std::time::Duration::from_millis(50); // até ~20 FPS
     // Diff de tiles por hash (sem copiar o frame inteiro a cada volta):
     // só envia os que mudaram; keyframe no início, sob pedido e a
-    // cada 15 s como rede de segurança (mesma ordem do Java: 300).
+    // cada 15 s como rede de segurança.
     let mut previous_hashes: Vec<u64> = Vec::new();
     let mut last_keyframe = std::time::Instant::now() - std::time::Duration::from_secs(60);
-    let mut next_deadline = std::time::Instant::now();
-    // Resolução adaptativa: fração da largura do preset. Só desce
-    // com frames pesados (muita tile suja) acima do orçamento e só
-    // sobe com frames pesados folgados, com cooldown anti-oscilação.
-    let scales = [1.0f32, 0.8, 0.65, 0.5];
-    let mut scale_level = 0usize;
-    let mut heavy_work_ema_ms: Option<f32> = None;
-    let mut last_scale_change = std::time::Instant::now();
     // Diagnóstico discreto a cada 5 s: terminal (debug) e arquivo em
-    // %TEMP%\orbita-fps.log (release não tem console).
+    // %TEMP%\orbita-fps.log (release não tem console). Custo: uma
+    // linha formatada a cada 5 s.
     let log_path = std::env::temp_dir().join("orbita-fps.log");
     let _ = std::fs::write(&log_path, "[fps] início da sessão\n");
     let mut stats_since = std::time::Instant::now();
     let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) = (0u64, 0u64, 0u64, 0u64);
     let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) = (0f64, 0f64, 0u64, 0u64);
     let mut st_width: u32;
-
-    // Espera até o deadline sem depender da granularidade do timer
-    // do Windows: dorme o grosso e gira os últimos ~2 ms.
-    fn wait_until(deadline: std::time::Instant) {
-        loop {
-            let now = std::time::Instant::now();
-            if now >= deadline {
-                return;
-            }
-            let remaining = deadline - now;
-            if remaining > std::time::Duration::from_millis(3) {
-                std::thread::sleep(remaining - std::time::Duration::from_millis(2));
-            } else {
-                std::hint::spin_loop();
-            }
-        }
-    }
 
     while !stop.load(Relaxed) {
         let started = std::time::Instant::now();
@@ -1033,14 +1009,19 @@ fn capture_loop(
             .unwrap_or(0);
         let Ok(frame) = monitor.capture_image() else {
             std::thread::sleep(std::time::Duration::from_millis(100));
-            next_deadline = std::time::Instant::now();
             continue;
         };
-        let max_width = ((quality.max_width() as f32 * scales[scale_level]) as u32).max(640);
-        let rgba = if frame.width() > max_width {
-            let height = frame.height() * max_width / frame.width();
+        // Preset do usuário é teto, nunca alvo de redução: só
+        // redimensiona se a tela for maior que o preset (no caminho
+        // comum, frame do tamanho do preset, zero cópia/resize).
+        let rgba = if frame.width() > quality.max_width() {
+            let height = frame.height() * quality.max_width() / frame.width();
             image::DynamicImage::ImageRgba8(frame)
-                .resize(max_width, height, image::imageops::FilterType::Nearest)
+                .resize(
+                    quality.max_width(),
+                    height,
+                    image::imageops::FilterType::Nearest,
+                )
                 .into_rgba8()
         } else {
             frame
@@ -1100,147 +1081,109 @@ fn capture_loop(
         };
 
         if dirty_coords.is_empty() {
-            // Tela estática: frame vazio no ritmo da captura pro FPS
-            // e a latência do client refletirem a taxa real, sem
-            // enviar pixel nenhum (16 bytes).
+            // Tela estática: frame vazio de 16 bytes pro FPS e a
+            // latência do client refletirem a taxa real de captura,
+            // sem enviar pixel nenhum.
             previous_hashes = hashes;
             match commands.try_send(AgentCommand::Binary(header(false, 0))) {
                 Ok(()) => st_heartbeats += 1,
                 Err(_) if commands.is_closed() => break,
                 Err(_) => {}
             }
+        } else if commands.max_capacity() - commands.capacity() >= 4 {
+            // Backpressure: rede/relay atrás do ritmo. Descarta o
+            // frame SEM confirmar os hashes; a próxima captura
+            // redetecta tudo que mudou em vez de enfileirar vídeo
+            // velho. (descartados=0 no log do colapso: não era isto.)
+            st_dropped += 1;
         } else {
-            // Backpressure: com 4+ comandos esperando envio, a rede/
-            // relay está atrás do ritmo — descarta este frame sem
-            // confirmar os hashes; a próxima captura redetecta tudo
-            // que mudou (superset) em vez de enfileirar vídeo velho.
-            let queued = commands.max_capacity() - commands.capacity();
-            if queued >= 4 {
-                st_dropped += 1;
+            let encode_started = std::time::Instant::now();
+            // Encode JPEG das tiles sujas em paralelo (uma thread
+            // por núcleo), caminho original pré-correção.
+            let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
+            let quality_factor = if dirty_ratio > 0.7 {
+                0.55
+            } else if dirty_ratio > 0.4 {
+                0.75
             } else {
-                let encode_started = std::time::Instant::now();
-                // Encode JPEG das tiles sujas em paralelo, com
-                // balanceamento dinâmico (tiles de vídeo custam mais
-                // que tiles quase estáticas; chunk fixo desbalanceia).
-                let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
-                let quality_factor = if dirty_ratio > 0.7 {
-                    0.55
-                } else if dirty_ratio > 0.4 {
-                    0.75
-                } else {
-                    1.0
-                };
-                let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
-                let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
-                    let x = col * tile_size;
-                    let y = row * tile_size;
-                    let w = tile_size.min(width - x);
-                    let h = tile_size.min(height - y);
-                    // RGB direto das linhas do frame: sem crop copiado
-                    // nem conversão RGBA->RGB dentro do encoder.
-                    let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-                    for line in 0..h as usize {
-                        let row_start = ((y as usize + line) * stride) + x as usize * 4;
-                        for px in raw[row_start..row_start + w as usize * 4].chunks_exact(4) {
-                            rgb.extend_from_slice(&px[..3]);
-                        }
-                    }
-                    let mut jpeg = Vec::new();
-                    let mut cursor = Cursor::new(&mut jpeg);
-                    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
-                        &mut cursor,
-                        jpeg_quality,
-                    );
-                    match encoder.encode(&rgb, w, h, image::ExtendedColorType::Rgb8) {
-                        Ok(()) => Some((col, row, jpeg)),
-                        Err(_) => None,
-                    }
-                };
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(dirty_coords.len());
-                let dirty: Vec<(u32, u32, Vec<u8>)> = if threads <= 1 || dirty_coords.len() <= 2 {
-                    dirty_coords
-                        .iter()
-                        .filter_map(|(col, row)| encode_tile(*col, *row))
-                        .collect()
-                } else {
-                    let next = std::sync::atomic::AtomicUsize::new(0);
-                    let results = std::sync::Mutex::new(Vec::with_capacity(dirty_coords.len()));
-                    std::thread::scope(|scope| {
-                        for _ in 0..threads {
-                            scope.spawn(|| loop {
-                                let i = next.fetch_add(1, Relaxed);
-                                let Some((col, row)) = dirty_coords.get(i) else {
-                                    break;
-                                };
-                                if let Some(tile) = encode_tile(*col, *row) {
-                                    results.lock().unwrap().push(tile);
-                                }
-                            });
-                        }
-                    });
-                    results.into_inner().unwrap_or_default()
-                };
-                let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
-                st_encode_ms += encode_ms;
-                st_dirty += dirty.len() as u64;
+                1.0
+            };
+            let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+            let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
+                let x = col * tile_size;
+                let y = row * tile_size;
+                let w = tile_size.min(width - x);
+                let h = tile_size.min(height - y);
+                let tile = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
+                let mut jpeg = Vec::new();
+                let mut cursor = Cursor::new(&mut jpeg);
+                let encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
+                match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
+                    Ok(()) => Some((col, row, jpeg)),
+                    Err(_) => None,
+                }
+            };
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(dirty_coords.len().max(1));
+            let chunk = dirty_coords.len().div_ceil(threads);
+            let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = dirty_coords
+                    .chunks(chunk)
+                    .map(|coords| {
+                        scope.spawn(move || {
+                            coords
+                                .iter()
+                                .filter_map(|(col, row)| encode_tile(*col, *row))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
+            st_dirty += dirty.len() as u64;
 
-                // Resolução adaptativa pelo custo dos frames pesados.
-                if dirty_ratio > 0.25 {
-                    let work_ms = (capture_ms + encode_ms) as f32;
-                    let ema = heavy_work_ema_ms.get_or_insert(work_ms);
-                    *ema = *ema * 0.8 + work_ms * 0.2;
-                    if last_scale_change.elapsed() >= std::time::Duration::from_secs(4) {
-                        if *ema > 62.0 && scale_level + 1 < scales.len() {
-                            scale_level += 1;
-                            last_scale_change = std::time::Instant::now();
-                            heavy_work_ema_ms = None;
-                        } else if *ema < 34.0 && scale_level > 0 {
-                            scale_level -= 1;
-                            last_scale_change = std::time::Instant::now();
-                            heavy_work_ema_ms = None;
-                        }
+            let mut payload = header(keyframe, dirty.len());
+            for (col, row, jpeg) in &dirty {
+                let w = tile_size.min(width - col * tile_size);
+                let h = tile_size.min(height - row * tile_size);
+                payload.push(*col as u8);
+                payload.push(*row as u8);
+                payload.extend_from_slice(&(w as u16).to_be_bytes());
+                payload.extend_from_slice(&(h as u16).to_be_bytes());
+                payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+                payload.extend_from_slice(jpeg);
+            }
+            let payload_len = payload.len() as u64;
+            match commands.try_send(AgentCommand::Binary(payload)) {
+                Ok(()) => {
+                    st_sent += 1;
+                    st_bytes += payload_len;
+                    // Só confirma os hashes com o frame aceito e
+                    // completo; senão a próxima captura reenvia.
+                    if dirty.len() == dirty_coords.len() {
+                        previous_hashes = hashes;
+                    }
+                    if keyframe {
+                        last_keyframe = std::time::Instant::now();
+                        force_keyframe.store(false, Relaxed);
                     }
                 }
-
-                let mut payload = header(keyframe, dirty.len());
-                for (col, row, jpeg) in &dirty {
-                    let w = tile_size.min(width - col * tile_size);
-                    let h = tile_size.min(height - row * tile_size);
-                    payload.push(*col as u8);
-                    payload.push(*row as u8);
-                    payload.extend_from_slice(&(w as u16).to_be_bytes());
-                    payload.extend_from_slice(&(h as u16).to_be_bytes());
-                    payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
-                    payload.extend_from_slice(jpeg);
-                }
-                let payload_len = payload.len() as u64;
-                match commands.try_send(AgentCommand::Binary(payload)) {
-                    Ok(()) => {
-                        st_sent += 1;
-                        st_bytes += payload_len;
-                        // Só confirma os hashes com o frame aceito e
-                        // completo; senão a próxima captura reenvia.
-                        if dirty.len() == dirty_coords.len() {
-                            previous_hashes = hashes;
-                        }
-                        if keyframe {
-                            last_keyframe = std::time::Instant::now();
-                            force_keyframe.store(false, Relaxed);
-                        }
-                    }
-                    Err(_) if commands.is_closed() => break,
-                    Err(_) => st_dropped += 1,
-                }
+                Err(_) if commands.is_closed() => break,
+                Err(_) => st_dropped += 1,
             }
         }
 
         if stats_since.elapsed() >= std::time::Duration::from_secs(5) {
             let secs = stats_since.elapsed().as_secs_f64();
             let line = format!(
-                "[fps] captura {:.1}/s ({} ms) | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {} (escala {:.2})",
+                "[fps] captura {:.1}/s ({} ms) | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}",
                 st_captures as f64 / secs,
                 if st_captures > 0 { (st_capture_ms / st_captures as f64).round() as i64 } else { 0 },
                 st_sent as f64 / secs,
@@ -1250,7 +1193,6 @@ fn capture_loop(
                 (st_bytes as f64 / secs / 1024.0).round() as i64,
                 st_dropped,
                 st_width,
-                scales[scale_level],
             );
             eprintln!("{line}");
             if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
@@ -1267,19 +1209,13 @@ fn capture_loop(
             st_bytes = 0;
         }
 
-        // Pacing por deadline: o período conta do início da captura,
-        // sem acumular o arredondamento do sleep a cada volta.
-        next_deadline += period;
-        let now = std::time::Instant::now();
-        if next_deadline < now {
-            // Atrasou mais que um período (frame pesado): não tenta
-            // compensar com rajada, recomeça do agora.
-            next_deadline = now + period;
-            if started.elapsed() < period {
-                wait_until(next_deadline);
-            }
-        } else {
-            wait_until(next_deadline);
+        // Pacing simples e comprovado: completa o período de 50 ms
+        // com sleep; frame pesado não espera nada (sem deadline, sem
+        // giro, sem espera extra em voltas alternadas).
+        let elapsed = started.elapsed();
+        let target = std::time::Duration::from_millis(50); // até ~20 FPS
+        if elapsed < target {
+            std::thread::sleep(target - elapsed);
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.br.remote_server.services;
 
+import com.br.remote_server.websocket.SessionSends;
 import com.br.remote_server.enums.FileTransferDirection;
 import com.br.remote_server.enums.FileTransferStatus;
 import com.br.remote_server.infra.security.FileTransferValidator;
@@ -241,7 +242,7 @@ public class FileTransferRelayService {
 
         WebSocketSession receiver = getReceiverSession(transfer);
         if (receiver != null && receiver.isOpen()) {
-            receiver.sendMessage(new BinaryMessage(ByteBuffer.wrap(frame), true));
+            SessionSends.send(receiver, new BinaryMessage(ByteBuffer.wrap(frame), true));
         }
     }
 
@@ -317,6 +318,6 @@ public class FileTransferRelayService {
     }
 
     private void sendJson(WebSocketSession session, Map<String, Object> data) throws IOException {
-        session.sendMessage(new TextMessage(objectMapper.writeValueAsString(data)));
+        SessionSends.send(session, new TextMessage(objectMapper.writeValueAsString(data)));
     }
 }
