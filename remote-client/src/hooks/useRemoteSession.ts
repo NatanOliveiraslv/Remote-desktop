@@ -9,7 +9,10 @@ import {
 } from "../utils/sessionRecovery";
 import type { RecoverableSession } from "../utils/sessionRecovery";
 
-// Janela usada para calcular o FPS exibido ao vivo.
+// Janela usada para calcular o FPS exibido ao vivo. O agent manda um
+// frame vazio (0 tiles) no ritmo da captura quando a tela está
+// estática, então o número é a taxa real de captura/atualização —
+// antes, tela parada derrubava o FPS pra 2–3 sem problema nenhum.
 const FPS_WINDOW_MS = 1000;
 // Keepalive: sem tráfego, navegadores móveis/proxies derrubam o
 // WebSocket ocioso em segundos (ex.: com o seletor de arquivos aberto).
@@ -310,8 +313,13 @@ export function useRemoteSession(): RemoteSessionState {
             if (canvas && ctx && socketRef.current === owner) {
               await paintTilesToCanvas(canvas, ctx, frame);
               if (socketRef.current === owner) {
-                hasFrameRef.current = true;
-                setHasFrame(true);
+                // Frame vazio (heartbeat de tela estática) não conta
+                // como imagem: se o keyframe se perdeu, o pedido de
+                // keyframe continua valendo.
+                if (frame.tiles.length > 0) {
+                  hasFrameRef.current = true;
+                  setHasFrame(true);
+                }
                 if (frame.isKeyframe) droppedTilesRef.current = false;
               }
             }
