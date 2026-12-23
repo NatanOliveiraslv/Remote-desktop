@@ -66,7 +66,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         endSession(
           error instanceof ApiError
             ? error.message
-            : "Não foi possível acessar o servidor."
+            : "Não foi possível conectar. Tente novamente."
         );
       }
     }

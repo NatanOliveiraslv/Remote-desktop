@@ -2,6 +2,7 @@ import { AuthProvider } from "./auth/AuthProvider";
 import { useAuth } from "./auth/auth-context";
 import { Dashboard } from "./components/Dashboard";
 import { LoginPage } from "./components/LoginPage";
+import { OrbitaLogo } from "./components/icons";
 import "./App.css";
 
 function AppContent() {
@@ -11,6 +12,7 @@ function AppContent() {
   if (status === "loading") {
     return (
       <div className="splash">
+        <OrbitaLogo size={48} />
         <div className="spinner" role="status" aria-label="Carregando" />
       </div>
     );

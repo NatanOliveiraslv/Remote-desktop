@@ -10,6 +10,7 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
+import com.br.remote_server.websocket.SessionSends;
 import com.br.remote_server.websocket.registry.ComputerConnectionRegistry;
 import com.br.remote_server.dtos.websocket.AgentRegisterMessage;
 import com.br.remote_server.enums.SessionEndReason;
@@ -111,7 +112,7 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
                             "screenWidth", screenWidth,
                             "screenHeight", screenHeight);
 
-                    clientSession.sendMessage(new TextMessage(objectMapper.writeValueAsString(response)));
+                    SessionSends.send(clientSession, new TextMessage(objectMapper.writeValueAsString(response)));
 
                     System.out.println("Connection accepted and forwarded to Client: " + remoteSessionId);
 
@@ -130,7 +131,7 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
 
                             // Avisa o cliente que foi recusado
                             if (remoteSession.clientSession().isOpen()) {
-                                remoteSession.clientSession().sendMessage(new TextMessage(
+                                SessionSends.send(remoteSession.clientSession(), new TextMessage(
                                         objectMapper.writeValueAsString(Map.of(
                                                 "type", "ERROR",
                                                 "message",
@@ -167,7 +168,7 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
                         String clientMessage = endReason == SessionEndReason.INACTIVITY
                                 ? "Session closed due to inactivity"
                                 : "Session ended by remote host";
-                        remoteSession.clientSession().sendMessage(new TextMessage(
+                        SessionSends.send(remoteSession.clientSession(), new TextMessage(
                                 objectMapper.writeValueAsString(Map.of(
                                         "type", "ERROR",
                                         "message", clientMessage))));
@@ -219,13 +220,13 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
         WebSocketSession clientSession = remoteSession.clientSession();
 
         if (clientSession.isOpen()) {
-            clientSession.sendMessage(new TextMessage(message.getPayload()));
+            SessionSends.send(clientSession, new TextMessage(message.getPayload()));
             return;
         }
     }
 
     private void sendJson(WebSocketSession session, Map<String, Object> data) throws IOException {
-        session.sendMessage(new TextMessage(objectMapper.writeValueAsString(data)));
+        SessionSends.send(session, new TextMessage(objectMapper.writeValueAsString(data)));
     }
 
     @Override
@@ -280,7 +281,7 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
 
         // Reuse a read-only view of the incoming JPEG payload.
         try {
-            clientSession.sendMessage(
+            SessionSends.send(clientSession, 
                     new BinaryMessage(message.getPayload().asReadOnlyBuffer()));
         } catch (IOException e) {
             System.err.println("Error forwarding screen frame to Client: " + e.getMessage());

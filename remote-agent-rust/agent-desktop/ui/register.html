@@ -2,31 +2,31 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8" />
-<title>Remote Agent</title>
+<title>órbita agent</title>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-<form id="register-form">
-  <div class="logo"><div class="mark">💻</div><div><div class="name">Cadastrar computador</div><div class="muted small" id="register-account"></div></div></div>
-  <label for="register-name">Nome deste computador</label>
-  <input class="input" id="register-name" required />
-  <p class="hint">É assim que ele aparece na sua lista de computadores.</p>
-  <div style="margin-top:18px">
-    <div class="kv"><span class="k">Sistema operacional</span><span id="register-os"></span></div>
-    <div class="kv"><span class="k">Versão do agent</span><span id="register-version"></span></div>
+<form id="register-form" style="padding:32px 48px 20px">
+  <h2 class="big" style="font-size:30px">Como este PC vai<br>aparecer na sua lista?</h2>
+  <div style="margin-top:26px">
+    <label for="register-name">Nome do computador</label>
+    <input class="input" id="register-name" required />
   </div>
-  <p class="error" id="register-error" role="alert"></p>
-  <button type="submit" class="btn primary" id="register-submit" style="margin-top:14px">Cadastrar e conectar</button>
-  <p class="small" style="text-align:center;margin-top:14px"><span class="link" id="register-cancel">Não é você? Usar outra conta</span></p>
+  <p style="color:var(--sub);font-size:14px;line-height:20px;margin:16px 0 24px">É esse nome que você vê ao conectar<br>pelo celular ou navegador.</p>
+  <p class="error" id="register-error" role="alert" style="margin-top:-18px;margin-bottom:8px"></p>
+  <button type="submit" class="btn btn-vio" id="register-submit" style="height:54px;font-size:16px">Cadastrar e ficar online</button>
+  <div style="display:flex;align-items:baseline;gap:16px;margin-top:12px">
+    <p class="mono" id="register-meta" style="color:var(--sub);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></p>
+    <p style="margin-left:auto;font-size:14px;white-space:nowrap"><span class="link" id="register-cancel">Não é você? Usar outra conta</span></p>
+  </div>
 </form>
 <script src="common.js"></script>
 <script>
   (async () => {
     const state = await invoke("get_state");
-    $("register-account").textContent = "Conta: " + (state.pending_email || "");
     $("register-name").value = state.default_computer_name;
-    $("register-os").textContent = state.operating_system;
-    $("register-version").textContent = state.version;
+    $("register-meta").textContent =
+      [state.pending_email, "v" + state.version].filter(Boolean).join(" · ");
   })();
   $("register-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -36,7 +36,7 @@
       await invoke("register_computer", { name: $("register-name").value.trim() });
       await showWindow("main");
     } catch (err) { $("register-error").textContent = String(err); }
-    finally { btn.disabled = false; btn.textContent = "Cadastrar e conectar"; }
+    finally { btn.disabled = false; btn.textContent = "Cadastrar e ficar online"; }
   });
   $("register-cancel").addEventListener("click", async () => {
     await invoke("cancel_pending");

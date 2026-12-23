@@ -2,33 +2,79 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8" />
-<title>Configurações — Remote Agent</title>
+<title>órbita agent</title>
 <link rel="stylesheet" href="style.css" />
 </head>
 <body>
-<form id="settings-form">
-  <div class="sect">Geral</div>
-  <label for="settings-name">Nome do computador</label>
-  <input class="input" id="settings-name" readonly />
-  <p class="hint">Para renomear, use o menu do computador no client.</p>
-  <div class="opt"><div><div class="t">Iniciar com o Windows</div><div class="d">Abre o agent sozinho ao ligar o PC</div></div><button type="button" class="toggle" id="settings-start" aria-label="Iniciar com o Windows"></button></div>
-  <div class="opt"><div><div class="t">Atualizar automaticamente</div><div class="d">Baixa e instala novas versões do agent</div></div><button type="button" class="toggle" id="settings-update" aria-label="Atualizar automaticamente"></button></div>
+<!-- Abas (decisão do Natan, 2026-12-22): Acesso = conteúdo da prévia
+     aprovada; Geral = linhas funcionais extras. Rodapé fixo com Salvar
+     sempre visível, sem scrollbar em nenhuma aba (janela 560x676). -->
+<form id="settings-form" style="display:flex;flex-direction:column;height:100vh;padding:24px 48px 16px">
+  <h2 class="big" style="font-size:32px">Configurações</h2>
+  <p style="color:var(--sub);font-size:15px;margin:8px 0 0">Como este PC aceita conexões</p>
 
-  <div class="sect">Transmissão</div>
-  <div class="opt"><div><div class="t">Qualidade da tela</div><div class="d">Ajusta resolução e fluidez da transmissão</div></div><div class="seg" id="settings-quality"><span data-value="LOW">Baixa</span><span data-value="MEDIUM">Média</span><span data-value="HIGH">Alta</span></div></div>
+  <div class="tabs" role="tablist" aria-label="Configurações">
+    <button type="button" class="tab" role="tab" id="tab-acesso" aria-controls="panel-acesso" aria-selected="true">Acesso</button>
+    <button type="button" class="tab" role="tab" id="tab-geral" aria-controls="panel-geral" aria-selected="false" tabindex="-1">Geral</button>
+  </div>
 
-  <div class="sect">Segurança</div>
-  <div class="opt"><div><div class="t">Acesso sem aprovação (PIN)</div><div class="d">Conecta sem pedir permissão, digitando o PIN no client</div></div><button type="button" class="toggle" id="settings-unattended" aria-label="Acesso sem aprovação (PIN)"></button></div>
-  <div class="opt"><div><div class="t">PIN de acesso</div><div class="d">Usado no acesso sem aprovação</div></div><button type="button" class="mini" id="change-pin">Alterar PIN</button></div>
-  <div class="opt"><div style="flex:1"><div class="t">Tempo para aceitar conexão</div><div class="d">Depois disso, o pedido é recusado</div></div>
-    <div class="duration"><input class="input" type="number" id="consent-value" min="1" />
-      <select class="input" id="consent-unit"><option value="1">segundos</option><option value="60">minutos</option><option value="3600">horas</option></select></div></div>
-  <div class="opt"><div style="flex:1"><div class="t">Encerrar sessão inativa</div><div class="d">Sem uso, a sessão é encerrada</div></div>
-    <div class="duration"><input class="input" type="number" id="inactivity-value" min="1" />
-      <select class="input" id="inactivity-unit"><option value="1">segundos</option><option value="60">minutos</option><option value="3600">horas</option></select></div></div>
+  <div class="tabpanel" role="tabpanel" id="panel-acesso" aria-labelledby="tab-acesso" style="flex:1;min-height:0">
 
-  <p class="error" id="settings-error" role="alert"></p>
-  <div class="row"><button type="button" class="btn ghost" id="settings-cancel">Cancelar</button><button type="submit" class="btn primary">Salvar</button></div>
+  <div class="rowline">
+    <div><div class="t">Tempo para aceitar conexão</div><p class="d">Sem resposta, o pedido é recusado.</p></div>
+    <div class="duration"><input class="input num" type="number" id="consent-value" inputmode="numeric" />
+      <select class="input" id="consent-unit"><option value="1">seg</option><option value="60">min</option><option value="3600">horas</option></select></div>
+  </div>
+  <div class="rowline">
+    <div><div class="t">Encerrar sessão ociosa</div><p class="d">Desconecta quem ficou parado.</p></div>
+    <div class="duration"><input class="input num" type="number" id="inactivity-value" inputmode="numeric" />
+      <select class="input" id="inactivity-unit"><option value="1">seg</option><option value="60">min</option><option value="3600">horas</option></select></div>
+  </div>
+
+  <div style="display:flex;justify-content:space-between;align-items:flex-start;padding:20px 0">
+    <div><b style="font-size:16px">Acesso sem aprovação</b>
+    <p style="color:var(--sub);font-size:13.5px;margin-top:5px">Exige um PIN definido neste PC.</p></div>
+    <button type="button" class="tgl" id="settings-unattended" aria-label="Acesso sem aprovação"><i></i></button>
+  </div>
+
+  <div class="peachbox">
+    <div style="display:flex;justify-content:space-between;align-items:center">
+      <div><b style="font-size:16px">PIN de acesso</b><div class="mono" id="pin-dots" style="font-weight:600;font-size:22px;margin-top:6px">••••</div></div>
+      <button type="button" class="btn" id="change-pin" style="background:var(--cor);color:#12141A;width:112px;height:44px;font-size:14px">Alterar PIN</button>
+    </div>
+    <p style="color:var(--sub);font-size:13px;line-height:18px;margin-top:10px">Sem PIN definido, o acesso sem<br>aprovação fica desligado.</p>
+  </div>
+
+  </div>
+
+  <div class="tabpanel" role="tabpanel" id="panel-geral" aria-labelledby="tab-geral" style="flex:1;min-height:0" hidden>
+  <div class="rowline">
+    <div><div class="t">Nome do computador</div><p class="d">Para renomear, use o lápis ao lado do nome no client.</p></div>
+    <input class="input" id="settings-name" readonly style="width:200px;height:48px;border-radius:12px" />
+  </div>
+  <div class="rowline">
+    <div><div class="t">Iniciar com o Windows</div><p class="d">Abre o Órbita sozinho ao ligar o PC, só na bandeja.</p></div>
+    <button type="button" class="tgl" id="settings-start" aria-label="Iniciar com o Windows"><i></i></button>
+  </div>
+  <div class="rowline">
+    <div><div class="t">Atualizar automaticamente</div><p class="d">Baixa e instala novas versões do Órbita.</p></div>
+    <button type="button" class="tgl" id="settings-update" aria-label="Atualizar automaticamente"><i></i></button>
+  </div>
+  <div class="rowline" style="border-bottom:none">
+    <div><div class="t">Qualidade da tela</div><p class="d">Ajusta nitidez e fluidez da transmissão.</p></div>
+    <div id="settings-quality" style="display:flex;gap:8px">
+      <button type="button" class="btn btn-ghost" data-value="LOW" style="width:auto;height:44px;padding:0 18px;font-size:14px">Baixa</button>
+      <button type="button" class="btn btn-ghost" data-value="MEDIUM" style="width:auto;height:44px;padding:0 18px;font-size:14px">Média</button>
+      <button type="button" class="btn btn-ghost" data-value="HIGH" style="width:auto;height:44px;padding:0 18px;font-size:14px">Alta</button>
+    </div>
+  </div>
+
+  </div>
+
+  <!-- altura reservada: Salvar não muda de lugar quando o erro aparece -->
+  <p class="error" id="settings-error" role="alert" style="display:block;min-height:18px"></p>
+  <button type="submit" class="btn btn-vio" style="height:54px;font-size:16px;margin-top:10px">Salvar</button>
+  <p style="text-align:center;margin-top:10px"><span class="link" id="settings-cancel" style="font-size:14px">Cancelar</span></p>
 </form>
 
 <div class="modal-backdrop" id="pin-modal">
@@ -36,10 +82,14 @@
     <h2>Definir PIN</h2>
     <label for="pin-new">Novo PIN (4 a 8 dígitos)</label>
     <input class="input" id="pin-new" inputmode="numeric" autocomplete="off" />
+    <div style="height:20px"></div>
     <label for="pin-confirm">Confirmar PIN</label>
     <input class="input" id="pin-confirm" inputmode="numeric" autocomplete="off" />
     <p class="error" id="pin-error" role="alert"></p>
-    <div class="row"><button type="button" class="btn ghost" id="pin-cancel">Cancelar</button><button type="submit" class="btn primary">Salvar PIN</button></div>
+    <div class="btnrow" style="margin-top:8px">
+      <button type="button" class="btn btn-ghost" id="pin-cancel" style="height:50px;font-size:15px">Cancelar</button>
+      <button type="submit" class="btn btn-vio" style="height:50px;font-size:15px">Salvar PIN</button>
+    </div>
   </form>
 </div>
 <script src="common.js"></script>
@@ -59,17 +109,55 @@
     $(unitId).value = String(unit);
   }
   function fieldsToSeconds(valueId, unitId) {
-    return Math.max(1, parseInt($(valueId).value || "1", 10)) * parseInt($(unitId).value, 10);
+    const raw = $(valueId).value.trim();
+    if (!/^\d+$/.test(raw)) return NaN;
+    const value = parseInt(raw, 10);
+    return value * parseInt($(unitId).value, 10);
+  }
+  // Mesmos limites do clamp do backend (save_settings): aceitar 5-120s,
+  // ociosidade 60–86400s. Fora disso, mensagem clara e não salva.
+  const DURATION_LIMITS = [
+    { valueId: "consent-value", unitId: "consent-unit", min: 5, max: 120,
+      message: "Tempo para aceitar conexão: entre 5 segundos e 2 minutos." },
+    { valueId: "inactivity-value", unitId: "inactivity-unit", min: 60, max: 86400,
+      message: "Encerrar sessão ociosa: entre 1 minuto e 24 horas." },
+  ];
+  function validateDurations() {
+    let firstInvalid = null;
+    for (const limit of DURATION_LIMITS) {
+      const seconds = fieldsToSeconds(limit.valueId, limit.unitId);
+      const invalid = !Number.isFinite(seconds) || seconds < limit.min || seconds > limit.max;
+      $(limit.valueId).classList.toggle("invalid", invalid);
+      $(limit.valueId).setAttribute("aria-invalid", invalid ? "true" : "false");
+      if (invalid && !firstInvalid) firstInvalid = limit;
+    }
+    return firstInvalid;
+  }
+  for (const limit of DURATION_LIMITS) {
+    for (const id of [limit.valueId, limit.unitId]) {
+      $(id).addEventListener("input", () => {
+        $(limit.valueId).classList.remove("invalid");
+        $("settings-error").textContent = "";
+      });
+    }
+  }
+  function paintQuality() {
+    document.querySelectorAll("#settings-quality button").forEach(b => {
+      const on = b.dataset.value === (state && state.quality);
+      b.className = "btn " + (on ? "btn-vio" : "btn-ghost");
+      b.style.cssText = "width:auto;height:44px;padding:0 18px;font-size:14px";
+    });
   }
 
   (async () => {
     state = await invoke("get_state");
     $("settings-name").value = state.computer_name || "";
+    $("pin-dots").textContent = state.has_pin ? "••••" : "—";
+    $("change-pin").textContent = state.has_pin ? "Alterar PIN" : "Definir PIN";
     setToggle("settings-start", "start", state.start_with_system);
     setToggle("settings-update", "update", state.auto_update);
     setToggle("settings-unattended", "unattended", state.unattended_enabled);
-    document.querySelectorAll("#settings-quality span").forEach(s =>
-      s.classList.toggle("on", s.dataset.value === state.quality));
+    paintQuality();
     durationToFields(state.consent_timeout_seconds, "consent-value", "consent-unit");
     durationToFields(state.inactivity_timeout_seconds, "inactivity-value", "inactivity-unit");
   })();
@@ -79,14 +167,10 @@
   $("settings-unattended").addEventListener("click", () => {
     const on = !toggles.unattended;
     setToggle("settings-unattended", "unattended", on);
-    // PIN obrigatório: ligar sem PIN definido pede na hora; cancelar desliga.
     if (on && state && !state.has_pin && !pendingPin) openPinModal(true);
   });
-  document.querySelectorAll("#settings-quality span").forEach(s =>
-    s.addEventListener("click", () => {
-      document.querySelectorAll("#settings-quality span").forEach(x => x.classList.remove("on"));
-      s.classList.add("on");
-    }));
+  document.querySelectorAll("#settings-quality button").forEach(b =>
+    b.addEventListener("click", () => { state.quality = b.dataset.value; paintQuality(); }));
 
   function openPinModal(required) {
     pinRequired = required;
@@ -105,16 +189,47 @@
     if (!/^\d{4,8}$/.test(pin)) { $("pin-error").textContent = "O PIN precisa ter de 4 a 8 dígitos."; return; }
     if (pin !== $("pin-confirm").value.trim()) { $("pin-error").textContent = "Os PINs não conferem."; return; }
     pendingPin = pin;
+    $("pin-dots").textContent = "••••";
     $("pin-modal").classList.remove("open");
   });
+
+  const TABS = ["acesso", "geral"];
+  function activateTab(name, focus) {
+    for (const tab of TABS) {
+      const selected = tab === name;
+      $("tab-" + tab).setAttribute("aria-selected", selected ? "true" : "false");
+      $("tab-" + tab).tabIndex = selected ? 0 : -1;
+      $("panel-" + tab).hidden = !selected;
+    }
+    if (focus) $("tab-" + name).focus();
+  }
+  for (const tab of TABS) {
+    $("tab-" + tab).addEventListener("click", () => activateTab(tab, false));
+    $("tab-" + tab).addEventListener("keydown", (e) => {
+      const i = TABS.indexOf(tab);
+      if (e.key === "ArrowRight") activateTab(TABS[(i + 1) % TABS.length], true);
+      else if (e.key === "ArrowLeft") activateTab(TABS[(i + TABS.length - 1) % TABS.length], true);
+      else if (e.key === "Home") activateTab(TABS[0], true);
+      else if (e.key === "End") activateTab(TABS[TABS.length - 1], true);
+      else return;
+      e.preventDefault();
+    });
+  }
 
   $("settings-cancel").addEventListener("click", () => showWindow("close"));
   $("settings-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("settings-error").textContent = "";
+    const invalid = validateDurations();
+    if (invalid) {
+      $("settings-error").textContent = invalid.message;
+      activateTab("acesso", false);
+      $(invalid.valueId).focus();
+      return;
+    }
     try {
       await invoke("save_settings", { payload: {
-        quality: document.querySelector("#settings-quality span.on")?.dataset.value || "MEDIUM",
+        quality: state.quality || "MEDIUM",
         start_with_system: toggles.start,
         auto_update: toggles.update,
         unattended_enabled: toggles.unattended,

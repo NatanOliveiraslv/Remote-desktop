@@ -11,9 +11,9 @@ import {
   CloseIcon,
   ExpandIcon,
   KeyboardIcon,
-  MenuIcon,
   MinusIcon,
   MoveIcon,
+  OrbitaSymbol,
   PlusIcon,
   ShrinkIcon,
   UploadIcon,
@@ -33,6 +33,7 @@ const DOUBLE_TAP_DELAY_MS = 500;
 const DOUBLE_TAP_MAX_DIST = 40;
 
 interface RemoteScreenProps {
+  computerId: string;
   computerName: string;
   status: ConnectionStatus;
   statusMessage: string;
@@ -106,6 +107,7 @@ function toRemoteCoords(
  * frame e, depois, a tela do PC com uma barra de controles flutuante.
  */
 export function RemoteScreen({
+  computerId,
   computerName,
   status,
   statusMessage,
@@ -168,7 +170,7 @@ export function RemoteScreen({
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
 
-  const fileTransfer = useFileTransfer(remoteSessionId, canControl);
+  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId);
 
   useEffect(() => {
     if (!window.matchMedia) return;
@@ -667,6 +669,25 @@ export function RemoteScreen({
         onContextMenu={(event) => event.preventDefault()}
       />
 
+      {/* Input de arquivo sempre montado, fora do bloco hasFrame/menu:
+          se a conexão cair com o seletor aberto no celular, o input
+          não pode sair do DOM — senão o arquivo escolhido se perde
+          e nada é enviado quando a conexão volta. O envio em si
+          aguarda o canal reconectar (useFileTransfer). */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        hidden
+        onChange={(event) => {
+          const file = event.target.files?.[0];
+          event.target.value = "";
+          if (file) {
+            setIsControlsOpen(false);
+            void fileTransfer.sendFile(file);
+          }
+        }}
+      />
+
       {touchRipple && (
         <span
           key={touchRipple.id}
@@ -681,18 +702,28 @@ export function RemoteScreen({
           {!isControlsOpen ? (
             <button
               type="button"
-              className="session-menu-trigger"
+              className={`session-menu-trigger ${isMobile ? "session-menu-trigger-icon-only" : ""}`}
               onClick={() => setIsControlsOpen(true)}
               aria-label="Abrir menu de controles"
               title="Abrir controles da sessão"
             >
-              <MenuIcon size={20} />
+              <OrbitaSymbol size={28} />
+              {/* No celular, só o ícone: o nome do PC ocupava a tela
+                  da sessão (pedido do Natan). Desktop mantém nome. */}
+              {!isMobile && (
+                <>
+                  <span className="session-menu-name">{computerName}</span>
+                  <span className="session-menu-chevron" aria-hidden="true">
+                    ⌄
+                  </span>
+                </>
+              )}
               <span className="session-menu-dot" />
             </button>
           ) : (
             <aside className="session-sidebar" aria-label="Controles da sessão">
               <div className="sidebar-header">
-                <span className="badge-dot dot-online" />
+                <OrbitaSymbol size={28} />
                 <div className="sidebar-title-group">
                   <span className="toolbar-name">{computerName}</span>
                   <span className="toolbar-status">Conectado</span>
@@ -710,7 +741,9 @@ export function RemoteScreen({
 
               <div className="sidebar-meta" title="Quadros por segundo e latência de ponta a ponta">
                 <span>Desempenho</span>
-                <span>{fps} FPS · {latencyMs ?? "–"} ms</span>
+                <span className="sidebar-perf">
+                  {fps} FPS · {latencyMs ?? "–"} ms
+                </span>
               </div>
 
               <div className="sidebar-section">
@@ -778,19 +811,6 @@ export function RemoteScreen({
               </div>
 
               <div className="sidebar-actions">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  hidden
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = "";
-                    if (file) {
-                      setIsControlsOpen(false);
-                      void fileTransfer.sendFile(file);
-                    }
-                  }}
-                />
                 <button
                   type="button"
                   className="sidebar-btn"
@@ -837,7 +857,7 @@ export function RemoteScreen({
                 </button>
 
                 <button type="button" className="btn btn-danger" onClick={onDisconnect}>
-                  Desconectar
+                  Encerrar sessão
                 </button>
               </div>
             </aside>
@@ -880,6 +900,7 @@ export function RemoteScreen({
         </>
       ) : (
         <div className="session-loading">
+          <OrbitaSymbol size={64} />
           <div className="spinner" role="status" aria-label="Carregando" />
 
           <div className="session-loading-text">

@@ -1,10 +1,22 @@
-# Agent em Rust
+# Órbita — agent em Rust
 
 Migração do agent (issue #30), na ordem decidida: Rust → WebRTC (#23) →
 modo game (#34). O agent Java continua oficial até a paridade (Fase 2)
 ser validada.
 
-## Estado (2026-12-19)
+## Estado (2026-12-21)
+
+- **Órbita + bandeja/instalador (issue #18)**: o agent se chama
+  **Órbita** (ícone Portal em órbita, telas claro/dark na identidade
+  aprovada), fica na **bandeja do sistema** (fechar a janela principal
+  minimiza pra bandeja; menu com abrir, configurações, pausar/retomar
+  acesso e sair; status online/offline no tooltip), **inicia com o
+  Windows** se o toggle das Configurações estiver ligado (abre só na
+  bandeja) e tem **instalador NSIS** (abaixo).
+- **Paridade validada e mergeada** (PR #35, issue #30 fechada):
+  transferência de arquivos com progresso/SHA-256 e reconexão com
+  recuperação de sessão validadas ao vivo. Falta das fases seguintes:
+  credenciais criptografadas em repouso e auto-update (#27).
 
 - **Fase 0 — spike validado** (2026-12-18): login, cadastro, WebSocket
   online no client atual e captura 1920x1080 (~16 FPS com biblioteca
@@ -56,3 +68,25 @@ do Rust instalado para rodar.
 ```powershell
 cargo test -p agent-core
 ```
+
+## Instalador (Windows)
+
+O instalador é gerado pelo Tauri (NSIS, instalação por usuário, sem
+pedir administrador). Pré-requisito além dos de rodar: a CLI do Tauri.
+
+```powershell
+cargo install tauri-cli --version "^2"
+cd remote-agent-rust\agent-desktop
+cargo tauri build
+```
+
+O instalador sai em
+`remote-agent-rust\target\release\bundle\nsis\Órbita_1.0.0_x64-setup.exe`.
+Ele instala o `Órbita.exe` na pasta do usuário, cria atalho no menu
+Iniciar e o desinstalador (Configurações → Aplicativos → Órbita).
+Os dados (configurações e cadastro do computador) ficam fora da pasta
+do programa, na pasta de dados do aplicativo do usuário
+(`%APPDATA%\com.br.remote-agent`), então atualizar ou desinstalar não
+apaga o cadastro. O instalador ainda não é assinado: o Windows pode
+mostrar o aviso do SmartScreen ("Mais informações" → "Executar assim
+mesmo").

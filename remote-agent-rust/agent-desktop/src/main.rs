@@ -1,5 +1,6 @@
-//! Agent desktop em Rust (Tauri) — Fase 2: paridade com o agent Java.
-//! Telas do layout v2 aprovado, ligadas ao `agent-core`.
+//! Órbita — agent desktop em Rust (Tauri).
+//! Telas da prévia aprovada (identidade Órbita), ligadas ao `agent-core`.
+//! Bandeja, iniciar com o sistema e instalador NSIS (issue #18).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -12,18 +13,33 @@ use agent_core::consent::{decide, ConsentDecision};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
 use agent_core::files::{
-    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher,
-    FileMessage, IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
+    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher, FileMessage,
+    IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
 };
 use agent_core::protocol::{AgentMessage, ServerMessage};
 use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
 use tokio::sync::mpsc;
 
 const AGENT_VERSION: &str = "1.0.0";
+
+// Overlay de sessão (388px da prévia): sem progresso 116px; com a barra
+// de arquivo, o conteúdo soma ~209px (padding 20+20, borda 2+2, linha
+// do topo ~18, progresso 12+17+10+36+8+15, botões 14+36), então a
+// janela cresce pra 212px pra não cortar (overflow hidden no HTML).
+const OVERLAY_WIDTH: f64 = 388.0;
+const OVERLAY_HEIGHT: f64 = 116.0;
+const OVERLAY_HEIGHT_PROGRESS: f64 = 212.0;
+// Recolhido, o overlay é só uma alça escura no topo da tela: ele
+// expande ao passar o mouse e recolhe ao sair (pedido do Natan).
+const OVERLAY_COLLAPSED_WIDTH: f64 = 148.0;
+const OVERLAY_COLLAPSED_HEIGHT: f64 = 22.0;
 
 #[derive(Default)]
 struct AppState {
@@ -189,40 +205,41 @@ fn epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Janelas separadas por tela, como o layout v2 aprovado:
+/// Janelas separadas por tela, tamanhos da prévia Órbita aprovada
+/// (altura interna = prévia − 44 da barra de janela nativa):
 /// (label, página, título, largura, altura).
 fn window_spec(page: &str) -> Option<(&'static str, &'static str, &'static str, f64, f64)> {
     Some(match page {
-        "login" => ("login", "login.html", "Remote Agent", 380.0, 560.0),
+        "login" => ("login", "login.html", "órbita agent", 460.0, 680.0),
         "create-account" => (
             "create-account",
             "create-account.html",
-            "Criar conta — Remote Agent",
-            380.0,
-            640.0,
+            "órbita agent",
+            460.0,
+            820.0,
         ),
-        "register" => ("register", "register.html", "Remote Agent", 380.0, 520.0),
-        "main" => ("main", "main.html", "Remote Agent", 380.0, 540.0),
+        "register" => ("register", "register.html", "órbita agent", 520.0, 396.0),
+        "main" => ("main", "main.html", "órbita agent", 520.0, 596.0),
         "settings" => (
             "settings",
             "settings.html",
-            "Configurações — Remote Agent",
-            460.0,
-            780.0,
+            "órbita agent",
+            560.0,
+            676.0,
         ),
         "consent" => (
             "consent",
             "consent.html",
-            "Pedido de acesso remoto",
+            "órbita agent",
             460.0,
-            240.0,
+            436.0,
         ),
         "file-consent" => (
             "file-consent",
             "file-consent.html",
-            "Solicitação de envio de arquivo",
+            "órbita agent",
             460.0,
-            380.0,
+            436.0,
         ),
         _ => return None,
     })
@@ -240,7 +257,7 @@ fn open_window(app: &AppHandle, page: &str) -> Option<tauri::WebviewWindow> {
         tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::App(file.into()))
             .title(title)
             .inner_size(width, height)
-            .resizable(page == "settings")
+            .resizable(false)
             .center();
     if page == "consent" || page == "file-consent" {
         builder = builder.always_on_top(true);
@@ -280,7 +297,13 @@ async fn show_window(page: String, app: AppHandle, window: tauri::WebviewWindow)
     };
     open_window(&app, &page);
     if page != "settings" && window.label() != label {
-        let _ = window.close();
+        if window.label() == "main" {
+            // Fechar a principal só minimiza pra bandeja; ao sair da
+            // conta ela precisa sumir de verdade.
+            let _ = window.destroy();
+        } else {
+            let _ = window.close();
+        }
     }
 }
 
@@ -318,6 +341,7 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
                             guard.last_connection_error = None;
                         }
                         eprintln!("[agent] conectado");
+                        update_tray(&app_handle);
                         let _ = app_handle.emit("agent-event", "connected");
                     }
                     AgentEvent::ConnectionFailed(kind) => {
@@ -334,6 +358,7 @@ fn start_connection(app: &AppHandle, state: &mut AppState) {
                             guard.connected_since = None;
                         }
                         end_session(&app_handle);
+                        update_tray(&app_handle);
                         let _ = app_handle.emit("agent-event", "disconnected");
                     }
                     AgentEvent::Message(message) => {
@@ -536,7 +561,10 @@ fn set_allow_access(allow: bool, app: AppHandle, state: State<'_, SharedState>) 
     } else {
         stop_connection(&mut guard);
     }
-    ui_state(&guard)
+    let state = ui_state(&guard);
+    drop(guard);
+    update_tray(&app);
+    state
 }
 
 #[derive(Deserialize)]
@@ -574,6 +602,7 @@ fn save_settings(
     guard.settings.inactivity_timeout_seconds =
         payload.inactivity_timeout_seconds.clamp(60, 86_400);
     persist_settings(&app, &guard.settings);
+    apply_autostart(&app, guard.settings.start_with_system);
     // Reconecta para aplicar (o handler lê a config na conexão).
     start_connection(&app, &mut guard);
     Ok(ui_state(&guard))
@@ -735,29 +764,67 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     }
 }
 
+/// Nome de exibição de quem pediu a sessão: primeiro nome quando é a
+/// própria conta (mesmo mapeamento da tela de consentimento), nunca o
+/// e-mail cru se der pra evitar.
+fn display_name(app: &AppHandle, requested_by: &str) -> String {
+    let state = app.state::<SharedState>();
+    let guard = state.lock().unwrap();
+    match (
+        guard.settings.account_first_name.as_deref(),
+        guard.settings.account_email.as_deref(),
+    ) {
+        (Some(first_name), Some(email)) if !first_name.is_empty() && email == requested_by => {
+            first_name.to_string()
+        }
+        _ => requested_by.to_string(),
+    }
+}
+
+/// Percent-encode mínimo pro parâmetro ?who= do overlay (nome pode ter
+/// espaço/acento; e-mail pode ter +).
+fn encode_query_value(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(byte as char)
+            }
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
 fn open_overlay(app: &AppHandle, requested_by: &str) {
     if app.get_webview_window("overlay").is_some() {
         return;
     }
-    let who = requested_by.replace(' ', "%20");
+    let who = encode_query_value(&display_name(app, requested_by));
     let builder = tauri::WebviewWindowBuilder::new(
         app,
         "overlay",
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
-    .title("Sessão remota")
-    .inner_size(660.0, 72.0)
+    .title("Sessão remota — Órbita")
+    .inner_size(OVERLAY_COLLAPSED_WIDTH, OVERLAY_COLLAPSED_HEIGHT)
     .resizable(false)
     .decorations(false)
+    // Janela transparente e sem sombra: sem isso, os cantos do
+    // cartão arredondado mostravam uma borda branca quadrada.
+    .transparent(true)
+    .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true);
     if let Ok(window) = builder.build() {
-        // Canto superior direito do monitor principal.
+        // Alça recolhida no centro do topo do monitor principal;
+        // passar o mouse nela expande o bloco (ele é arrastável
+        // pelo cabeçalho depois de expandido).
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let x = (size.width as f64 / scale) - 660.0 - 16.0;
-            let _ = window.set_position(tauri::LogicalPosition::new(x, 16.0));
+            let x = ((size.width as f64 / scale) - OVERLAY_COLLAPSED_WIDTH) / 2.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, 0.0));
         }
         let _ = window.show();
     }
@@ -767,6 +834,39 @@ fn close_overlay(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
         let _ = window.close();
     }
+}
+
+/// Expande/recolhe o overlay (hover na alça do topo), mantendo o
+/// centro horizontal onde ele estiver — inclusive se o usuário
+/// arrastou o bloco para outro lugar da tela.
+#[tauri::command]
+fn set_overlay_expanded(app: AppHandle, expanded: bool, progress: bool) {
+    let Some(window) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let (width, height) = if expanded {
+        (
+            OVERLAY_WIDTH,
+            if progress {
+                OVERLAY_HEIGHT_PROGRESS
+            } else {
+                OVERLAY_HEIGHT
+            },
+        )
+    } else {
+        (OVERLAY_COLLAPSED_WIDTH, OVERLAY_COLLAPSED_HEIGHT)
+    };
+    if let (Ok(position), Ok(size), Ok(scale)) = (
+        window.outer_position(),
+        window.inner_size(),
+        window.scale_factor(),
+    ) {
+        let current_width = size.width as f64 / scale;
+        let x = position.x as f64 / scale + (current_width - width) / 2.0;
+        let y = position.y as f64 / scale;
+        let _ = window.set_position(tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)));
+    }
+    let _ = window.set_size(tauri::LogicalSize::new(width, height));
 }
 
 fn end_session(app: &AppHandle) {
@@ -787,7 +887,11 @@ fn end_session(app: &AppHandle) {
 }
 
 #[tauri::command]
-async fn consent_response(accept: bool, app: AppHandle, state: State<'_, SharedState>) -> Result<(), String> {
+async fn consent_response(
+    accept: bool,
+    app: AppHandle,
+    state: State<'_, SharedState>,
+) -> Result<(), String> {
     let pending = {
         let mut guard = state.lock().unwrap();
         guard.pending_session.take()
@@ -848,8 +952,198 @@ fn screen_size() -> (u32, u32) {
 
 /// Captura e transmite frames no formato de tiles que o client atual
 /// entende (ver DirtyRectEngine.java): header de 16 bytes + tiles JPEG.
-/// Por enquanto todo frame é keyframe com todos os tiles; o diff de
-/// tiles sujos entra como otimização depois.
+///
+/// Correção de 2026-12-22 (revisão): a primeira tentativa de estabilizar
+/// o FPS piorou tudo no PC do usuário (log em %TEMP%\orbita-fps.log:
+/// captura despencando pra ~1/s e largura travada em 960). Causas:
+/// (1) a resolução adaptativa forçava resize do frame inteiro a cada
+/// captura — o resize genérico da crate `image`, mesmo Nearest, custa
+/// centenas de ms num notebook fraco; como o custo medido incluía o
+/// resize, a escala só descia e nunca voltava (qualidade destruída sem
+/// recuperar FPS); (2) o pacing por deadline somava um período a um
+/// deadline já futuro a cada frame pesado, inserindo ~um período de
+/// espera extra em voltas alternadas. Esta versão volta ao caminho
+/// comprovado pré-correção (preset respeitado, sem resize quando o
+/// frame já cabe, pacing simples sleep(50ms - trabalho), encode por
+/// chunks) e mantém só o inofensivo: heartbeat de tela estática pro
+/// contador de FPS ser honesto, backpressure sem confirmar hashes,
+/// keyframe periódico espaçado e o diagnóstico [fps] a cada 5 s.
+/// Captura GDI própria, já no tamanho alvo do preset.
+///
+/// Por quê (log do usuário, 2026-12-22, preset Baixa = largura 960):
+/// o caminho via xcap capturava 1920×1080 inteiro (BitBlt + GetDIBits
+/// + conversão BGRA→RGBA do frame todo, alocando DC/bitmap/buffer a
+/// cada volta) e depois o `resize` genérico da crate `image` encolhia
+/// o frame inteiro de novo — 180–330 ms por volta mesmo com 1–2 tiles
+/// sujas, FPS ~5. Aqui o `StretchBlt` entrega direto em 960×540 numa
+/// DIB section reutilizada (sem GetDIBits, sem alocação por frame);
+/// só resta copiar os pixels trocando B↔R. Se qualquer chamada GDI
+/// falhar, o loop cai pro caminho xcap + downscale manual rápido.
+#[cfg(windows)]
+struct GdiCapture {
+    desktop_dc: windows::Win32::Graphics::Gdi::HDC,
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+}
+
+// A DIB section só é tocada pela thread de captura que a criou.
+#[cfg(windows)]
+unsafe impl Send for GdiCapture {}
+
+#[cfg(windows)]
+impl GdiCapture {
+    fn new(width: u32, height: u32) -> Option<Self> {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, CreateDIBSection, GetDC, ReleaseDC, SelectObject,
+            SetStretchBltMode, BITMAPINFO, BITMAPINFOHEADER, COLORONCOLOR, DIB_RGB_COLORS,
+        };
+        unsafe {
+            let desktop_dc = GetDC(None);
+            if desktop_dc.is_invalid() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(desktop_dc);
+            if mem_dc.is_invalid() {
+                ReleaseDC(None, desktop_dc);
+                return None;
+            }
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: 0, // BI_RGB
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(
+                mem_dc,
+                &info,
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .ok()?;
+            if bitmap.is_invalid() || bits.is_null() {
+                return None;
+            }
+            SelectObject(mem_dc, windows::Win32::Graphics::Gdi::HGDIOBJ::from(bitmap));
+            // COLORONCOLOR ≈ o Nearest que o resize antigo fazia,
+            // sem custo de filtro; qualidade do preset intacta.
+            SetStretchBltMode(mem_dc, COLORONCOLOR);
+            Some(Self {
+                desktop_dc,
+                mem_dc,
+                bitmap,
+                bits: bits.cast(),
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Captura o retângulo (x, y, src_w, src_h) da tela já reduzido
+    /// pro tamanho da DIB, escrevendo RGBA em `out` (reutilizado).
+    fn capture(&mut self, x: i32, y: i32, src_w: u32, src_h: u32, out: &mut Vec<u8>) -> bool {
+        use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, StretchBlt, SRCCOPY};
+        unsafe {
+            let ok = if src_w == self.width && src_h == self.height {
+                BitBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    self.desktop_dc,
+                    x,
+                    y,
+                    SRCCOPY,
+                )
+                .is_ok()
+            } else {
+                StretchBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    self.width as i32,
+                    self.height as i32,
+                    self.desktop_dc,
+                    x,
+                    y,
+                    src_w as i32,
+                    src_h as i32,
+                    SRCCOPY,
+                )
+                .as_bool()
+            };
+            if !ok {
+                return false;
+            }
+            let _ = GdiFlush();
+            let pixels = (self.width * self.height) as usize;
+            out.resize(pixels * 4, 0);
+            let src = std::slice::from_raw_parts(self.bits.cast::<u32>(), pixels);
+            let dst = std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), pixels);
+            for (d, s) in dst.iter_mut().zip(src.iter()) {
+                // BGRA -> RGBA com alfa opaco.
+                *d = (*s & 0xFF00_FF00) | ((*s >> 16) & 0xFF) | ((*s << 16) & 0x00FF_0000)
+                    | 0xFF00_0000;
+            }
+            true
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GdiCapture {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, ReleaseDC};
+        unsafe {
+            let _ = DeleteObject(windows::Win32::Graphics::Gdi::HGDIOBJ::from(self.bitmap));
+            let _ = DeleteDC(self.mem_dc);
+            ReleaseDC(None, self.desktop_dc);
+        }
+    }
+}
+
+/// Downscale nearest manual (fallback xcap): cópia de pixels u32 com
+/// passo inteiro, sem o resize genérico da crate `image` (que custava
+/// centenas de ms por frame num notebook fraco).
+#[cfg(windows)]
+fn downscale_nearest(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out: &mut Vec<u8>,
+) {
+    out.resize((dst_w * dst_h * 4) as usize, 0);
+    let src_px: &[u32] = unsafe {
+        std::slice::from_raw_parts(src.as_ptr().cast::<u32>(), (src_w * src_h) as usize)
+    };
+    let dst_px: &mut [u32] = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), (dst_w * dst_h) as usize)
+    };
+    for dy in 0..dst_h {
+        let sy = (dy as u64 * src_h as u64 / dst_h as u64) as u32;
+        let src_row = (sy * src_w) as usize;
+        let dst_row = (dy * dst_w) as usize;
+        for dx in 0..dst_w {
+            let sx = (dx as u64 * src_w as u64 / dst_w as u64) as u32;
+            dst_px[dst_row + dx as usize] = src_px[src_row + sx as usize];
+        }
+    }
+}
+
 #[cfg(windows)]
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
@@ -857,7 +1151,8 @@ fn capture_loop(
     force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quality: QualityPreset,
 ) {
-    use std::io::Cursor;
+    use std::io::{Cursor, Write as _};
+    use std::sync::atomic::Ordering::Relaxed;
 
     let monitors = match xcap::Monitor::all() {
         Ok(m) => m,
@@ -868,34 +1163,84 @@ fn capture_loop(
     };
     let tile_size: u32 = 256;
     // Diff de tiles por hash (sem copiar o frame inteiro a cada volta):
-    // só envia os que mudaram; keyframe no início e a cada ~5s.
+    // só envia os que mudaram; keyframe no início, sob pedido e a
+    // cada 15 s como rede de segurança.
     let mut previous_hashes: Vec<u64> = Vec::new();
-    let mut frame_count: u64 = 0;
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+    let mut last_keyframe = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    // Diagnóstico discreto a cada 5 s: terminal (debug) e arquivo em
+    // %TEMP%\orbita-fps.log (release não tem console). Custo: uma
+    // linha formatada a cada 5 s.
+    let log_path = std::env::temp_dir().join("orbita-fps.log");
+    let _ = std::fs::write(&log_path, "[fps] início da sessão\n");
+    let mut stats_since = std::time::Instant::now();
+    let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) = (0u64, 0u64, 0u64, 0u64);
+    let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) = (0f64, 0f64, 0u64, 0u64);
+    // Tempos por etapa pra provar onde o tempo vai: captura bruta,
+    // resize (só fallback xcap) e diff/hash.
+    let (mut st_raw_ms, mut st_resize_ms, mut st_diff_ms) = (0f64, 0f64, 0f64);
+    let mut st_width: u32;
+    // Geometria da tela e tamanho alvo do preset (teto, nunca alvo
+    // de redução adaptativa: largura 960 = preset Baixa salvo).
+    let (mon_x, mon_y) = (monitor.x(), monitor.y());
+    let (src_w, src_h) = (monitor.width(), monitor.height());
+    let width = src_w.min(quality.max_width());
+    let height = if src_w > width {
+        src_h * width / src_w
+    } else {
+        src_h
+    };
+    let mut gdi = GdiCapture::new(width, height);
+    let mut raw_frame: Vec<u8> = Vec::new();
+    let mut hashes: Vec<u64> = Vec::new();
+    let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
+
+    while !stop.load(Relaxed) {
         let started = std::time::Instant::now();
-        let Ok(frame) = monitor.capture_image() else {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            continue;
+        let capture_ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let raw_started = std::time::Instant::now();
+        let mut resize_ms = 0f64;
+        let captured = match gdi.as_mut() {
+            Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
+            None => false,
         };
-        let mut image = image::DynamicImage::ImageRgba8(frame);
-        if image.width() > quality.max_width() {
-            let height = image.height() * quality.max_width() / image.width();
-            image = image.resize(
-                quality.max_width(),
-                height,
-                image::imageops::FilterType::Nearest,
-            );
+        if !captured {
+            // Fallback xcap (GDI indisponível/falhou): captura nativa
+            // + downscale manual rápido, nunca o resize da `image`.
+            gdi = None;
+            let Ok(frame) = monitor.capture_image() else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            };
+            if frame.width() == width && frame.height() == height {
+                raw_frame = frame.into_raw();
+            } else {
+                let resize_started = std::time::Instant::now();
+                downscale_nearest(
+                    frame.as_raw(),
+                    frame.width(),
+                    frame.height(),
+                    width,
+                    height,
+                    &mut raw_frame,
+                );
+                resize_ms = resize_started.elapsed().as_secs_f64() * 1000.0;
+            }
         }
-        let rgba = image.to_rgba8();
-        let (width, height) = (rgba.width(), rgba.height());
+        st_raw_ms += raw_started.elapsed().as_secs_f64() * 1000.0 - resize_ms;
+        st_resize_ms += resize_ms;
+        st_width = width;
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
-        let keyframe = force_keyframe.swap(false, std::sync::atomic::Ordering::Relaxed)
-            || frame_count % 60 == 0
+        let keyframe = force_keyframe.load(Relaxed)
+            || last_keyframe.elapsed() >= std::time::Duration::from_secs(15)
             || previous_hashes.len() != (cols * rows) as usize;
-        frame_count += 1;
+        st_captures += 1;
 
-        let raw = rgba.as_raw();
+        let diff_started = std::time::Instant::now();
+        let raw = &raw_frame;
         let stride = (width * 4) as usize;
         let tile_hash = |col: u32, row: u32| -> u64 {
             // FNV-1a amostrado: lê 1 a cada 16 bytes da tile.
@@ -914,8 +1259,8 @@ fn capture_loop(
             hash
         };
 
-        let mut hashes: Vec<u64> = Vec::with_capacity((cols * rows) as usize);
-        let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
+        hashes.clear();
+        dirty_coords.clear();
         for row in 0..rows {
             for col in 0..cols {
                 let hash = tile_hash(col, row);
@@ -926,84 +1271,174 @@ fn capture_loop(
                 hashes.push(hash);
             }
         }
-        previous_hashes = hashes;
+        st_diff_ms += diff_started.elapsed().as_secs_f64() * 1000.0;
+        let capture_ms = started.elapsed().as_secs_f64() * 1000.0;
+        st_capture_ms += capture_ms;
+
+        let header = |keyframe: bool, tile_count: usize| -> Vec<u8> {
+            let mut payload = Vec::with_capacity(16);
+            payload.extend_from_slice(&capture_ts_ms.to_be_bytes());
+            payload.extend_from_slice(&(width as u16).to_be_bytes());
+            payload.extend_from_slice(&(height as u16).to_be_bytes());
+            payload.extend_from_slice(&(tile_size as u16).to_be_bytes());
+            payload.push(if keyframe { 1 } else { 0 });
+            payload.push(tile_count.min(255) as u8);
+            payload
+        };
+
         if dirty_coords.is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            continue;
-        }
-
-        // Encode JPEG das tiles sujas em paralelo (uma thread por núcleo).
-        let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
-        let quality_factor = if dirty_ratio > 0.7 {
-            0.55
-        } else if dirty_ratio > 0.4 {
-            0.75
-        } else {
-            1.0
-        };
-        let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
-        let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
-            let x = col * tile_size;
-            let y = row * tile_size;
-            let w = tile_size.min(width - x);
-            let h = tile_size.min(height - y);
-            let tile = image::imageops::crop_imm(&rgba, x, y, w, h).to_image();
-            let mut jpeg = Vec::new();
-            let mut cursor = Cursor::new(&mut jpeg);
-            let encoder =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
-            match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
-                Ok(()) => Some((col, row, jpeg)),
-                Err(_) => None,
+            // Tela estática: frame vazio de 16 bytes pro FPS e a
+            // latência do client refletirem a taxa real de captura,
+            // sem enviar pixel nenhum.
+            previous_hashes.clone_from(&hashes);
+            match commands.try_send(AgentCommand::Binary(header(false, 0))) {
+                Ok(()) => st_heartbeats += 1,
+                Err(_) if commands.is_closed() => break,
+                Err(_) => {}
             }
-        };
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(dirty_coords.len().max(1));
-        let chunk = dirty_coords.len().div_ceil(threads);
-        let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = dirty_coords
-                .chunks(chunk)
-                .map(|coords| {
-                    scope.spawn(move || {
-                        coords
-                            .iter()
-                            .filter_map(|(col, row)| encode_tile(*col, *row))
-                            .collect::<Vec<_>>()
+        } else if commands.max_capacity() - commands.capacity() >= 4 {
+            // Backpressure: rede/relay atrás do ritmo. Descarta o
+            // frame SEM confirmar os hashes; a próxima captura
+            // redetecta tudo que mudou em vez de enfileirar vídeo
+            // velho. (descartados=0 no log do colapso: não era isto.)
+            st_dropped += 1;
+        } else {
+            let encode_started = std::time::Instant::now();
+            // Encode JPEG das tiles sujas em paralelo (uma thread
+            // por núcleo), caminho original pré-correção.
+            let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
+            let quality_factor = if dirty_ratio > 0.7 {
+                0.55
+            } else if dirty_ratio > 0.4 {
+                0.75
+            } else {
+                1.0
+            };
+            let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+            let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
+                let x = col * tile_size;
+                let y = row * tile_size;
+                let w = tile_size.min(width - x);
+                let h = tile_size.min(height - y);
+                // Copia as linhas da tile do frame bruto (sem crop
+                // genérico da crate `image`).
+                let mut tile_raw = Vec::with_capacity((w * h * 4) as usize);
+                for ty in 0..h {
+                    let start = (((y + ty) * width + x) * 4) as usize;
+                    tile_raw.extend_from_slice(&raw_frame[start..start + (w * 4) as usize]);
+                }
+                let tile = image::RgbaImage::from_raw(w, h, tile_raw)?;
+                let mut jpeg = Vec::new();
+                let mut cursor = Cursor::new(&mut jpeg);
+                let encoder =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
+                match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
+                    Ok(()) => Some((col, row, jpeg)),
+                    Err(_) => None,
+                }
+            };
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(dirty_coords.len().max(1));
+            let chunk = dirty_coords.len().div_ceil(threads);
+            let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = dirty_coords
+                    .chunks(chunk)
+                    .map(|coords| {
+                        scope.spawn(move || {
+                            coords
+                                .iter()
+                                .filter_map(|(col, row)| encode_tile(*col, *row))
+                                .collect::<Vec<_>>()
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
+            st_dirty += dirty.len() as u64;
 
-        let mut payload = Vec::new();
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        payload.extend_from_slice(&timestamp.to_be_bytes());
-        payload.extend_from_slice(&(width as u16).to_be_bytes());
-        payload.extend_from_slice(&(height as u16).to_be_bytes());
-        payload.extend_from_slice(&(tile_size as u16).to_be_bytes());
-        payload.push(if keyframe { 1 } else { 0 });
-        payload.push(dirty.len().min(255) as u8);
-        for (col, row, jpeg) in &dirty {
-            let w = tile_size.min(width - col * tile_size);
-            let h = tile_size.min(height - row * tile_size);
-            payload.push(*col as u8);
-            payload.push(*row as u8);
-            payload.extend_from_slice(&(w as u16).to_be_bytes());
-            payload.extend_from_slice(&(h as u16).to_be_bytes());
-            payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
-            payload.extend_from_slice(jpeg);
+            let mut payload = header(keyframe, dirty.len());
+            for (col, row, jpeg) in &dirty {
+                let w = tile_size.min(width - col * tile_size);
+                let h = tile_size.min(height - row * tile_size);
+                payload.push(*col as u8);
+                payload.push(*row as u8);
+                payload.extend_from_slice(&(w as u16).to_be_bytes());
+                payload.extend_from_slice(&(h as u16).to_be_bytes());
+                payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+                payload.extend_from_slice(jpeg);
+            }
+            let payload_len = payload.len() as u64;
+            match commands.try_send(AgentCommand::Binary(payload)) {
+                Ok(()) => {
+                    st_sent += 1;
+                    st_bytes += payload_len;
+                    // Só confirma os hashes com o frame aceito e
+                    // completo; senão a próxima captura reenvia.
+                    if dirty.len() == dirty_coords.len() {
+                        previous_hashes.clone_from(&hashes);
+                    }
+                    if keyframe {
+                        last_keyframe = std::time::Instant::now();
+                        force_keyframe.store(false, Relaxed);
+                    }
+                }
+                Err(_) if commands.is_closed() => break,
+                Err(_) => st_dropped += 1,
+            }
         }
-        if commands.try_send(AgentCommand::Binary(payload)).is_err() && commands.is_closed() {
-            break;
+
+        if stats_since.elapsed() >= std::time::Duration::from_secs(5) {
+            let secs = stats_since.elapsed().as_secs_f64();
+            let per_capture = |total: f64| {
+                if st_captures > 0 {
+                    (total / st_captures as f64).round() as i64
+                } else {
+                    0
+                }
+            };
+            let line = format!(
+                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}",
+                st_captures as f64 / secs,
+                per_capture(st_capture_ms),
+                per_capture(st_raw_ms),
+                per_capture(st_resize_ms),
+                per_capture(st_diff_ms),
+                if gdi.is_some() { "GDI" } else { "xcap" },
+                st_sent as f64 / secs,
+                st_heartbeats as f64 / secs,
+                if st_sent > 0 { (st_encode_ms / st_sent as f64).round() as i64 } else { 0 },
+                if st_sent > 0 { st_dirty as f64 / st_sent as f64 } else { 0.0 },
+                (st_bytes as f64 / secs / 1024.0).round() as i64,
+                st_dropped,
+                st_width,
+            );
+            eprintln!("{line}");
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+                let _ = writeln!(file, "{line}");
+            }
+            stats_since = std::time::Instant::now();
+            st_captures = 0;
+            st_sent = 0;
+            st_heartbeats = 0;
+            st_dropped = 0;
+            st_capture_ms = 0.0;
+            st_raw_ms = 0.0;
+            st_resize_ms = 0.0;
+            st_diff_ms = 0.0;
+            st_encode_ms = 0.0;
+            st_dirty = 0;
+            st_bytes = 0;
         }
+
+        // Pacing simples e comprovado: completa o período de 50 ms
+        // com sleep; frame pesado não espera nada (sem deadline, sem
+        // giro, sem espera extra em voltas alternadas).
         let elapsed = started.elapsed();
         let target = std::time::Duration::from_millis(50); // até ~20 FPS
         if elapsed < target {
@@ -1117,7 +1552,6 @@ fn key_from_code(code: &str) -> Option<enigo::Key> {
 #[cfg(not(windows))]
 fn inject_input(_message: ServerMessage) {}
 
-
 // ---------- Transferência de arquivos ----------
 
 fn downloads_dir() -> PathBuf {
@@ -1190,18 +1624,14 @@ fn emit_progress(
             "message": message,
         }),
     );
-    if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.set_size(tauri::LogicalSize::new(660.0, 150.0));
-    }
+    // Quem redimensiona é a página do overlay: recolhido (hover
+    // fora), o progresso não pode expandir o bloco sozinho.
     if finished {
         // Some depois de 3s e a janela encolhe de volta (layout 7c).
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let _ = app_handle.emit("file-progress", serde_json::Value::Null);
-            if let Some(window) = app_handle.get_webview_window("overlay") {
-                let _ = window.set_size(tauri::LogicalSize::new(660.0, 72.0));
-            }
         });
     }
 }
@@ -1396,7 +1826,10 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
         FileEvent::Message(FileMessage::Cancel { transfer_id }) => {
             cancel_transfer_local(app, &transfer_id, false);
         }
-        FileEvent::Message(FileMessage::Complete { transfer_id, sha256 }) => {
+        FileEvent::Message(FileMessage::Complete {
+            transfer_id,
+            sha256,
+        }) => {
             finish_incoming_file(app, &transfer_id, &sha256);
         }
         FileEvent::Message(FileMessage::Error { message }) => {
@@ -1850,8 +2283,166 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, SharedState>) -> Resul
     Ok(())
 }
 
+// ---- Bandeja + iniciar com o sistema (issue #18) ----
+
+/// Itens do menu da bandeja que mudam de texto conforme o estado.
+struct TrayHandles {
+    status: MenuItem<tauri::Wry>,
+    pause: MenuItem<tauri::Wry>,
+}
+
+type SharedTray = Mutex<Option<TrayHandles>>;
+
+/// Liga/desliga o início automático com o sistema (registro do
+/// Windows / LaunchAgent / autostart, via plugin). Erro não é fatal:
+/// a preferência continua salva e é reaplicada na próxima abertura.
+fn apply_autostart(app: &AppHandle, enabled: bool) {
+    let autolaunch = app.autolaunch();
+    let result = if enabled {
+        autolaunch.enable()
+    } else {
+        autolaunch.disable()
+    };
+    if let Err(error) = result {
+        eprintln!("[agent] falha ao ajustar início com o sistema: {error}");
+    }
+}
+
+/// Reflete online/offline/pausado no tooltip e no menu da bandeja.
+fn update_tray(app: &AppHandle) {
+    let Some(tray_state) = app.try_state::<SharedTray>() else {
+        return;
+    };
+    let (status_text, pause_text, tooltip) = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let guard = state.lock().unwrap();
+        if !guard.settings.allow_remote_access {
+            (
+                "Acesso pausado".to_string(),
+                "Retomar acesso".to_string(),
+                "Órbita — acesso pausado".to_string(),
+            )
+        } else if guard.connected {
+            (
+                "Online · pronto para receber acesso".to_string(),
+                "Pausar acesso".to_string(),
+                "Órbita — online".to_string(),
+            )
+        } else {
+            (
+                "Offline — tentando reconectar".to_string(),
+                "Pausar acesso".to_string(),
+                "Órbita — offline".to_string(),
+            )
+        }
+    };
+    if let Some(handles) = tray_state.lock().unwrap().as_ref() {
+        let _ = handles.status.set_text(status_text);
+        let _ = handles.pause.set_text(pause_text);
+    }
+    if let Some(tray) = app.tray_by_id("orbita-tray") {
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
+
+fn open_home_window(app: &AppHandle) {
+    let registered = app
+        .try_state::<SharedState>()
+        .map(|state| state.lock().unwrap().credentials.is_some())
+        .unwrap_or(false);
+    open_window(app, if registered { "main" } else { "login" });
+}
+
+fn toggle_allow_access(app: &AppHandle) {
+    let Some(state) = app.try_state::<SharedState>() else {
+        return;
+    };
+    let mut guard = state.lock().unwrap();
+    guard.settings.allow_remote_access = !guard.settings.allow_remote_access;
+    persist_settings(app, &guard.settings);
+    if guard.settings.allow_remote_access {
+        start_connection(app, &mut guard);
+    } else {
+        stop_connection(&mut guard);
+    }
+    drop(guard);
+    update_tray(app);
+    let _ = app.emit("agent-event", "allow-access-changed");
+}
+
+fn setup_tray(app: &AppHandle) {
+    let status = MenuItem::with_id(app, "status", "Offline", false, None::<&str>);
+    let open = MenuItem::with_id(app, "open", "Abrir Órbita", true, None::<&str>);
+    let settings = MenuItem::with_id(app, "settings", "Configurações", true, None::<&str>);
+    let pause = MenuItem::with_id(app, "pause", "Pausar acesso", true, None::<&str>);
+    let quit = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>);
+    let separator = PredefinedMenuItem::separator(app);
+    let (Ok(status), Ok(open), Ok(settings), Ok(pause), Ok(quit), Ok(separator)) =
+        (status, open, settings, pause, quit, separator)
+    else {
+        eprintln!("[agent] falha ao montar o menu da bandeja");
+        return;
+    };
+    let Ok(menu) = Menu::with_items(
+        app,
+        &[
+            &status, &separator, &open, &settings, &pause, &separator, &quit,
+        ],
+    ) else {
+        eprintln!("[agent] falha ao montar o menu da bandeja");
+        return;
+    };
+    app.manage::<SharedTray>(Mutex::new(Some(TrayHandles { status, pause })));
+    let mut builder = TrayIconBuilder::with_id("orbita-tray")
+        .tooltip("Órbita")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => open_home_window(app),
+            "settings" => {
+                open_window(app, "settings");
+            }
+            "pause" => toggle_allow_access(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            } = event
+            {
+                open_home_window(tray.app_handle());
+            }
+            let _ = MouseButtonState::Up;
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    if let Err(error) = builder.build(app) {
+        eprintln!("[agent] falha ao criar ícone na bandeja: {error}");
+    }
+    update_tray(app);
+}
+
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
+        .on_window_event(|window, event| {
+            // Fechar a janela principal minimiza pra bandeja; sair de
+            // verdade é pelo menu da bandeja ("Sair").
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let state = load_state(&handle);
@@ -1868,7 +2459,19 @@ fn main() {
                     start_connection(&handle, &mut guard);
                 }
             }
-            open_window(&handle, if registered { "main" } else { "login" });
+            // Preferência salva manda no início com o sistema.
+            let start_with_system = {
+                let managed = app.state::<SharedState>();
+                let enabled = managed.lock().unwrap().settings.start_with_system;
+                enabled
+            };
+            apply_autostart(&handle, start_with_system);
+            setup_tray(&handle);
+            // Aberto pelo início automático: fica só na bandeja.
+            let minimized = std::env::args().any(|arg| arg == "--minimized");
+            if !(minimized && registered) {
+                open_window(&handle, if registered { "main" } else { "login" });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1886,7 +2489,8 @@ fn main() {
             show_window,
             file_consent_response,
             pick_and_send_file,
-            cancel_transfer
+            cancel_transfer,
+            set_overlay_expanded
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o agent desktop");

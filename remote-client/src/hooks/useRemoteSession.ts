@@ -9,7 +9,10 @@ import {
 } from "../utils/sessionRecovery";
 import type { RecoverableSession } from "../utils/sessionRecovery";
 
-// Janela usada para calcular o FPS exibido ao vivo.
+// Janela usada para calcular o FPS exibido ao vivo. O agent manda um
+// frame vazio (0 tiles) no ritmo da captura quando a tela está
+// estática, então o número é a taxa real de captura/atualização —
+// antes, tela parada derrubava o FPS pra 2–3 sem problema nenhum.
 const FPS_WINDOW_MS = 1000;
 // Keepalive: sem tráfego, navegadores móveis/proxies derrubam o
 // WebSocket ocioso em segundos (ex.: com o seletor de arquivos aberto).
@@ -37,7 +40,7 @@ type ServerMessage = {
 const SERVER_ERRORS: Record<string, string> = {
   "Computer offline": "O computador está offline.",
   "Computer already has an active session": "Este computador já está em uso em outra sessão.",
-  "Agent disconnected": "O Agent do computador foi desconectado.",
+  "Agent disconnected": "O computador foi desconectado.",
   "Invalid or inactive remote session": "A sessão remota não está mais ativa.",
   "Failed to initiate remote session": "Não foi possível iniciar a sessão remota.",
   "Access denied": "Você não tem permissão para acessar este computador.",
@@ -223,7 +226,7 @@ export function useRemoteSession(): RemoteSessionState {
     }
 
     setStatus("connecting");
-    setStatusMessage(resumeSessionId ? "Retomando sessão..." : "Conectando ao servidor...");
+    setStatusMessage(resumeSessionId ? "Retomando sessão…" : "Conectando…");
 
     // O navegador não envia headers no WebSocket, então a autenticação
     // usa um ticket de uso único: pede um em POST /ws/ticket e o envia
@@ -248,7 +251,7 @@ export function useRemoteSession(): RemoteSessionState {
         }
         if (resumeSessionId) clearRecoverableSession();
         setStatus("error");
-        setStatusMessage("Não foi possível acessar o servidor.");
+        setStatusMessage("Não foi possível conectar. Tente novamente.");
         return;
       }
     }
@@ -310,8 +313,13 @@ export function useRemoteSession(): RemoteSessionState {
             if (canvas && ctx && socketRef.current === owner) {
               await paintTilesToCanvas(canvas, ctx, frame);
               if (socketRef.current === owner) {
-                hasFrameRef.current = true;
-                setHasFrame(true);
+                // Frame vazio (heartbeat de tela estática) não conta
+                // como imagem: se o keyframe se perdeu, o pedido de
+                // keyframe continua valendo.
+                if (frame.tiles.length > 0) {
+                  hasFrameRef.current = true;
+                  setHasFrame(true);
+                }
                 if (frame.isKeyframe) droppedTilesRef.current = false;
               }
             }
@@ -351,7 +359,7 @@ export function useRemoteSession(): RemoteSessionState {
           }, 10_000);
           return;
         }
-        setStatusMessage("Servidor conectado. Solicitando acesso...");
+        setStatusMessage("Solicitando acesso…");
 
         socket.send(
           JSON.stringify({
@@ -430,7 +438,7 @@ export function useRemoteSession(): RemoteSessionState {
           case "CONNECTING":
             setStatus("connecting");
             setStatusMessage(
-              "Solicitação enviada. Aguardando resposta do Agent..."
+              "Solicitação enviada. Aguardando o computador responder…"
             );
 
             if (data.remoteSessionId) {
@@ -543,7 +551,7 @@ export function useRemoteSession(): RemoteSessionState {
               resetSession();
               setStatus("error");
               setStatusMessage(
-                "Não foi possível abrir a conexão. Verifique se o servidor está em execução e tente novamente."
+                "Não foi possível abrir a conexão. Verifique sua internet e tente novamente."
               );
             });
           return;
@@ -560,7 +568,7 @@ export function useRemoteSession(): RemoteSessionState {
         resetSession();
         setStatus("error");
         setStatusMessage(
-          "Não foi possível abrir a conexão. Verifique se o servidor está em execução e tente novamente."
+          "Não foi possível abrir a conexão. Verifique sua internet e tente novamente."
         );
       };
 
@@ -620,7 +628,7 @@ export function useRemoteSession(): RemoteSessionState {
         setStatusMessage(
           event.wasClean
             ? "Conexão encerrada."
-            : "Conexão interrompida pelo servidor."
+            : "Conexão interrompida."
         );
       };
     }

@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import type { Computer, PageMetadata } from "../api/computers";
-import { ChevronIcon, MonitorIcon } from "./icons";
+import {
+  ApprovalIcon,
+  LockIcon,
+  MonitorIcon,
+  PencilIcon,
+  PhoneIcon,
+  TrashIcon,
+} from "./icons";
 
 interface ComputerListProps {
   computers: Computer[];
@@ -32,11 +39,17 @@ function describe(computer: Computer): string {
   return [
     computer.operatingSystem,
     computer.agentVersion && `Agent v${computer.agentVersion}`,
-    computer.unattendedEnabled && "PIN ativo",
     !computer.online && formatLastSeen(computer.lastSeenAt),
   ]
     .filter(Boolean)
     .join(" · ");
+}
+
+// O backend ainda não informa o tipo do dispositivo: quando informar
+// (deviceType "phone"), o ícone vira celular; sem o campo, computador.
+function isPhone(computer: Computer): boolean {
+  const type = computer.deviceType?.toLowerCase();
+  return type === "phone" || type === "mobile" || type === "celular";
 }
 
 export function ComputerList({
@@ -50,24 +63,11 @@ export function ComputerList({
   page,
   onPageChange,
 }: ComputerListProps) {
-  const [menuFor, setMenuFor] = useState<string | null>(null);
   const [renameTarget, setRenameTarget] = useState<Computer | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [deleteTarget, setDeleteTarget] = useState<Computer | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const menuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!menuFor) return;
-    function onClickOutside(event: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
-        setMenuFor(null);
-      }
-    }
-    document.addEventListener("mousedown", onClickOutside);
-    return () => document.removeEventListener("mousedown", onClickOutside);
-  }, [menuFor]);
 
   async function handleRenameSubmit(event: React.FormEvent) {
     event.preventDefault();
@@ -139,78 +139,87 @@ export function ComputerList({
 
       <ul className="pc-list">
         {computers.map((computer) => (
-          <li key={computer.id} className="pc-item">
-            <button
-              type="button"
-              className="pc-row"
-              disabled={!computer.online}
-              title={computer.online ? undefined : "Computador offline"}
-              onClick={() => onSelect(computer)}
-            >
-              <span className="pc-icon">
-                <MonitorIcon />
-              </span>
+          <li
+            key={computer.id}
+            className={`pc-row ${computer.online ? "" : "pc-row-offline"}`}
+          >
+            <span className={`pc-icon ${computer.online ? "" : "pc-icon-offline"}`}>
+              {isPhone(computer) ? (
+                <PhoneIcon size={32} />
+              ) : (
+                <MonitorIcon size={32} />
+              )}
+            </span>
 
-              <span className="pc-info">
-                <span className="pc-name">{computer.nameComputer}</span>
-                <span className="pc-meta">{describe(computer)}</span>
-              </span>
-
+            <span className="pc-info">
               <span
-                className={`badge ${computer.online ? "badge-online" : "badge-offline"}`}
+                className={`pc-status ${computer.online ? "pc-status-online" : ""}`}
               >
                 <span className="badge-dot" />
-                {computer.online ? "Online" : "Offline"}
+                {computer.online ? "ONLINE" : "OFFLINE"}
               </span>
+              <span className="pc-name-row">
+                <span className="pc-name">{computer.nameComputer}</span>
+                <button
+                  type="button"
+                  className="pc-icon-button"
+                  aria-label={`Renomear ${computer.nameComputer}`}
+                  title="Renomear"
+                  onClick={() => {
+                    setActionError(null);
+                    setRenameValue(computer.nameComputer);
+                    setRenameTarget(computer);
+                  }}
+                >
+                  <PencilIcon size={19} />
+                </button>
+                <button
+                  type="button"
+                  className="pc-icon-button pc-icon-button-danger"
+                  aria-label={`Remover ${computer.nameComputer}`}
+                  title="Remover"
+                  onClick={() => {
+                    setActionError(null);
+                    setDeleteTarget(computer);
+                  }}
+                >
+                  <TrashIcon size={19} />
+                </button>
+              </span>
+              <span className="pc-meta">{describe(computer)}</span>
+              <span className="access-badge">
+                {computer.unattendedEnabled ? (
+                  <>
+                    <LockIcon size={18} />
+                    PIN
+                  </>
+                ) : (
+                  <>
+                    <ApprovalIcon size={18} />
+                    Aprovação
+                  </>
+                )}
+              </span>
+            </span>
 
-              {computer.online && <ChevronIcon className="pc-chevron" size={20} />}
-            </button>
-
-            <div
-              className="pc-menu-wrap"
-              ref={menuFor === computer.id ? menuRef : undefined}
-            >
+            {computer.online ? (
               <button
                 type="button"
-                className="pc-menu-button"
-                aria-label={`Opções de ${computer.nameComputer}`}
-                aria-haspopup="menu"
-                aria-expanded={menuFor === computer.id}
-                onClick={() =>
-                  setMenuFor(menuFor === computer.id ? null : computer.id)
-                }
+                className="btn btn-ink pc-connect"
+                onClick={() => onSelect(computer)}
               >
-                ⋮
+                Conectar
               </button>
-              {menuFor === computer.id && (
-                <div className="pc-menu" role="menu">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setMenuFor(null);
-                      setActionError(null);
-                      setRenameValue(computer.nameComputer);
-                      setRenameTarget(computer);
-                    }}
-                  >
-                    Renomear
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    className="pc-menu-danger"
-                    onClick={() => {
-                      setMenuFor(null);
-                      setActionError(null);
-                      setDeleteTarget(computer);
-                    }}
-                  >
-                    Remover
-                  </button>
-                </div>
-              )}
-            </div>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-outline pc-connect"
+                disabled
+                title="Computador offline"
+              >
+                Offline
+              </button>
+            )}
           </li>
         ))}
       </ul>
@@ -294,9 +303,9 @@ export function ComputerList({
             <h2 id="delete-modal-title">Remover computador?</h2>
             <p className="modal-description">
               <strong>{deleteTarget.nameComputer}</strong> será removido da sua
-              lista, o acesso do Agent será revogado e, se ele estiver online,
-              a conexão cai na hora. Para usar de novo, será preciso cadastrar
-              o computador outra vez no Agent.
+              lista e o acesso dele será revogado: se estiver online, a
+              conexão cai na hora. Para usar de novo, será preciso cadastrar
+              o computador outra vez nele.
             </p>
             {actionError && (
               <div className="notice notice-error" role="alert">

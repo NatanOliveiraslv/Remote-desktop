@@ -6,9 +6,12 @@ import { Sha256 } from "../utils/sha256";
 const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB (limite do relay)
 const MAX_BUFFERED_BYTES = 1024 * 1024; // backpressure: fila curta no celular (memória)
 const KEEPALIVE_MS = 20_000;
-// Tempo máximo aguardando o canal reabrir/re-registrar ao enviar
-// (ex.: página suspensa no seletor de arquivos do celular).
-const CHANNEL_WAIT_MS = 30_000;
+// Envio escolhido com o canal caído (ex.: página suspensa no seletor
+// de arquivos do celular) fica pendente e é (re)enviado sozinho quando
+// o canal volta — sem desistir aos 30s e sem pedir para escolher de
+// novo. O teto abaixo só encerra se a reconexão nunca acontecer.
+const PENDING_SEND_MAX_MS = 120_000;
+const PENDING_RETRY_MS = 3_000;
 // Sem nenhuma mensagem por esse tempo, o socket é considerado morto
 // (meio-aberto após suspensão) e é forçado a reconectar.
 const STALE_MS = 25_000;
@@ -86,6 +89,122 @@ function clearPendingUpload(motivo: string) {
   console.info("[arquivos] marcador de envio limpo:", motivo);
 }
 
+// Envio pendente FORA do ciclo de vida do componente: o
+// RemoteScreen desmonta quando a sessão cai de vez (status
+// disconnected/error) e a página pode recarregar com o seletor
+// aberto no celular (aba descartada). Guardar o File só num ref do
+// hook perdia o envio nesses dois caminhos — era a causa do
+// "foi interrompido... selecione de novo" mesmo com a conexão
+// voltando. Agora: memória do módulo (sobrevive a desmontar/
+// remontar na mesma página) + IndexedDB (sobrevive ao reload;
+// o Blob é restaurado e enviado sozinho na retomada).
+interface PendingSend {
+  file: File;
+  queuedAt: number;
+  remoteSessionId: string | null;
+  computerId: string | null;
+}
+let modulePendingSend: PendingSend | null = null;
+// Geração do pendente: um put no IndexedDB que termina depois do
+// envio já ter acabado não pode ressuscitar a entrada.
+let pendingGeneration = 0;
+
+const IDB_NAME = "orbita-file-transfer";
+const IDB_STORE = "pending";
+const IDB_KEY = "upload";
+// Pendente restaurado só vale se for recente: arquivo escolhido
+// há muito tempo não é enviado de surpresa numa sessão nova.
+const PENDING_RESTORE_MAX_MS = 30 * 60_000;
+
+interface StoredPendingSend {
+  remoteSessionId: string | null;
+  computerId: string | null;
+  fileName: string;
+  fileType: string;
+  blob: Blob;
+  queuedAt: number;
+}
+
+function idbOpen(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        req.result.createObjectStore(IDB_STORE);
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbPutPending(pending: PendingSend, generation: number) {
+  const db = await idbOpen();
+  if (!db) {
+    console.warn("[arquivos] IndexedDB indisponível: envio pendente só em memória");
+    return;
+  }
+  const value: StoredPendingSend = {
+    remoteSessionId: pending.remoteSessionId,
+    computerId: pending.computerId,
+    fileName: pending.file.name,
+    fileType: pending.file.type,
+    blob: pending.file,
+    queuedAt: pending.queuedAt,
+  };
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(value, IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  db.close();
+  if (generation !== pendingGeneration) {
+    // O envio acabou enquanto gravava: apaga para não ressuscitar.
+    await idbDeletePending();
+    return;
+  }
+  console.info("[arquivos] envio pendente gravado no IndexedDB:", pending.file.name);
+}
+
+async function idbGetPending(): Promise<StoredPendingSend | null> {
+  const db = await idbOpen();
+  if (!db) return null;
+  const value = await new Promise<StoredPendingSend | null>((resolve) => {
+    try {
+      const req = db.transaction(IDB_STORE, "readonly").objectStore(IDB_STORE).get(IDB_KEY);
+      req.onsuccess = () => resolve((req.result as StoredPendingSend) ?? null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+  db.close();
+  return value;
+}
+
+async function idbDeletePending() {
+  const db = await idbOpen();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    try {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).delete(IDB_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+  db.close();
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
@@ -102,7 +221,7 @@ function generateUuid(): string {
   return bytesToUuid(bytes);
 }
 
-export function useFileTransfer(remoteSessionId: string | null, enabled: boolean) {
+export function useFileTransfer(remoteSessionId: string | null, enabled: boolean, computerId?: string | null) {
   const [channelReady, setChannelReady] = useState(false);
   const [incomingRequest, setIncomingRequest] = useState<IncomingFileRequest | null>(null);
   const [activeTransfer, setActiveTransfer] = useState<ActiveTransferUi | null>(null);
@@ -128,9 +247,14 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   // for uma versão antiga que não envia a confirmação: após 30s, considera
   // enviado (comportamento anterior) em vez de travar a UI.
   const confirmTimeoutRef = useRef<number | null>(null);
-  // Espelho síncrono de channelReady + fila de quem aguarda o canal.
+  // Espelho síncrono de channelReady.
   const channelReadyRef = useRef(false);
-  const readyWaitersRef = useRef<Array<() => void>>([]);
+  // Arquivo escolhido aguardando o canal (re)abrir, ou interrompido
+  // por queda no meio do pedido/envio: sobrevive à reconexão da
+  // sessão/canal e é reenviado no próximo FILE_CHANNEL_READY.
+  // Só sai daqui em sucesso, recusa, cancelamento ou teto de espera.
+  const pendingSendRef = useRef<PendingSend | null>(null);
+  const pendingRetryRef = useRef<number | null>(null);
   const lastMessageAtRef = useRef(0);
   // Reconexão imediata (sem esperar o backoff), definida no efeito.
   const reconnectNowRef = useRef<(() => void) | null>(null);
@@ -138,23 +262,138 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
   function setReady(ready: boolean) {
     channelReadyRef.current = ready;
     setChannelReady(ready);
-    if (ready) {
-      const waiters = readyWaitersRef.current;
-      readyWaitersRef.current = [];
-      waiters.forEach((resolve) => resolve());
+  }
+
+  function clearPendingRetry() {
+    if (pendingRetryRef.current !== null) {
+      window.clearTimeout(pendingRetryRef.current);
+      pendingRetryRef.current = null;
     }
   }
 
-  function waitForChannel(timeoutMs: number): Promise<boolean> {
-    if (channelReadyRef.current) return Promise.resolve(true);
-    reconnectNowRef.current?.();
-    return new Promise((resolve) => {
-      const timer = window.setTimeout(() => resolve(channelReadyRef.current), timeoutMs);
-      readyWaitersRef.current.push(() => {
-        window.clearTimeout(timer);
-        resolve(true);
-      });
+  // Fim definitivo do envio pendente (sucesso/recusa/falha/cancelamento).
+  function finishPendingSend(motivo: string) {
+    console.info("[arquivos] envio pendente encerrado:", motivo);
+    pendingSendRef.current = null;
+    if (modulePendingSend) modulePendingSend = null;
+    pendingGeneration++;
+    void idbDeletePending();
+    clearPendingRetry();
+    clearPendingUpload(motivo);
+  }
+
+  // Registra o pendente no ref, na memória do módulo e no
+  // IndexedDB (este último sem bloquear o envio).
+  function setPendingSend(pending: PendingSend) {
+    pendingSendRef.current = pending;
+    modulePendingSend = pending;
+    const generation = ++pendingGeneration;
+    void idbPutPending(pending, generation);
+  }
+
+  function showWaitingBanner(file: File, label: string) {
+    setActiveTransfer({
+      transferId: "aguardando-canal",
+      fileName: file.name,
+      direction: "upload",
+      statusLabel: label,
+      progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: file.size,
     });
+  }
+
+  // Tenta de novo em alguns segundos (ex.: canal do computador ainda
+  // offline) até o teto; depois avisa em vez de sumir em silêncio.
+  function schedulePendingRetry() {
+    clearPendingRetry();
+    const pending = pendingSendRef.current;
+    if (!pending) return;
+    if (Date.now() - pending.queuedAt > PENDING_SEND_MAX_MS) {
+      const name = pending.file.name;
+      finishPendingSend("canal não reconectou");
+      setActiveTransfer(null);
+      showNotice(`Não foi possível enviar ${name}: a conexão não voltou. Selecione o arquivo de novo para tentar outra vez.`);
+      return;
+    }
+    pendingRetryRef.current = window.setTimeout(() => {
+      pendingRetryRef.current = null;
+      if (!pendingSendRef.current) return;
+      if (!startPendingSend()) {
+        reconnectNowRef.current?.();
+        schedulePendingRetry();
+      }
+    }, PENDING_RETRY_MS);
+  }
+
+  // Envia (ou reenvia) o arquivo pendente se o canal estiver pronto.
+  // O pendente só é limpo na confirmação/recusa/falha: se a conexão
+  // cair depois do pedido, o próximo canal pronto reenvia sozinho.
+  function startPendingSend(): boolean {
+    const pending = pendingSendRef.current;
+    const socket = socketRef.current;
+    if (!pending || outgoingRef.current) return false;
+    if (!remoteSessionId || !channelReadyRef.current || !socket || socket.readyState !== WebSocket.OPEN) {
+      console.info(
+        "[arquivos] envio pendente aguardando:",
+        !remoteSessionId ? "sem sessão" : !socket ? "sem canal" : socket.readyState !== WebSocket.OPEN ? "canal fechado" : "canal não registrado"
+      );
+      return false;
+    }
+    clearPendingRetry();
+    const transferId = generateUuid();
+    // O pedido vai imediatamente: o SHA-256 é calculado durante o
+    // envio e segue no FILE_TRANSFER_COMPLETE.
+    outgoingRef.current = { transferId, file: pending.file, cancelled: false };
+    setActiveTransfer({
+      transferId,
+      fileName: pending.file.name,
+      direction: "upload",
+      statusLabel: "Aguardando aprovação...",
+      progressPercent: 0,
+      bytesTransferred: 0,
+      totalBytes: pending.file.size,
+    });
+    try {
+      socket.send(
+        JSON.stringify({
+          type: "FILE_TRANSFER_REQUEST",
+          remoteSessionId,
+          transferId,
+          fileName: pending.file.name,
+          fileSize: pending.file.size,
+          sha256: "",
+        })
+      );
+      console.info("[arquivos] pedido de envio (re)enviado:", pending.file.name);
+      return true;
+    } catch {
+      outgoingRef.current = null;
+      showWaitingBanner(pending.file, "Reconectando canal de arquivos...");
+      schedulePendingRetry();
+      return false;
+    }
+  }
+
+  // Queda no meio do pedido/envio: para o stream atual, mas mantém o
+  // arquivo pendente para reenviar quando o canal voltar.
+  function interruptOutgoing(motivo: string) {
+    const out = outgoingRef.current;
+    if (out) {
+      out.cancelled = true;
+      outgoingRef.current = null;
+    }
+    clearConfirmTimeout();
+    const pending = pendingSendRef.current;
+    if (pending) {
+      // O teto de espera conta da interrupção, não da seleção:
+      // arquivo grande que caiu no fim do envio ainda tem a
+      // janela inteira para a conexão voltar.
+      pending.queuedAt = Date.now();
+      console.info("[arquivos] envio interrompido, aguardando reconexão:", motivo);
+      showWaitingBanner(pending.file, "Reconectando canal de arquivos...");
+      schedulePendingRetry();
+    }
   }
 
   function clearConfirmTimeout() {
@@ -168,7 +407,9 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     if (!enabled || !remoteSessionId) {
       setReady(false);
       setIncomingRequest(null);
-      setActiveTransfer(null);
+      // Envio pendente aguardando reconexão mantém o banner; só
+      // limpa transferência que não tem retomada.
+      if (!pendingSendRef.current) setActiveTransfer(null);
       return;
     }
 
@@ -188,24 +429,56 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       }, delay);
     }
 
-    // Reload no meio do envio/seletor: avisa claramente em vez de o
-    // arquivo simplesmente não ir. Só é reload de verdade se o
-    // marcador foi gravado por outra carga de página (pageId
-    // diferente): reconexão da sessão ou remontagem do hook ao
-    // voltar do seletor, na mesma página, NÃO é reload — nesse caso
-    // o marcador continua valendo (o usuário ainda pode estar
-    // selecionando/enviando) e nenhum aviso aparece.
+    // Restaura envio pendente que sobreviveu à queda: primeiro a
+    // memória do módulo (desmontagem/remontagem na mesma página),
+    // depois o IndexedDB (reload com o seletor aberto). Só adota
+    // se for do mesmo computador/sessão e recente. O aviso
+    // "selecione de novo" só aparece se nada puder ser restaurado
+    // E a página tiver recarregado de verdade (marcador de outra
+    // carga) — antes ele disparava também na remontagem, mesmo
+    // com a conexão voltando, porque o File morava num ref.
     const mark = loadPendingUpload();
-    if (mark) {
-      const mesmaPagina = mark.pageId === PAGE_INSTANCE_ID;
-      console.info(
-        "[arquivos] marcador lido na ativação do canal:",
-        mark.stage,
-        mesmaPagina ? "(mesma página, sem aviso)" : "(outra página: reload)"
-      );
-      if (!mesmaPagina && !outgoingRef.current) {
-        clearPendingUpload("reload detectado na retomada");
-        if (mark.remoteSessionId === remoteSessionId) {
+    void (async () => {
+      const matches = (pending: { remoteSessionId: string | null; computerId: string | null }) =>
+        (computerId && pending.computerId === computerId) ||
+        (remoteSessionId && pending.remoteSessionId === remoteSessionId);
+      let restored: PendingSend | null = null;
+      if (modulePendingSend && matches(modulePendingSend)) {
+        restored = modulePendingSend;
+        console.info("[arquivos] envio pendente restaurado da memória:", restored.file.name);
+      } else {
+        const stored = await idbGetPending();
+        if (cancelled) return;
+        if (stored && Date.now() - stored.queuedAt > PENDING_RESTORE_MAX_MS) {
+          console.info("[arquivos] envio pendente antigo descartado:", stored.fileName);
+          await idbDeletePending();
+        } else if (stored && matches(stored)) {
+          restored = {
+            file: new File([stored.blob], stored.fileName, { type: stored.fileType }),
+            queuedAt: Date.now(),
+            remoteSessionId,
+            computerId: computerId ?? stored.computerId,
+          };
+          console.info("[arquivos] envio pendente restaurado do IndexedDB:", restored.file.name);
+        } else if (stored) {
+          console.info("[arquivos] envio pendente de outro computador mantido:", stored.fileName);
+        }
+      }
+      if (cancelled) return;
+      if (restored && !outgoingRef.current) {
+        restored.queuedAt = Date.now();
+        pendingSendRef.current = restored;
+        modulePendingSend = restored;
+        showWaitingBanner(restored.file, "Reconectando canal de arquivos...");
+        if (!startPendingSend()) schedulePendingRetry();
+        return;
+      }
+      if (mark && mark.pageId !== PAGE_INSTANCE_ID && !outgoingRef.current && !pendingSendRef.current) {
+        // Reload de verdade e nada restaurável (ex.: IndexedDB
+        // indisponível/sem cota): aí sim pede para selecionar.
+        console.warn("[arquivos] reload sem envio restaurável, avisando para selecionar de novo");
+        clearPendingUpload("reload sem envio restaurável");
+        if (mark.remoteSessionId === remoteSessionId || mark.stage === "sending") {
           setTransferNotice(
             mark.stage === "sending"
               ? `O envio de ${mark.fileName} foi interrompido porque a página recarregou. Selecione o arquivo de novo para enviar.`
@@ -214,7 +487,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
           window.setTimeout(() => setTransferNotice(null), 15_000);
         }
       }
-    }
+    })();
 
     reconnectNowRef.current = () => {
       if (cancelled || channelReadyRef.current) return;
@@ -340,6 +613,9 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
           case "FILE_CHANNEL_READY":
             console.info("[arquivos] canal pronto");
             setReady(true);
+            // Arquivo escolhido durante a queda (seletor aberto no
+            // celular) é enviado agora, sem escolher de novo.
+            startPendingSend();
             break;
 
           case "PONG":
@@ -367,7 +643,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload("envio recusado");
+              finishPendingSend("envio recusado");
               setActiveTransfer(null);
               showNotice("Envio recusado pelo computador remoto.");
             }
@@ -381,7 +657,11 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
               outgoingRef.current = null;
             }
             clearConfirmTimeout();
-            clearPendingUpload("transferência cancelada");
+            // Cancelamento de um download não pode matar um envio
+            // pendente aguardando reconexão.
+            if (currentOut && currentOut.transferId === msg.transferId) {
+              finishPendingSend("transferência cancelada");
+            }
             if (incomingDataRef.current?.transferId === msg.transferId) {
               incomingDataRef.current = null;
             }
@@ -421,7 +701,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload("arquivo salvo");
+              finishPendingSend("arquivo salvo");
               setActiveTransfer(null);
               showNotice(`Arquivo salvo no computador remoto: ${out.file.name}`);
             }
@@ -433,7 +713,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
             if (out && out.transferId === msg.transferId) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload("falha ao salvar");
+              finishPendingSend("falha ao salvar");
               setActiveTransfer(null);
               showNotice(
                 `O computador remoto não conseguiu salvar o arquivo: ${String(msg.reason ?? "erro desconhecido")}`
@@ -445,18 +725,26 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
           case "ERROR": {
             // Erro do canal de arquivos nunca derruba a sessão de tela.
             console.warn("[arquivos] erro do canal:", msg.message);
+            if (msg.message === "Target file channel is offline" && pendingSendRef.current) {
+              // O canal do computador ainda está voltando (queda com
+              // o seletor aberto): mantém o arquivo pendente e
+              // reenvia sozinho em alguns segundos, em vez de
+              // desistir e exigir escolher o arquivo de novo.
+              interruptOutgoing("canal do computador offline");
+              showWaitingBanner(
+                pendingSendRef.current.file,
+                "Aguardando o canal de arquivos do computador..."
+              );
+              break;
+            }
             const out = outgoingRef.current;
             if (out) {
               outgoingRef.current = null;
               clearConfirmTimeout();
-              clearPendingUpload("erro do canal");
+              finishPendingSend("erro do canal");
             }
             setActiveTransfer(null);
-            showNotice(
-              msg.message === "Target file channel is offline"
-                ? "O canal de arquivos do computador remoto não está pronto. Tente de novo em alguns segundos."
-                : String(msg.message ?? "Erro na transferência.")
-            );
+            showNotice(String(msg.message ?? "Erro na transferência."));
             break;
           }
         }
@@ -467,6 +755,9 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         if (socketRef.current === socket) {
           socketRef.current = null;
           setReady(false);
+          // Pedido/envio em andamento não morre com o socket: o
+          // arquivo fica pendente e reenvia no canal reconectado.
+          if (outgoingRef.current) interruptOutgoing("canal caiu");
         }
         if (cancelled) return;
         // Falha de handshake (ticket expirado) ou queda no meio da
@@ -490,10 +781,18 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       window.removeEventListener("online", onResume);
       reconnectNowRef.current = null;
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      clearPendingRetry();
       clearConfirmTimeout();
       if (outgoingRef.current) {
+        // Não cancela o envio de vez: a sessão pode estar só
+        // reconectando (canal desabilitado até voltar). O arquivo
+        // pendente reenvia quando o canal reabrir.
         outgoingRef.current.cancelled = true;
         outgoingRef.current = null;
+      }
+      if (pendingSendRef.current) {
+        console.info("[arquivos] canal desabilitado com envio pendente; ele sobrevive à reconexão");
+        showWaitingBanner(pendingSendRef.current.file, "Reconectando canal de arquivos...");
       }
       incomingDataRef.current = null;
       const socket = socketRef.current;
@@ -502,7 +801,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         socket.close(1000, "Session closed");
       }
     };
-  }, [enabled, remoteSessionId]);
+  }, [enabled, remoteSessionId, computerId]);
 
   function showNotice(text: string) {
     setTransferNotice(text);
@@ -517,7 +816,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
       showNotice("Não é possível enviar arquivo vazio.");
       return;
     }
-    if (!remoteSessionId) {
+    if (!remoteSessionId && !computerId) {
       clearPendingUpload("sem sessão");
       showNotice("Canal de arquivos não está conectado.");
       return;
@@ -527,73 +826,21 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     // diante, o aviso é o de envio interrompido; sem reload, nenhum
     // marcador bloqueia ou gera aviso — o envio segue normal.
     savePendingUpload({
-      remoteSessionId,
+      remoteSessionId: remoteSessionId ?? "",
       fileName: file.name,
       stage: "sending",
       at: Date.now(),
     });
     // O canal pode ter caído enquanto o seletor de arquivos estava
-    // aberto (página suspensa no celular): aguarda reabrir e
-    // re-registrar em vez de falhar na hora.
-    if (!channelReadyRef.current) {
-      setActiveTransfer({
-        transferId: "aguardando-canal",
-        fileName: file.name,
-        direction: "upload",
-        statusLabel: "Reconectando canal de arquivos...",
-        progressPercent: 0,
-        bytesTransferred: 0,
-        totalBytes: file.size,
-      });
-      const ready = await waitForChannel(CHANNEL_WAIT_MS);
-      if (!ready) {
-        clearPendingUpload("canal não reconectou");
-        setActiveTransfer(null);
-        showNotice("Canal de arquivos não reconectou. Confira a conexão e tente de novo.");
-        return;
-      }
-    }
-    const socket = socketRef.current;
-    if (!socket || socket.readyState !== WebSocket.OPEN) {
-      clearPendingUpload("canal fechado ao enviar");
-      setActiveTransfer(null);
-      showNotice("Canal de arquivos não está conectado.");
-      return;
-    }
-
-    const transferId = generateUuid();
-    // O pedido vai imediatamente: o SHA-256 é calculado durante o envio
-    // e segue no FILE_TRANSFER_COMPLETE. Antes o arquivo inteiro era
-    // lido/hashado (JS puro) antes do pedido, e o aceite demorava
-    // proporcionalmente ao tamanho.
-    outgoingRef.current = { transferId, file, cancelled: false };
-
-    setActiveTransfer({
-      transferId,
-      fileName: file.name,
-      direction: "upload",
-      statusLabel: "Aguardando aprovação...",
-      progressPercent: 0,
-      bytesTransferred: 0,
-      totalBytes: file.size,
-    });
-
-    try {
-      socket.send(
-        JSON.stringify({
-          type: "FILE_TRANSFER_REQUEST",
-          remoteSessionId,
-          transferId,
-          fileName: file.name,
-          fileSize: file.size,
-          sha256: "",
-        })
-      );
-    } catch {
-      outgoingRef.current = null;
-      clearPendingUpload("falha ao iniciar envio");
-      setActiveTransfer(null);
-      showNotice("Não foi possível iniciar o envio. Tente de novo.");
+    // aberto (página suspensa no celular): o arquivo fica pendente
+    // e é enviado sozinho quando a conexão voltar, sem prazo curto
+    // de desistência e sem precisar selecionar de novo.
+    console.info("[arquivos] arquivo selecionado, enfileirando envio:", file.name, file.size, "bytes");
+    setPendingSend({ file, queuedAt: Date.now(), remoteSessionId, computerId: computerId ?? null });
+    if (!startPendingSend()) {
+      showWaitingBanner(file, "Reconectando canal de arquivos...");
+      reconnectNowRef.current?.();
+      schedulePendingRetry();
     }
   }
 
@@ -607,7 +854,11 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     for (let offset = 0; offset < file.size; offset += CHUNK_SIZE_BYTES) {
       const out = outgoingRef.current;
       const socket = socketRef.current;
-      if (!out || out.cancelled || out.transferId !== transferId || !socket || socket.readyState !== WebSocket.OPEN) {
+      if (!out || out.cancelled || out.transferId !== transferId) {
+        return;
+      }
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        interruptOutgoing("canal caiu durante o envio");
         return;
       }
 
@@ -648,15 +899,22 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     }
     } catch {
       if (outgoingRef.current?.transferId === transferId) {
-        outgoingRef.current = null;
-        clearPendingUpload("envio interrompido");
-        setActiveTransfer(null);
-        showNotice("O envio foi interrompido. Selecione o arquivo de novo para tentar outra vez.");
+        // Falha lendo/enviando um chunk (ex.: socket morreu no meio):
+        // mantém pendente para reenviar na reconexão.
+        interruptOutgoing("falha durante o envio");
       }
       return;
     }
 
     const socket = socketRef.current;
+    if (
+      outgoingRef.current?.transferId === transferId &&
+      !outgoingRef.current.cancelled &&
+      socket?.readyState !== WebSocket.OPEN
+    ) {
+      interruptOutgoing("canal caiu antes da conclusão");
+      return;
+    }
     if (outgoingRef.current?.transferId === transferId && !outgoingRef.current.cancelled && socket?.readyState === WebSocket.OPEN) {
       socket.send(
         JSON.stringify({
@@ -682,7 +940,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
         confirmTimeoutRef.current = null;
         if (outgoingRef.current?.transferId === transferId) {
           outgoingRef.current = null;
-          clearPendingUpload("confirmação por timeout");
+          finishPendingSend("confirmação por timeout");
           setActiveTransfer(null);
           showNotice(`Arquivo enviado: ${file.name}`);
         }
@@ -743,7 +1001,7 @@ export function useFileTransfer(remoteSessionId: string | null, enabled: boolean
     if (!current) return;
 
     clearConfirmTimeout();
-    clearPendingUpload("cancelado pelo usuário");
+    finishPendingSend("cancelado pelo usuário");
     if (outgoingRef.current?.transferId === current.transferId) {
       outgoingRef.current.cancelled = true;
       outgoingRef.current = null;

@@ -2,7 +2,8 @@ import { useState, useMemo } from "react";
 import type { FormEvent } from "react";
 import { GOOGLE_LOGIN_URL } from "../api/auth";
 import { useAuth } from "../auth/auth-context";
-import { GoogleIcon, MonitorIcon } from "./icons";
+import { GoogleIcon, OrbitaLogo, OrbitRings } from "./icons";
+import { ThemeToggle } from "./ThemeToggle";
 
 type Mode = "signin" | "signup";
 
@@ -84,27 +85,33 @@ export function LoginPage() {
 
   return (
     <main className="login-page">
-      <div className="login-card">
-        <div className="login-brand">
-          <MonitorIcon size={26} className="brand-icon" />
-          <span className="brand-name">Acesso Remoto</span>
-        </div>
+      <OrbitRings className="login-rings" />
 
-        <h1>{isSignup ? "Criar conta" : "Entrar"}</h1>
+      <div className="login-theme">
+        <ThemeToggle />
+      </div>
+
+      <div className="login-hero">
+        <OrbitaLogo size={44} />
+        <h1 className="login-headline">
+          Seu PC,
+          <br />
+          de onde você
+          <br />
+          estiver.
+        </h1>
+        <p className="login-sub">
+          Entre e caia direto na área de trabalho do seu computador.
+        </p>
+      </div>
+
+      <div className="login-card">
+        <h2>{isSignup ? "Criar conta" : "Entrar"}</h2>
+        <p className="login-card-sub">
+          {isSignup ? "Crie sua conta do Órbita" : "Use sua conta do Órbita"}
+        </p>
 
         {auth.notice && !error && <div className="notice">{auth.notice}</div>}
-
-        {/* O login com Google é uma navegação completa: o servidor cuida do fluxo. */}
-        <button
-          type="button"
-          className="btn btn-block btn-google"
-          onClick={() => window.location.assign(GOOGLE_LOGIN_URL)}
-        >
-          <GoogleIcon />
-          {isSignup ? "Cadastrar com o Google" : "Entrar com o Google"}
-        </button>
-
-        <div className="divider">ou</div>
 
         <form className="form" onSubmit={handleSubmit}>
           {isSignup && (
@@ -136,11 +143,11 @@ export function LoginPage() {
           )}
 
           <label className="field">
-            Email
+            E-mail
             <input
               type="email"
               autoComplete="email"
-              placeholder="voce@exemplo.com"
+              placeholder="voce@email.com"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -201,8 +208,18 @@ export function LoginPage() {
           </button>
         </form>
 
+        {/* O login com Google é uma navegação completa: o fluxo é externo. */}
+        <button
+          type="button"
+          className="btn btn-block btn-google"
+          onClick={() => window.location.assign(GOOGLE_LOGIN_URL)}
+        >
+          <GoogleIcon size={22} />
+          Continuar com Google
+        </button>
+
         <p className="login-footer">
-          {isSignup ? "Já tem uma conta? " : "Não tem uma conta? "}
+          {isSignup ? "Já tem uma conta? " : "Ainda não tem conta? "}
           <button type="button" className="link-button" onClick={switchMode}>
             {isSignup ? "Entrar" : "Criar conta"}
           </button>

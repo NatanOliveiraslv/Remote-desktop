@@ -2,29 +2,40 @@
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8" />
-<title>Sessão remota</title>
+<title>Sessão remota — Órbita</title>
 <link rel="stylesheet" href="style.css" />
-<style>html,body{margin:0;padding:0;background:transparent;overflow:hidden}.overlay{white-space:nowrap}.who,.dest{overflow:hidden;text-overflow:ellipsis;max-width:300px}</style>
+<style>html,body{margin:0;padding:0;background:transparent;overflow:hidden;min-height:0}</style>
 </head>
-<body>
+<body class="overlay-collapsed">
+<!-- Recolhido: só a alça escura no topo da tela. Passar o mouse
+     nela expande o bloco; tirar o mouse recolhe de novo. -->
+<div class="overlay-handle" id="handle" title="Sessão remota ativa">
+  <span class="dot"></span><i></i>
+</div>
 <div class="overlay">
-  <div class="top">
-    <span style="color:var(--success)">●</span>
-    <div><div class="who" id="who">Conectado</div><div class="dest">Arquivos recebidos em: Downloads/RemoteDesktop</div></div>
+  <!-- Cabeçalho arrastável: move o bloco pra onde o usuário quiser. -->
+  <div class="top" data-tauri-drag-region title="Arraste para mover">
+    <span class="dot"></span>
+    <b class="who" id="who">Conectado</b>
     <span class="timer" id="timer">00:00</span>
-    <button class="chip send" id="send-file">Enviar arquivo</button>
-    <button class="chip stop" id="end">Encerrar</button>
   </div>
   <div class="progress" id="progress" style="display:none">
-    <div class="ph"><span id="progress-title">Recebendo arquivo</span><button class="cancel" id="progress-cancel">Cancelar</button></div>
-    <div class="bar" id="progress-bar"><i id="progress-fill" style="width:0%"></i><b id="progress-pct">0%</b></div>
+    <p class="ph" id="progress-title">Recebendo arquivo · 0%</p>
+    <div class="prow">
+      <div class="bar" id="progress-bar"><i id="progress-fill" style="width:0%"></i></div>
+      <button class="cancel" id="progress-cancel">Cancelar</button>
+    </div>
     <div class="pf"><span id="progress-bytes"></span><span id="progress-status">Em andamento…</span></div>
+  </div>
+  <div style="display:flex;gap:10px;margin-top:14px">
+    <button class="chipbtn send" id="send-file" style="flex:1">Enviar arquivo</button>
+    <button class="chipbtn stop" id="end">Encerrar</button>
   </div>
 </div>
 <script src="common.js"></script>
 <script>
   const who = new URLSearchParams(location.search).get("who") || "Alguém";
-  $("who").textContent = who + " está conectado";
+  $("who").textContent = who + " conectado";
   const started = Date.now();
   setInterval(() => {
     const s = Math.floor((Date.now() - started) / 1000);
@@ -35,6 +46,28 @@
   $("send-file").addEventListener("click", () => invoke("pick_and_send_file"));
   $("progress-cancel").addEventListener("click", () => invoke("cancel_transfer"));
 
+  // Expandir/recolher pelo hover: a janela muda de tamanho no
+  // backend (set_overlay_expanded) mantendo o centro horizontal.
+  let expanded = false;
+  let progressVisible = false;
+  let collapseTimer = null;
+  function setExpanded(next) {
+    if (expanded === next) return;
+    expanded = next;
+    document.body.classList.toggle("overlay-collapsed", !expanded);
+    invoke("set_overlay_expanded", { expanded, progress: progressVisible });
+  }
+  document.addEventListener("mouseenter", () => {
+    if (collapseTimer) { clearTimeout(collapseTimer); collapseTimer = null; }
+    setExpanded(true);
+  });
+  document.addEventListener("mouseleave", () => {
+    if (collapseTimer) clearTimeout(collapseTimer);
+    // Folga curta: atravessar a borda a caminho dos botões não
+    // recolhe o bloco no meio do clique.
+    collapseTimer = setTimeout(() => setExpanded(false), 600);
+  });
+
   function formatBytes(bytes) {
     if (bytes < 1024) return bytes + " B";
     const units = ["KB", "MB", "GB"];
@@ -42,16 +75,21 @@
     for (let i = 1; i < units.length && value >= 1024; i++) { value /= 1024; unit = units[i]; }
     return value.toFixed(1).replace(".", ",") + " " + unit;
   }
-  // Progresso da transferência na própria barra de sessão (layout 7b/7c):
-  // a janela cresce ao mostrar e encolhe ao sumir (backend redimensiona).
+  // Progresso na própria barra de sessão: expandido, a janela
+  // cresce ao mostrar e encolhe ao sumir; recolhido, continua só
+  // a alça (o progresso aparece ao passar o mouse).
   window.__TAURI__.event.listen("file-progress", (event) => {
     const p = event.payload;
-    if (!p) { $("progress").style.display = "none"; return; }
+    progressVisible = !!p;
+    if (!p) {
+      $("progress").style.display = "none";
+      if (expanded) invoke("set_overlay_expanded", { expanded: true, progress: false });
+      return;
+    }
     $("progress").style.display = "block";
     const verb = p.incoming ? "Recebendo" : "Enviando";
-    $("progress-title").textContent = verb + " " + p.file_name;
+    $("progress-title").textContent = verb + " " + p.file_name + " · " + p.percent + "%";
     $("progress-fill").style.width = p.percent + "%";
-    $("progress-pct").textContent = p.percent + "%";
     $("progress-bar").className = "bar" + (p.finished && p.success ? " done" : "");
     $("progress-bytes").textContent =
       formatBytes(p.bytes) + " de " + formatBytes(p.total);
@@ -60,6 +98,7 @@
       : "Em andamento…";
     $("progress-status").className = p.finished && p.success ? "st" : "";
     $("progress-cancel").style.display = p.finished ? "none" : "";
+    if (expanded) invoke("set_overlay_expanded", { expanded: true, progress: true });
   });
 </script>
 </body>

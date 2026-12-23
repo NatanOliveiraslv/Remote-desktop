@@ -7,8 +7,10 @@ import { useComputers } from "../hooks/useComputers";
 import { useRemoteSession } from "../hooks/useRemoteSession";
 import { loadRecoverableSession } from "../utils/sessionRecovery";
 import { ComputerList } from "./ComputerList";
+import { RecentSessions } from "./RecentSessions";
 import { RemoteScreen } from "./RemoteScreen";
-import { MonitorIcon, RefreshIcon } from "./icons";
+import { ThemeToggle } from "./ThemeToggle";
+import { LockIcon, OrbitaLogo, OrbitaSymbol, RefreshIcon } from "./icons";
 
 export function Dashboard() {
   const auth = useAuth();
@@ -61,6 +63,15 @@ export function Dashboard() {
 
   const onlineCount = computers.filter((computer) => computer.online).length;
 
+  const [sessionsRefreshKey, setSessionsRefreshKey] = useState(0);
+  const wasInSessionRef = useRef(false);
+  useEffect(() => {
+    if (wasInSessionRef.current && !inSession) {
+      setSessionsRefreshKey((key) => key + 1);
+    }
+    wasInSessionRef.current = inSession;
+  }, [inSession]);
+
   function handleSelect(computer: Computer) {
     if (computer.unattendedEnabled) {
       setPinTarget(computer);
@@ -94,22 +105,30 @@ export function Dashboard() {
     void session.connect(target.id, undefined, target.nameComputer);
   }
 
+  const totalCount = page ? page.totalElements : computers.length;
   const descriptionText = loading
     ? "Carregando computadores…"
     : page && page.totalPages > 1
-      ? `${onlineCount} online nesta página · ${page.totalElements} computadores no total. Selecione um computador online para conectar.`
-      : `${onlineCount} online · ${computers.length - onlineCount} offline. Selecione um computador online para conectar.`;
+      ? `${totalCount} dispositivos · ${onlineCount} online nesta página`
+      : `${totalCount} ${totalCount === 1 ? "dispositivo" : "dispositivos"} · ${onlineCount} online`;
 
   return (
     <div className="app">
       {/* "inert" impede foco e cliques na lista atrás da sessão remota. */}
       <div className="app-content" inert={inSession}>
         <header className="app-header">
-          <MonitorIcon size={26} className="brand-icon" />
-          <span className="brand-name">Acesso Remoto</span>
+          <OrbitaLogo size={38} />
 
           <div className="app-user">
-            {auth.email && <span className="app-user-email">{auth.email}</span>}
+            <ThemeToggle />
+            {auth.email && (
+              <>
+                <span className="app-avatar" aria-hidden="true">
+                  {auth.email.charAt(0).toUpperCase()}
+                </span>
+                <span className="app-user-email">{auth.email}</span>
+              </>
+            )}
             <button
               type="button"
               className="btn btn-outline btn-sm"
@@ -121,6 +140,15 @@ export function Dashboard() {
         </header>
 
         <main className="page">
+          <nav className="page-tabs" aria-label="Seções">
+            <span className="page-tab page-tab-active" aria-current="page">
+              Meus computadores
+            </span>
+            <a className="page-tab" href="#sessoes-recentes">
+              Sessões recentes
+            </a>
+          </nav>
+
           <div className="page-heading">
             <div>
               <h1>Meus computadores</h1>
@@ -142,23 +170,29 @@ export function Dashboard() {
             </div>
           )}
 
-          <ComputerList
-            computers={computers}
-            page={page}
-            onPageChange={setPageNumber}
-            loading={loading}
-            error={error}
-            onSelect={handleSelect}
-            onRetry={refresh}
-            onRename={async (computer, name) => {
-              await renameComputer(computer.id, name);
-              refresh();
-            }}
-            onDelete={async (computer) => {
-              await deleteComputer(computer.id);
-              refresh();
-            }}
-          />
+          <div className="dashboard-grid">
+            <div className="dashboard-list">
+              <ComputerList
+                computers={computers}
+                page={page}
+                onPageChange={setPageNumber}
+                loading={loading}
+                error={error}
+                onSelect={handleSelect}
+                onRetry={refresh}
+                onRename={async (computer, name) => {
+                  await renameComputer(computer.id, name);
+                  refresh();
+                }}
+                onDelete={async (computer) => {
+                  await deleteComputer(computer.id);
+                  refresh();
+                }}
+              />
+            </div>
+
+            <RecentSessions refreshKey={sessionsRefreshKey} />
+          </div>
         </main>
       </div>
 
@@ -169,39 +203,45 @@ export function Dashboard() {
           aria-modal="true"
           aria-labelledby="pin-modal-title"
         >
-          <form className="modal-card" onSubmit={handlePinSubmit}>
-            <h2 id="pin-modal-title">Acesso com PIN</h2>
-            <p className="modal-description">
-              Informe o PIN configurado em <strong>{pinTarget.nameComputer}</strong> para conectar sem aprovação na tela.
+          <form className="modal-card pin-card" onSubmit={handlePinSubmit}>
+            <div className="pin-symbol">
+              <OrbitaSymbol size={72} />
+            </div>
+            <h2 id="pin-modal-title">{pinTarget.nameComputer}</h2>
+            <p className="modal-description pin-description">
+              <LockIcon size={18} />
+              Digite o PIN de acesso sem aprovação
             </p>
 
             <input
               type="password"
-              className="modal-input"
+              className="modal-input pin-input"
               value={pinValue}
               onChange={(event) => setPinValue(event.target.value)}
-              placeholder="Digite o PIN..."
+              placeholder="••••"
+              aria-label="PIN de acesso"
+              autoComplete="off"
               autoFocus
             />
 
             <div className="modal-actions">
               <button
                 type="submit"
-                className="btn btn-primary"
+                className="btn btn-primary btn-block"
                 disabled={!pinValue.trim()}
               >
-                Conectar com PIN
+                Entrar em {pinTarget.nameComputer}
               </button>
               <button
                 type="button"
-                className="btn btn-outline"
+                className="btn btn-outline btn-block"
                 onClick={handleConnectWithConsent}
               >
                 Pedir aprovação na tela
               </button>
               <button
                 type="button"
-                className="btn btn-outline"
+                className="btn btn-ghost btn-block"
                 onClick={() => {
                   setPinTarget(null);
                   setPinValue("");
@@ -216,6 +256,7 @@ export function Dashboard() {
 
       {inSession && selected && (
         <RemoteScreen
+          computerId={selected.id}
           computerName={selected.nameComputer}
           status={session.status}
           statusMessage={session.statusMessage}

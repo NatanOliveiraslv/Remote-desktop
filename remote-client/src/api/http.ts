@@ -15,7 +15,7 @@ export class ApiError extends Error {
   }
 }
 
-const NETWORK_ERROR = "Não foi possível acessar o servidor.";
+const NETWORK_ERROR = "Não foi possível conectar. Verifique sua internet e tente novamente.";
 
 // Chamado quando a sessão não pode mais ser renovada (volta para o login).
 let sessionExpiredHandler: (() => void) | null = null;

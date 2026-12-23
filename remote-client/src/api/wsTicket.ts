@@ -16,11 +16,11 @@ export interface WsTicketResponse {
 export async function requestWsTicket(): Promise<string> {
   const response = await apiFetch("/ws/ticket", { method: "POST" });
   if (!response.ok) {
-    throw new Error("Não foi possível obter o ticket do WebSocket.");
+    throw new Error("Não foi possível iniciar a conexão. Tente novamente.");
   }
   const data = (await response.json()) as WsTicketResponse;
   if (!data.ticket) {
-    throw new Error("Servidor não devolveu o ticket do WebSocket.");
+    throw new Error("Não foi possível iniciar a conexão. Tente novamente.");
   }
   return data.ticket;
 }
