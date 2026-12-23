@@ -36,6 +36,10 @@ const AGENT_VERSION: &str = "1.0.0";
 const OVERLAY_WIDTH: f64 = 388.0;
 const OVERLAY_HEIGHT: f64 = 116.0;
 const OVERLAY_HEIGHT_PROGRESS: f64 = 212.0;
+// Recolhido, o overlay é só uma alça escura no topo da tela: ele
+// expande ao passar o mouse e recolhe ao sair (pedido do Natan).
+const OVERLAY_COLLAPSED_WIDTH: f64 = 148.0;
+const OVERLAY_COLLAPSED_HEIGHT: f64 = 22.0;
 
 #[derive(Default)]
 struct AppState {
@@ -803,18 +807,24 @@ fn open_overlay(app: &AppHandle, requested_by: &str) {
         tauri::WebviewUrl::App(format!("overlay.html?who={who}").into()),
     )
     .title("Sessão remota — Órbita")
-    .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    .inner_size(OVERLAY_COLLAPSED_WIDTH, OVERLAY_COLLAPSED_HEIGHT)
     .resizable(false)
     .decorations(false)
+    // Janela transparente e sem sombra: sem isso, os cantos do
+    // cartão arredondado mostravam uma borda branca quadrada.
+    .transparent(true)
+    .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true);
     if let Ok(window) = builder.build() {
-        // Canto superior direito do monitor principal.
+        // Alça recolhida no centro do topo do monitor principal;
+        // passar o mouse nela expande o bloco (ele é arrastável
+        // pelo cabeçalho depois de expandido).
         if let Ok(Some(monitor)) = window.primary_monitor() {
             let size = monitor.size();
             let scale = monitor.scale_factor();
-            let x = (size.width as f64 / scale) - OVERLAY_WIDTH - 20.0;
-            let _ = window.set_position(tauri::LogicalPosition::new(x, 20.0));
+            let x = ((size.width as f64 / scale) - OVERLAY_COLLAPSED_WIDTH) / 2.0;
+            let _ = window.set_position(tauri::LogicalPosition::new(x, 0.0));
         }
         let _ = window.show();
     }
@@ -824,6 +834,39 @@ fn close_overlay(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("overlay") {
         let _ = window.close();
     }
+}
+
+/// Expande/recolhe o overlay (hover na alça do topo), mantendo o
+/// centro horizontal onde ele estiver — inclusive se o usuário
+/// arrastou o bloco para outro lugar da tela.
+#[tauri::command]
+fn set_overlay_expanded(app: AppHandle, expanded: bool, progress: bool) {
+    let Some(window) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let (width, height) = if expanded {
+        (
+            OVERLAY_WIDTH,
+            if progress {
+                OVERLAY_HEIGHT_PROGRESS
+            } else {
+                OVERLAY_HEIGHT
+            },
+        )
+    } else {
+        (OVERLAY_COLLAPSED_WIDTH, OVERLAY_COLLAPSED_HEIGHT)
+    };
+    if let (Ok(position), Ok(size), Ok(scale)) = (
+        window.outer_position(),
+        window.inner_size(),
+        window.scale_factor(),
+    ) {
+        let current_width = size.width as f64 / scale;
+        let x = position.x as f64 / scale + (current_width - width) / 2.0;
+        let y = position.y as f64 / scale;
+        let _ = window.set_position(tauri::LogicalPosition::new(x.max(0.0), y.max(0.0)));
+    }
+    let _ = window.set_size(tauri::LogicalSize::new(width, height));
 }
 
 fn end_session(app: &AppHandle) {
@@ -1250,21 +1293,14 @@ fn emit_progress(
             "message": message,
         }),
     );
-    if let Some(window) = app.get_webview_window("overlay") {
-        let _ = window.set_size(tauri::LogicalSize::new(
-            OVERLAY_WIDTH,
-            OVERLAY_HEIGHT_PROGRESS,
-        ));
-    }
+    // Quem redimensiona é a página do overlay: recolhido (hover
+    // fora), o progresso não pode expandir o bloco sozinho.
     if finished {
         // Some depois de 3s e a janela encolhe de volta (layout 7c).
         let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let _ = app_handle.emit("file-progress", serde_json::Value::Null);
-            if let Some(window) = app_handle.get_webview_window("overlay") {
-                let _ = window.set_size(tauri::LogicalSize::new(OVERLAY_WIDTH, OVERLAY_HEIGHT));
-            }
         });
     }
 }
@@ -2122,7 +2158,8 @@ fn main() {
             show_window,
             file_consent_response,
             pick_and_send_file,
-            cancel_transfer
+            cancel_transfer,
+            set_overlay_expanded
         ])
         .run(tauri::generate_context!())
         .expect("erro ao iniciar o agent desktop");

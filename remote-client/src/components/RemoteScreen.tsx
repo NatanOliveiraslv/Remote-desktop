@@ -33,6 +33,7 @@ const DOUBLE_TAP_DELAY_MS = 500;
 const DOUBLE_TAP_MAX_DIST = 40;
 
 interface RemoteScreenProps {
+  computerId: string;
   computerName: string;
   status: ConnectionStatus;
   statusMessage: string;
@@ -106,6 +107,7 @@ function toRemoteCoords(
  * frame e, depois, a tela do PC com uma barra de controles flutuante.
  */
 export function RemoteScreen({
+  computerId,
   computerName,
   status,
   statusMessage,
@@ -168,7 +170,7 @@ export function RemoteScreen({
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
 
-  const fileTransfer = useFileTransfer(remoteSessionId, canControl);
+  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId);
 
   useEffect(() => {
     if (!window.matchMedia) return;
@@ -700,16 +702,22 @@ export function RemoteScreen({
           {!isControlsOpen ? (
             <button
               type="button"
-              className="session-menu-trigger"
+              className={`session-menu-trigger ${isMobile ? "session-menu-trigger-icon-only" : ""}`}
               onClick={() => setIsControlsOpen(true)}
               aria-label="Abrir menu de controles"
               title="Abrir controles da sessão"
             >
               <OrbitaSymbol size={28} />
-              <span className="session-menu-name">{computerName}</span>
-              <span className="session-menu-chevron" aria-hidden="true">
-                ⌄
-              </span>
+              {/* No celular, só o ícone: o nome do PC ocupava a tela
+                  da sessão (pedido do Natan). Desktop mantém nome. */}
+              {!isMobile && (
+                <>
+                  <span className="session-menu-name">{computerName}</span>
+                  <span className="session-menu-chevron" aria-hidden="true">
+                    ⌄
+                  </span>
+                </>
+              )}
               <span className="session-menu-dot" />
             </button>
           ) : (

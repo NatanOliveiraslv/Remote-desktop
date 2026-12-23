@@ -256,6 +256,7 @@ export function Dashboard() {
 
       {inSession && selected && (
         <RemoteScreen
+          computerId={selected.id}
           computerName={selected.nameComputer}
           status={session.status}
           statusMessage={session.statusMessage}

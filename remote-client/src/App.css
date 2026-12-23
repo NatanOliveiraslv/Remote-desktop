@@ -926,6 +926,12 @@ a.page-tab:hover {
   opacity: 1;
 }
 
+.session-menu-trigger-icon-only {
+  width: 48px;
+  padding: 0;
+  justify-content: center;
+}
+
 .session-menu-name {
   min-width: 0;
   overflow: hidden;

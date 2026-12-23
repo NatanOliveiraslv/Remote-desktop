@@ -89,24 +89,33 @@ select.input{appearance:none}
 .modal h2{font-family:Sora,Inter,sans-serif;font-size:22px;margin-bottom:20px}
 .btnrow{display:flex;gap:16px}
 .btnrow .btn{flex:1}
-.overlay{background:#fff;border:2px solid #12141A;border-radius:20px;padding:20px 24px;color:#12141A;white-space:nowrap}
-.overlay .top{display:flex;gap:10px;align-items:center}
-.overlay .who{font-size:14.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;max-width:200px}
-.overlay .timer{font-family:"IBM Plex Mono",Consolas,monospace;font-size:13px;color:#5B5F6B;margin-left:auto}
+/* Overlay de sessão: fundo escuro tinta, quem está conectado no
+   centro, recolhido numa alça no topo (hover expande). */
+.overlay{background:#12141A;border:1px solid #2E3242;border-radius:20px;padding:20px 24px;color:#F5F2EA;white-space:nowrap;box-shadow:0 12px 32px rgba(0,0,0,.45)}
+.overlay .top{display:flex;gap:10px;align-items:center;justify-content:center;cursor:grab}
+.overlay .top:active{cursor:grabbing}
+.overlay .top>*{pointer-events:none}
+.overlay .who{font-size:14.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.overlay .timer{font-family:"IBM Plex Mono",Consolas,monospace;font-size:13px;color:#B9BDC9}
+.overlay-handle{display:none;width:148px;height:22px;margin:0 auto;background:#12141A;border:1px solid #2E3242;border-top:none;border-radius:0 0 14px 14px;align-items:center;justify-content:center;gap:6px;cursor:pointer}
+.overlay-handle i{width:36px;height:4px;border-radius:99px;background:#4A4F63;display:block}
+.overlay-handle .dot{width:7px;height:7px}
+body.overlay-collapsed .overlay{display:none}
+body.overlay-collapsed .overlay-handle{display:flex}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--cor);flex:none}
 .chipbtn{border:none;border-radius:99px;padding:0 16px;height:36px;font-size:13.5px;font-weight:700;color:#fff;cursor:pointer;flex:none;font-family:inherit}
 .chipbtn.send{background:var(--vio)}
 .chipbtn.stop{background:var(--red);width:88px;padding:0}
 .chipbtn:disabled{opacity:.5;cursor:not-allowed}
 .progress{margin-top:12px}
-.progress .ph{font-family:"IBM Plex Mono",Consolas,monospace;font-size:13px;color:#5B5F6B;margin-bottom:10px;overflow:hidden;text-overflow:ellipsis}
+.progress .ph{font-family:"IBM Plex Mono",Consolas,monospace;font-size:13px;color:#B9BDC9;margin-bottom:10px;overflow:hidden;text-overflow:ellipsis}
 .progress .prow{display:flex;align-items:center;gap:14px}
-.bar{flex:1;height:8px;border-radius:99px;background:#E7E4DC;overflow:hidden}
+.bar{flex:1;height:8px;border-radius:99px;background:#2E3242;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--vio);border-radius:99px;transition:width .3s}
 .bar.done i{background:var(--grn)}
-.progress .pf{display:flex;gap:14px;font-size:12px;color:#5B5F6B;margin-top:8px}
+.progress .pf{display:flex;gap:14px;font-size:12px;color:#B9BDC9;margin-top:8px}
 .progress .pf .st{color:#15803D;font-weight:600}
-.progress .cancel{background:#fff;border:1.5px solid #C9C6BE;color:#12141A;border-radius:99px;height:36px;padding:0 16px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit}
+.progress .cancel{background:transparent;border:1.5px solid #4A4F63;color:#F5F2EA;border-radius:99px;height:36px;padding:0 16px;font-size:13px;font-weight:700;cursor:pointer;font-family:inherit}
 /* Abas (Configurações): mesmo padrão da prévia aprovada — ativa em
    negrito com sublinhado coral de 4px, inativa em --sub. */
 .tabs{display:flex;gap:32px;margin-top:16px;border-bottom:1px solid var(--line)}
