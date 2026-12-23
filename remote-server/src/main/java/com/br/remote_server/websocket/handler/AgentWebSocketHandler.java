@@ -185,6 +185,16 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
                     }
                 }
 
+                case "WEBRTC_SIGNAL" -> {
+                    // Sinalização WebRTC (#23): só answer/ICE do agent
+                    // para o client da mesma sessão ativa
+                    // (forwardToClient confere remetente e estado).
+                    String kind = json.path("signal").path("kind").asText();
+                    if (kind.equals("answer") || kind.equals("ice")) {
+                        forwardToClient(session, message, json);
+                    }
+                }
+
                 default -> {
                     forwardToClient(session, message, json);
                 }

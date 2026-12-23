@@ -20,6 +20,8 @@ use agent_core::protocol::{AgentMessage, ServerMessage};
 use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
+mod webrtc_spike;
+
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -54,6 +56,8 @@ struct AppState {
     active_session: Option<String>,
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // Spike WebRTC (#23): só existe com ORBITA_WEBRTC_SPIKE=1.
+    webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
     connected: bool,
     connected_since: Option<u64>,
     last_connection_error: Option<String>,
@@ -703,6 +707,41 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                 }
             }
         }
+        ServerMessage::WebRtcSignal {
+            remote_session_id,
+            signal,
+        } => {
+            // Sinalização do spike WebRTC (#23). Só da sessão ativa e
+            // só com a flag ligada; sem flag, ignorada (o client cai
+            // no fallback WebSocket por timeout).
+            if webrtc_spike::enabled() {
+                let spike = {
+                    let state = app.state::<SharedState>();
+                    let guard = state.lock().unwrap();
+                    if guard.active_session.as_deref() == Some(remote_session_id.as_str()) {
+                        guard.webrtc.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(spike) = spike {
+                    spike.handle_signal(signal);
+                }
+            }
+        }
+        ServerMessage::RemoteSessionClosed { .. }
+        | ServerMessage::RemoteConnectionClosed { .. } => {
+            end_session(app);
+            let _ = app.emit("session-ended", ());
+        }
+        other => handle_input_message(app, other),
+    }
+}
+
+/// Input/controle do client, venha pelo WebSocket ou pelo data
+/// channel `input` do spike WebRTC: mesmo tratamento.
+fn handle_input_message(app: &AppHandle, message: ServerMessage) {
+    match message {
         ServerMessage::RequestKeyframe => {
             // Client reconectou/retomou com canvas em branco.
             let state = app.state::<SharedState>();
@@ -710,11 +749,6 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
             if let Some(flag) = &guard.force_keyframe {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        }
-        ServerMessage::RemoteSessionClosed { .. }
-        | ServerMessage::RemoteConnectionClosed { .. } => {
-            end_session(app);
-            let _ = app.emit("session-ended", ());
         }
         other => inject_input(other),
     }
@@ -749,18 +783,37 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     if let Some(commands) = commands {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Spike WebRTC (#23): armado na sessão aceita, aguardando a
+        // offer do client. Sem a flag, nada muda no caminho atual.
+        let webrtc = if webrtc_spike::enabled() {
+            let app_handle = app.clone();
+            let spike = webrtc_spike::WebRtcSpike::start(
+                session_id.clone(),
+                commands.clone(),
+                std::sync::Arc::new(move |message| {
+                    handle_input_message(&app_handle, message)
+                }),
+                force_keyframe.clone(),
+            );
+            Some(spike)
+        } else {
+            None
+        };
         {
             let state = app.state::<SharedState>();
             let mut guard = state.lock().unwrap();
             guard.capture_stop = Some(stop.clone());
             guard.force_keyframe = Some(force_keyframe.clone());
+            guard.webrtc = webrtc.clone();
         }
         let quality = {
             let state = app.state::<SharedState>();
             let guard = state.lock().unwrap();
             guard.settings.quality
         };
-        std::thread::spawn(move || capture_loop(commands, stop, force_keyframe, quality));
+        std::thread::spawn(move || {
+            capture_loop(commands, stop, force_keyframe, quality, webrtc)
+        });
     }
 }
 
@@ -882,6 +935,9 @@ fn end_session(app: &AppHandle) {
     guard.pending_session = None;
     if let Some(stop) = guard.capture_stop.take() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(spike) = guard.webrtc.take() {
+        spike.shutdown();
     }
     guard.force_keyframe = None;
 }
@@ -1144,12 +1200,41 @@ fn downscale_nearest(
     }
 }
 
+/// Roteia um frame de tiles: data channel WebRTC quando o spike
+/// está aberto, WebSocket (caminho atual/fallback) nos demais casos.
+/// `Err(true)` = canal de comandos fechado (encerrar a captura);
+/// `Err(false)` = descartado por backpressure (não confirmar hashes).
+#[cfg(windows)]
+fn route_frame(
+    commands: &mpsc::Sender<AgentCommand>,
+    webrtc: &Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
+    payload: Vec<u8>,
+) -> Result<(), bool> {
+    if let Some(spike) = webrtc {
+        if spike.tiles_open() {
+            return if spike.try_send_frame(payload) {
+                Ok(())
+            } else {
+                Err(false)
+            };
+        }
+    }
+    match commands.try_send(AgentCommand::Binary(payload)) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(matches!(
+            error,
+            tokio::sync::mpsc::error::TrySendError::Closed(_)
+        )),
+    }
+}
+
 #[cfg(windows)]
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quality: QualityPreset,
+    webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
 ) {
     use std::io::{Cursor, Write as _};
     use std::sync::atomic::Ordering::Relaxed;
@@ -1291,12 +1376,14 @@ fn capture_loop(
             // latência do client refletirem a taxa real de captura,
             // sem enviar pixel nenhum.
             previous_hashes.clone_from(&hashes);
-            match commands.try_send(AgentCommand::Binary(header(false, 0))) {
+            match route_frame(&commands, &webrtc, header(false, 0)) {
                 Ok(()) => st_heartbeats += 1,
-                Err(_) if commands.is_closed() => break,
-                Err(_) => {}
+                Err(true) => break,
+                Err(false) => {}
             }
-        } else if commands.max_capacity() - commands.capacity() >= 4 {
+        } else if !webrtc.as_ref().map(|s| s.tiles_open()).unwrap_or(false)
+            && commands.max_capacity() - commands.capacity() >= 4
+        {
             // Backpressure: rede/relay atrás do ritmo. Descarta o
             // frame SEM confirmar os hashes; a próxima captura
             // redetecta tudo que mudou em vez de enfileirar vídeo
@@ -1374,7 +1461,7 @@ fn capture_loop(
                 payload.extend_from_slice(jpeg);
             }
             let payload_len = payload.len() as u64;
-            match commands.try_send(AgentCommand::Binary(payload)) {
+            match route_frame(&commands, &webrtc, payload) {
                 Ok(()) => {
                     st_sent += 1;
                     st_bytes += payload_len;
@@ -1388,8 +1475,8 @@ fn capture_loop(
                         force_keyframe.store(false, Relaxed);
                     }
                 }
-                Err(_) if commands.is_closed() => break,
-                Err(_) => st_dropped += 1,
+                Err(true) => break,
+                Err(false) => st_dropped += 1,
             }
         }
 
@@ -1453,6 +1540,7 @@ fn capture_loop(
     _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _quality: QualityPreset,
+    _webrtc: Option<std::sync::Arc<webrtc_spike::WebRtcSpike>>,
 ) {
 }
 

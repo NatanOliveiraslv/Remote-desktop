@@ -13,6 +13,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 agent-core = { path = "../agent-core" }
 tokio = { version = "1", features = ["full"] }
+# Spike WebRTC (#23), atrás de ORBITA_WEBRTC_SPIKE=1. Versão fixada:
+# a crate é pré-1.0 e minor pode quebrar API. Isolada em
+# src/webrtc_spike.rs para poder trocar sem tocar no resto.
+webrtc = "=0.21.0"
+bytes = "1"
+async-trait = "0.1"
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]

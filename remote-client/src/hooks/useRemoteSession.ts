@@ -20,6 +20,25 @@ const KEEPALIVE_MS = 20_000;
 // Reconexão automática após queda inesperada: o servidor segura a
 // sessão por um período de graça aguardando o RECONNECT.
 const RECONNECT_WINDOW_MS = 90_000;
+// Spike WebRTC (#23): atrás de flag (?webrtc=1 ou localStorage
+// orbita-webrtc-spike=1) e com ORBITA_WEBRTC_SPIKE=1 no agent.
+// Tiles/input vão P2P por data channel quando ele abre; até lá — e
+// se o ICE falhar — o WebSocket atual carrega tudo (fallback).
+const WEBRTC_FALLBACK_TIMEOUT_MS = 10_000;
+const WEBRTC_STUN_URL = "stun:stun.l.google.com:19302";
+
+function webrtcSpikeEnabled(): boolean {
+  try {
+    return (
+      new URLSearchParams(window.location.search).get("webrtc") === "1" ||
+      window.localStorage.getItem("orbita-webrtc-spike") === "1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export type Transport = "websocket" | "webrtc";
 
 export type ConnectionStatus =
   | "disconnected"
@@ -34,6 +53,12 @@ type ServerMessage = {
   computerId?: string;
   screenWidth?: number;
   screenHeight?: number;
+  // Sinalização WebRTC (#23): offer/answer/ICE, opaco pro hook.
+  signal?: {
+    kind?: string;
+    description?: RTCSessionDescriptionInit;
+    candidate?: RTCIceCandidateInit | null;
+  };
 };
 
 // Mensagens de erro do servidor, traduzidas para exibir ao usuário.
@@ -70,7 +95,12 @@ export interface RemoteSessionState {
   // nenhum quadro com cabeçalho de timestamp chegou ainda.
   fps: number;
   latencyMs: number | null;
+  // Transporte carregando tiles/input agora: WebSocket (atual e
+  // fallback) ou WebRTC P2P (spike #23).
+  transport: Transport;
   socketRef: RefObject<WebSocket | null>;
+  // Envia controle/input pelo data channel quando aberto, senão WS.
+  sendControl: (message: Record<string, unknown>) => void;
   connect: (computerId: string, pin?: string, computerName?: string) => Promise<void>;
   // Retoma uma sessão salva antes de um recarregamento da página
   // (aba descartada pelo navegador móvel), sem novo consentimento.
@@ -91,6 +121,7 @@ export function useRemoteSession(): RemoteSessionState {
   );
   const [fps, setFps] = useState(0);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [transport, setTransport] = useState<Transport>("websocket");
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // Pintura de frames limitada: no máximo um frame pintando e um
@@ -139,6 +170,293 @@ export function useRemoteSession(): RemoteSessionState {
   // = socket meio-aberto (página suspensa no celular).
   const lastMessageAtRef = useRef(0);
   const userDisconnectedRef = useRef(false);
+  // Spike WebRTC (#23): peer e canais da sessão atual.
+  const peerRef = useRef<RTCPeerConnection | null>(null);
+  const tilesChannelRef = useRef<RTCDataChannel | null>(null);
+  const inputChannelRef = useRef<RTCDataChannel | null>(null);
+  const webrtcSessionRef = useRef<string | null>(null);
+  const webrtcStatsTimerRef = useRef<number | null>(null);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+
+  function closeWebRtc(reason: string) {
+    if (webrtcStatsTimerRef.current !== null) {
+      window.clearInterval(webrtcStatsTimerRef.current);
+      webrtcStatsTimerRef.current = null;
+    }
+    tilesChannelRef.current = null;
+    inputChannelRef.current = null;
+    webrtcSessionRef.current = null;
+    pendingIceRef.current = [];
+    const peer = peerRef.current;
+    peerRef.current = null;
+    if (peer && peer.connectionState !== "closed") {
+      console.info("[webrtc] fechando peer:", reason);
+      peer.close();
+    }
+    setTransport("websocket");
+  }
+
+  function sendControl(message: Record<string, unknown>) {
+    const session = sessionRef.current;
+    if (!session) return;
+    const payload = JSON.stringify({ ...message, remoteSessionId: session.remoteSessionId });
+    const input = inputChannelRef.current;
+    if (input && input.readyState === "open") {
+      input.send(payload);
+      return;
+    }
+    const socket = socketRef.current;
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(payload);
+    }
+  }
+
+  // Spike WebRTC (#23): cria o peer e os canais, manda a offer pela
+  // sinalização do servidor e espera answer/ICE. Se o canal de
+  // tiles não abrir no timeout, loga e segue no WebSocket — que já
+  // está carregando a sessão desde o aceite.
+  async function startWebRtc(remoteSessionId: string) {
+    if (!webrtcSpikeEnabled()) return;
+    if (peerRef.current && webrtcSessionRef.current === remoteSessionId) return;
+    closeWebRtc("nova tentativa WebRTC");
+    webrtcSessionRef.current = remoteSessionId;
+    console.info("[webrtc] iniciando spike P2P para a sessão");
+
+    const peer = new RTCPeerConnection({
+      iceServers: [{ urls: WEBRTC_STUN_URL }],
+    });
+    peerRef.current = peer;
+
+    const tiles = peer.createDataChannel("tiles", { ordered: true });
+    const input = peer.createDataChannel("input", { ordered: true });
+    // Arquivos/clipboard: canal criado e logado nesta etapa; a
+    // transferência continua no WebSocket dedicado.
+    const files = peer.createDataChannel("files", { ordered: true });
+    tiles.binaryType = "arraybuffer";
+    tilesChannelRef.current = tiles;
+    inputChannelRef.current = input;
+
+    const sendSignal = (signal: Record<string, unknown>) => {
+      const socket = socketRef.current;
+      if (socket && socket.readyState === WebSocket.OPEN) {
+        socket.send(
+          JSON.stringify({ type: "WEBRTC_SIGNAL", remoteSessionId, signal })
+        );
+      }
+    };
+
+    peer.onicecandidate = (event) => {
+      sendSignal({ kind: "ice", candidate: event.candidate?.toJSON() ?? null });
+    };
+    peer.oniceconnectionstatechange = () => {
+      console.info("[webrtc] ICE:", peer.iceConnectionState);
+    };
+    peer.onconnectionstatechange = () => {
+      console.info("[webrtc] peer:", peer.connectionState);
+      if (
+        peer.connectionState === "failed" ||
+        peer.connectionState === "closed"
+      ) {
+        if (peerRef.current === peer) {
+          console.warn("[webrtc] P2P falhou; seguindo no WebSocket");
+          closeWebRtc("peer falhou");
+          lastKeyframeRequestAtRef.current = 0;
+          requestKeyframe();
+        }
+      }
+    };
+
+    tiles.onopen = () => {
+      console.info("[webrtc] canal tiles aberto — P2P carregando a tela");
+      setTransport("webrtc");
+      lastKeyframeRequestAtRef.current = 0;
+      requestKeyframe();
+      startWebRtcStats(peer);
+    };
+    tiles.onclose = () => {
+      console.info("[webrtc] canal tiles fechado");
+      if (tilesChannelRef.current === tiles) {
+        setTransport("websocket");
+      }
+    };
+    tiles.onmessage = (event: MessageEvent) => {
+      lastMessageAtRef.current = Date.now();
+      if (event.data instanceof ArrayBuffer) {
+        processTileBuffer(event.data, () => peerRef.current === peer);
+      }
+    };
+    input.onopen = () => console.info("[webrtc] canal input aberto");
+    files.onopen = () =>
+      console.info("[webrtc] canal files aberto (transferência segue no WS nesta etapa)");
+
+    window.setTimeout(() => {
+      if (peerRef.current === peer && tiles.readyState !== "open") {
+        console.warn(
+          "[webrtc] tiles não abriu em",
+          WEBRTC_FALLBACK_TIMEOUT_MS / 1000,
+          "s; fallback WebSocket (agent com ORBITA_WEBRTC_SPIKE=1?)"
+        );
+      }
+    }, WEBRTC_FALLBACK_TIMEOUT_MS);
+
+    try {
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+      sendSignal({ kind: "offer", description: peer.localDescription });
+      console.info("[webrtc] offer enviada");
+    } catch (error) {
+      console.warn("[webrtc] falha ao criar offer; seguindo no WebSocket", error);
+      closeWebRtc("offer falhou");
+    }
+  }
+
+  function startWebRtcStats(peer: RTCPeerConnection) {
+    if (webrtcStatsTimerRef.current !== null) {
+      window.clearInterval(webrtcStatsTimerRef.current);
+    }
+    let lastBytes = 0;
+    webrtcStatsTimerRef.current = window.setInterval(() => {
+      if (peerRef.current !== peer) return;
+      void peer.getStats().then((report) => {
+        report.forEach((stat) => {
+          if (stat.type === "candidate-pair" && stat.state === "succeeded") {
+            const bytes = stat.bytesReceived ?? 0;
+            console.info(
+              "[webrtc] stats: RTT",
+              Math.round((stat.currentRoundTripTime ?? 0) * 1000),
+              "ms | recebido",
+              Math.round((bytes - lastBytes) / 5 / 1024),
+              "KB/s | par",
+              stat.localCandidateId,
+              "->",
+              stat.remoteCandidateId
+            );
+            lastBytes = bytes;
+          }
+          if (stat.type === "data-channel" && stat.label === "tiles") {
+            console.info(
+              "[webrtc] canal tiles: mensagens",
+              stat.messagesReceived,
+              "| bytes",
+              stat.bytesReceived
+            );
+          }
+        });
+      });
+    }, 5_000);
+  }
+
+  async function handleWebRtcSignal(data: ServerMessage) {
+    const peer = peerRef.current;
+    const signal = data.signal;
+    if (!peer || !signal) return;
+    try {
+      if (signal.kind === "answer" && signal.description) {
+        await peer.setRemoteDescription(signal.description);
+        console.info("[webrtc] answer aplicada");
+        for (const candidate of pendingIceRef.current.splice(0)) {
+          await peer.addIceCandidate(candidate);
+        }
+      } else if (signal.kind === "ice" && signal.candidate) {
+        if (peer.remoteDescription) {
+          await peer.addIceCandidate(signal.candidate);
+        } else {
+          pendingIceRef.current.push(signal.candidate);
+        }
+      }
+    } catch (error) {
+      console.warn("[webrtc] erro na sinalização; seguindo no WebSocket", error);
+    }
+  }
+
+  function requestKeyframe() {
+    const now = Date.now();
+    if (now - lastKeyframeRequestAtRef.current < 2_000) return;
+    if (!sessionRef.current) return;
+    lastKeyframeRequestAtRef.current = now;
+    sendControl({ type: "REQUEST_KEYFRAME" });
+  }
+
+  async function paintLatest(
+    isCurrent: () => boolean,
+    first: import("../utils/tileFrame").TileFrame
+  ) {
+    let frame: import("../utils/tileFrame").TileFrame | null = first;
+    while (frame) {
+      try {
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext("2d");
+        if (canvas && ctx && isCurrent()) {
+          await paintTilesToCanvas(canvas, ctx, frame);
+          if (isCurrent()) {
+            // Frame vazio (heartbeat de tela estática) não conta
+            // como imagem: se o keyframe se perdeu, o pedido de
+            // keyframe continua valendo.
+            if (frame.tiles.length > 0) {
+              hasFrameRef.current = true;
+              setHasFrame(true);
+            }
+            if (frame.isKeyframe) droppedTilesRef.current = false;
+          }
+        }
+      } catch (err) {
+        console.error("Erro ao pintar tiles no canvas:", err);
+      }
+      frame = pendingFrameRef.current;
+      pendingFrameRef.current = null;
+    }
+    paintingRef.current = false;
+    if (droppedTilesRef.current && isCurrent()) {
+      droppedTilesRef.current = false;
+      requestKeyframe();
+    }
+  }
+
+  // Um frame de tiles, venha pelo WebSocket ou pelo data channel
+  // WebRTC (#23): mesmo parse, mesma pintura limitada, mesmas
+  // métricas de FPS/latência para comparar os transportes.
+  function processTileBuffer(buffer: ArrayBuffer, isCurrent: () => boolean) {
+    const frame = parseTileFrame(buffer);
+    if (!frame) return;
+
+    // Canvas em branco (reload/reconexão) recebendo só tiles
+    // sujos = partes pretas: pede um keyframe completo.
+    if (!frame.isKeyframe && !hasFrameRef.current) {
+      requestKeyframe();
+    }
+    if (paintingRef.current) {
+      if (pendingFrameRef.current && !pendingFrameRef.current.isKeyframe) {
+        droppedTilesRef.current = true;
+      }
+      // Keyframe pendente nunca é descartado por frame sujo.
+      if (!pendingFrameRef.current?.isKeyframe || frame.isKeyframe) {
+        pendingFrameRef.current = frame;
+      } else {
+        droppedTilesRef.current = true;
+      }
+    } else {
+      paintingRef.current = true;
+      void paintLatest(isCurrent, frame);
+    }
+
+    // Math.max(0, ...) porque o relógio do Agent e o do navegador não são
+    // o mesmo: uma pequena diferença de ajuste entre eles pode dar um
+    // número negativo, que não existe como latência.
+    const now = Date.now();
+    const timestamps = frameTimestampsRef.current;
+    timestamps.push(now);
+    const cutoff = now - FPS_WINDOW_MS;
+    while (timestamps.length > 0 && timestamps[0] < cutoff) {
+      timestamps.shift();
+    }
+    // Atualizar estado a cada frame re-renderiza a tela inteira
+    // ~20x/s no celular; 2x/s basta para o indicador.
+    if (now - lastStatsAtRef.current >= 500) {
+      lastStatsAtRef.current = now;
+      setLatencyMs(Math.max(0, now - frame.captureTimestamp));
+      setFps(timestamps.length);
+    }
+  }
 
   // Fecha o socket atual. Zerar a ref antes faz os handlers antigos
   // (onclose/onmessage) ignorarem eventos de um socket descartado.
@@ -153,6 +471,7 @@ export function useRemoteSession(): RemoteSessionState {
 
   // Limpa o canvas e os dados da sessão anterior.
   function resetSession() {
+    closeWebRtc("reset da sessão");
     const canvas = canvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext("2d");
@@ -291,51 +610,6 @@ export function useRemoteSession(): RemoteSessionState {
         }
       }, KEEPALIVE_MS);
 
-      function requestKeyframe() {
-        const now = Date.now();
-        if (now - lastKeyframeRequestAtRef.current < 2_000) return;
-        if (socket.readyState !== WebSocket.OPEN || !sessionRef.current) return;
-        lastKeyframeRequestAtRef.current = now;
-        socket.send(
-          JSON.stringify({
-            type: "REQUEST_KEYFRAME",
-            remoteSessionId: sessionRef.current.remoteSessionId,
-          })
-        );
-      }
-
-      async function paintLatest(owner: WebSocket, first: import("../utils/tileFrame").TileFrame) {
-        let frame: import("../utils/tileFrame").TileFrame | null = first;
-        while (frame) {
-          try {
-            const canvas = canvasRef.current;
-            const ctx = canvas?.getContext("2d");
-            if (canvas && ctx && socketRef.current === owner) {
-              await paintTilesToCanvas(canvas, ctx, frame);
-              if (socketRef.current === owner) {
-                // Frame vazio (heartbeat de tela estática) não conta
-                // como imagem: se o keyframe se perdeu, o pedido de
-                // keyframe continua valendo.
-                if (frame.tiles.length > 0) {
-                  hasFrameRef.current = true;
-                  setHasFrame(true);
-                }
-                if (frame.isKeyframe) droppedTilesRef.current = false;
-              }
-            }
-          } catch (err) {
-            console.error("Erro ao pintar tiles no canvas:", err);
-          }
-          frame = pendingFrameRef.current;
-          pendingFrameRef.current = null;
-        }
-        paintingRef.current = false;
-        if (droppedTilesRef.current && socketRef.current === owner) {
-          droppedTilesRef.current = false;
-          requestKeyframe();
-        }
-      }
-
       socket.onopen = () => {
         if (socketRef.current !== socket) return;
 
@@ -379,48 +653,7 @@ export function useRemoteSession(): RemoteSessionState {
           const buffer =
             event.data instanceof ArrayBuffer ? event.data : null;
           if (!buffer) return;
-
-          const frame = parseTileFrame(buffer);
-          if (!frame) return;
-
-          // Canvas em branco (reload/reconexão) recebendo só tiles
-          // sujos = partes pretas: pede um keyframe completo.
-          if (!frame.isKeyframe && !hasFrameRef.current) {
-            requestKeyframe();
-          }
-          if (paintingRef.current) {
-            if (pendingFrameRef.current && !pendingFrameRef.current.isKeyframe) {
-              droppedTilesRef.current = true;
-            }
-            // Keyframe pendente nunca é descartado por frame sujo.
-            if (!pendingFrameRef.current?.isKeyframe || frame.isKeyframe) {
-              pendingFrameRef.current = frame;
-            } else {
-              droppedTilesRef.current = true;
-            }
-          } else {
-            paintingRef.current = true;
-            void paintLatest(socket, frame);
-          }
-
-          // Math.max(0, ...) porque o relógio do Agent e o do navegador não são
-          // o mesmo: uma pequena diferença de ajuste entre eles pode dar um
-          // número negativo, que não existe como latência.
-          const now = Date.now();
-          const timestamps = frameTimestampsRef.current;
-          timestamps.push(now);
-          const cutoff = now - FPS_WINDOW_MS;
-          while (timestamps.length > 0 && timestamps[0] < cutoff) {
-            timestamps.shift();
-          }
-          // Atualizar estado a cada frame re-renderiza a tela inteira
-          // ~20x/s no celular; 2x/s basta para o indicador.
-          if (now - lastStatsAtRef.current >= 500) {
-            lastStatsAtRef.current = now;
-            setLatencyMs(Math.max(0, now - frame.captureTimestamp));
-            setFps(timestamps.length);
-          }
-
+          processTileBuffer(buffer, () => socketRef.current === socket);
           return;
         }
 
@@ -448,6 +681,10 @@ export function useRemoteSession(): RemoteSessionState {
             break;
 
           case "PONG":
+            break;
+
+          case "WEBRTC_SIGNAL":
+            void handleWebRtcSignal(data);
             break;
 
           case "CONNECTION_ACCEPTED":
@@ -480,6 +717,11 @@ export function useRemoteSession(): RemoteSessionState {
               // desatualizado; pede a tela completa de uma vez.
               lastKeyframeRequestAtRef.current = 0;
               requestKeyframe();
+            }
+            // Spike WebRTC (#23): sessão autorizada e ativa é o
+            // único momento em que a sinalização pode começar.
+            if (data.remoteSessionId) {
+              void startWebRtc(data.remoteSessionId);
             }
             break;
 
@@ -710,6 +952,7 @@ export function useRemoteSession(): RemoteSessionState {
       if (socket && socket.readyState < WebSocket.CLOSING) {
         socket.close(1000, "Component unmounted");
       }
+      closeWebRtc("componente desmontado");
     };
   }, []);
 
@@ -723,7 +966,9 @@ export function useRemoteSession(): RemoteSessionState {
     remoteScreenHeight,
     fps,
     latencyMs,
+    transport,
     socketRef,
+    sendControl,
     connect,
     resumeSession,
     disconnect,

@@ -74,6 +74,16 @@ pub enum ServerMessage {
     /// Client reconectou/retomou após reload: próximo frame completo.
     #[serde(rename = "REQUEST_KEYFRAME")]
     RequestKeyframe,
+    /// Sinalização WebRTC (#23) repassada pelo servidor: offer/ICE do
+    /// client, só de sessão já autorizada e ativa. O conteúdo
+    /// (`signal`) é opaco pro core; quem interpreta é o módulo
+    /// WebRTC do agent-desktop. Nunca logar: SDP/ICE contêm IPs.
+    #[serde(rename = "WEBRTC_SIGNAL")]
+    WebRtcSignal {
+        #[serde(rename = "remoteSessionId")]
+        remote_session_id: String,
+        signal: serde_json::Value,
+    },
     #[serde(rename = "ERROR")]
     Error {
         #[serde(default)]
@@ -114,6 +124,13 @@ pub enum AgentMessage {
     RemoteSessionClosed {
         #[serde(rename = "remoteSessionId")]
         remote_session_id: String,
+    },
+    /// Sinalização WebRTC (#23): answer/ICE pro client, via servidor.
+    #[serde(rename = "WEBRTC_SIGNAL")]
+    WebRtcSignal {
+        #[serde(rename = "remoteSessionId")]
+        remote_session_id: String,
+        signal: serde_json::Value,
     },
 }
 
@@ -188,6 +205,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(msg, ServerMessage::RequestKeyframe);
+    }
+
+    #[test]
+    fn parses_webrtc_signal_offer() {
+        let msg = parse_server_message(
+            r#"{"type":"WEBRTC_SIGNAL","remoteSessionId":"05aa5b88-9c0f-471b-96d0-0960d977861d","signal":{"kind":"offer","description":{"type":"offer","sdp":"v=0"}}}"#,
+        )
+        .unwrap();
+        match msg {
+            ServerMessage::WebRtcSignal {
+                remote_session_id,
+                signal,
+            } => {
+                assert_eq!(remote_session_id, "05aa5b88-9c0f-471b-96d0-0960d977861d");
+                assert_eq!(signal["kind"], "offer");
+            }
+            other => panic!("esperava WebRtcSignal, veio {other:?}"),
+        }
+        let json = AgentMessage::WebRtcSignal {
+            remote_session_id: "05aa5b88-9c0f-471b-96d0-0960d977861d".into(),
+            signal: serde_json::json!({"kind": "ice", "candidate": null}),
+        }
+        .to_json();
+        assert!(json.contains(r#""type":"WEBRTC_SIGNAL""#));
     }
 
     #[test]
