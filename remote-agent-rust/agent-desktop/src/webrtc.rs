@@ -35,6 +35,116 @@ use webrtc::peer_connection::{
 /// fallback WebSocket.
 const STUN_URL: &str = "stun:stun.l.google.com:19302";
 
+/// Fragmentação de mensagens dos data channels.
+///
+/// O teto negociado do SCTP (`a=max-message-size`) pode ser bem
+/// menor que o esperado: no navegador do Natan, sub-frames de
+/// arquivo de 64 KB + header e keyframes de tiles a 1920 estouravam
+/// com "outbound packet larger than maximum message size", e cada
+/// falha derrubava o canal pro fallback em loop. A crate expõe o
+/// teto via `PeerConnection::sctp().max_message_size()` — lemos e
+/// logamos — mas fragmentamos sempre em pedaços conservadores de
+/// até 16 KB no total, seguros em qualquer navegador, com
+/// remontagem no receptor. O protocolo interno (tiles 16B,
+/// arquivos header 16B + hash) não muda: a fragmentação é uma
+/// camada por baixo dele, só nos data channels; o fallback
+/// WebSocket continua sem fragmentação.
+///
+/// Formato do fragmento (10 bytes de cabeçalho + dados):
+///   [0..4]  magic "ORBF"
+///   [4]     versão = 1
+///   [5]     flags: bit0 = último fragmento, bit1 = mensagem de texto
+///   [6..10] id da mensagem (u32 BE, sequencial por sessão)
+/// Mensagem sem o magic é entregue crua (peer antigo). O envio
+/// fragmentado só acontece se o outro lado anunciou suporte na
+/// sinalização (`"frag": true` na offer/answer); sem anúncio,
+/// mensagem acima do teto não é tentada — cai pro fallback uma
+/// vez, sem loop.
+const FRAG_MAGIC: &[u8; 4] = b"ORBF";
+const FRAG_HEADER: usize = 10;
+const FRAG_MAX_MESSAGE: usize = 16 * 1024;
+const FRAG_FLAG_LAST: u8 = 0b01;
+const FRAG_FLAG_TEXT: u8 = 0b10;
+/// Teto de remontagem: keyframe 1920 e chunk de arquivo de 256 KB
+/// cabem com folga; acima disso é peer quebrado/malicioso.
+const FRAG_MAX_REASSEMBLED: usize = 8 * 1024 * 1024;
+
+fn fragment_payload(id: u32, payload: &[u8], is_text: bool, max_message: usize) -> Vec<Vec<u8>> {
+    let chunk = max_message.saturating_sub(FRAG_HEADER).max(1);
+    let parts: Vec<&[u8]> = if payload.is_empty() {
+        vec![&[][..]]
+    } else {
+        payload.chunks(chunk).collect()
+    };
+    let last = parts.len() - 1;
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let mut out = Vec::with_capacity(FRAG_HEADER + part.len());
+            out.extend_from_slice(FRAG_MAGIC);
+            out.push(1);
+            let mut flags = if is_text { FRAG_FLAG_TEXT } else { 0 };
+            if i == last {
+                flags |= FRAG_FLAG_LAST;
+            }
+            out.push(flags);
+            out.extend_from_slice(&id.to_be_bytes());
+            out.extend_from_slice(part);
+            out
+        })
+        .collect()
+}
+
+/// Remontagem no receptor. Canais são ordenados e cada um tem um
+/// único remetente serializado, então os fragmentos de uma
+/// mensagem chegam em sequência; o id protege contra resto de uma
+/// mensagem abandonada (ex.: canal caiu no meio).
+#[derive(Default)]
+struct Reassembler {
+    id: Option<u32>,
+    buf: Vec<u8>,
+    is_text: bool,
+}
+
+impl Reassembler {
+    /// `Some((dados, é_texto))` = mensagem completa (fragmentada
+    /// remontada ou crua de peer antigo); `None` = aguardando
+    /// fragmentos.
+    fn push(&mut self, data: &[u8], is_string: bool) -> Option<(Vec<u8>, bool)> {
+        let is_fragment = data.len() >= FRAG_HEADER
+            && &data[0..4] == FRAG_MAGIC
+            && data[4] == 1;
+        if !is_fragment {
+            self.id = None;
+            self.buf.clear();
+            return Some((data.to_vec(), is_string));
+        }
+        let flags = data[5];
+        let id = u32::from_be_bytes([data[6], data[7], data[8], data[9]]);
+        if self.id != Some(id) {
+            self.id = Some(id);
+            self.buf.clear();
+            self.is_text = flags & FRAG_FLAG_TEXT != 0;
+        }
+        self.buf.extend_from_slice(&data[FRAG_HEADER..]);
+        if self.buf.len() > FRAG_MAX_REASSEMBLED {
+            eprintln!(
+                "[webrtc] remontagem estourou {} bytes; descartando mensagem {}",
+                FRAG_MAX_REASSEMBLED, id
+            );
+            self.id = None;
+            self.buf.clear();
+            return None;
+        }
+        if flags & FRAG_FLAG_LAST == 0 {
+            return None;
+        }
+        self.id = None;
+        Some((std::mem::take(&mut self.buf), self.is_text))
+    }
+}
+
 /// WebRTC é o padrão. Opt-out de diagnóstico: `ORBITA_WEBRTC=0`
 /// (também aceita `false`/`off`) volta ao WebSocket puro.
 pub fn enabled() -> bool {
@@ -88,6 +198,32 @@ struct Shared {
     frames_sent: AtomicU64,
     bytes_sent: AtomicU64,
     frames_dropped: AtomicU64,
+    /// Outro lado anunciou remontagem na sinalização.
+    frag_peer: AtomicBool,
+    /// Teto negociado do SCTP (0 = ainda não lido/ilimitado).
+    max_message_size: AtomicU64,
+    next_frag_id: AtomicU64,
+    /// Falha de tamanho já aconteceu: canal não reabre sozinho
+    /// nesta sessão (sem loop de fallback/restart).
+    tiles_broken: AtomicBool,
+    files_broken: AtomicBool,
+}
+
+impl Shared {
+    /// Tamanho máximo de cada fragmento: conservador (16 KB) e
+    /// nunca acima do teto negociado, se ele for menor.
+    fn frag_max_message(&self) -> usize {
+        let negotiated = self.max_message_size.load(Ordering::Relaxed) as usize;
+        if negotiated > FRAG_HEADER && negotiated < FRAG_MAX_MESSAGE {
+            negotiated
+        } else {
+            FRAG_MAX_MESSAGE
+        }
+    }
+
+    fn next_frag_id(&self) -> u32 {
+        self.next_frag_id.fetch_add(1, Ordering::Relaxed) as u32
+    }
 }
 
 impl Shared {
@@ -110,6 +246,19 @@ impl Shared {
 
     /// Canal de arquivos caiu/fechou: avisa quem trata arquivos para
     /// limpar a transferência que estava no canal direto.
+    /// Falha definitiva de envio (ex.: tamanho): além de cair pro
+    /// fallback, marca o canal como quebrado nesta sessão para o
+    /// ICE restart não reabrir e falhar de novo em loop.
+    fn tiles_broken_down(&self) {
+        self.tiles_broken.store(true, Ordering::Relaxed);
+        self.tiles_down();
+    }
+
+    fn files_broken_down(&self) {
+        self.files_broken.store(true, Ordering::Relaxed);
+        self.files_down();
+    }
+
     fn files_down(&self) {
         if self.files_open.swap(false, Ordering::Relaxed) {
             eprintln!("[webrtc] canal de arquivos caiu; arquivos voltam ao WebSocket");
@@ -160,6 +309,7 @@ impl PeerConnectionEventHandler for SessionHandler {
                     let tiles = shared.tiles_channel.lock().unwrap().clone();
                     if let Some(channel) = tiles {
                         if channel.ready_state().await == Ok(RTCDataChannelState::Open)
+                            && !shared.tiles_broken.load(Ordering::Relaxed)
                             && !shared.tiles_open.swap(true, Ordering::Relaxed)
                         {
                             eprintln!("[webrtc] canal de tiles de volta (P2P retomado)");
@@ -168,7 +318,9 @@ impl PeerConnectionEventHandler for SessionHandler {
                     }
                     let files = shared.files_channel.lock().unwrap().clone();
                     if let Some(channel) = files {
-                        if channel.ready_state().await == Ok(RTCDataChannelState::Open) {
+                        if channel.ready_state().await == Ok(RTCDataChannelState::Open)
+                            && !shared.files_broken.load(Ordering::Relaxed)
+                        {
                             shared.files_open.store(true, Ordering::Relaxed);
                         }
                     }
@@ -192,6 +344,7 @@ impl PeerConnectionEventHandler for SessionHandler {
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
         let shared = self.shared.clone();
         tokio::spawn(async move {
+            let mut reassembler = Reassembler::default();
             let label = data_channel.label().await.unwrap_or_default();
             eprintln!("[webrtc] data channel recebido: {label}");
             while let Some(event) = data_channel.poll().await {
@@ -202,40 +355,58 @@ impl PeerConnectionEventHandler for SessionHandler {
                             "tiles" => {
                                 *shared.tiles_channel.lock().unwrap() =
                                     Some(data_channel.clone());
+                                if shared.tiles_broken.load(Ordering::Relaxed) {
+                                    eprintln!("[webrtc] canal de tiles reabriu, mas segue no WebSocket (falha de envio anterior)");
+                                } else {
                                 shared.tiles_open.store(true, Ordering::Relaxed);
                                 // A tela do client foi pintada pelo
                                 // caminho WS até aqui; keyframe
                                 // completo garante a transição sem
                                 // tile faltando.
                                 shared.force_keyframe.store(true, Ordering::Relaxed);
+                                }
                             }
                             "files" => {
                                 *shared.files_channel.lock().unwrap() =
                                     Some(data_channel.clone());
-                                shared.files_open.store(true, Ordering::Relaxed);
+                                if !shared.files_broken.load(Ordering::Relaxed) {
+                                    shared.files_open.store(true, Ordering::Relaxed);
+                                }
                             }
                             _ => {}
                         }
                     }
-                    DataChannelEvent::OnMessage(message) => match label.as_str() {
-                        "input" if message.is_string => {
-                            if let Ok(text) = std::str::from_utf8(&message.data) {
-                                if let Ok(parsed) = parse_server_message(text) {
-                                    (shared.on_input)(parsed);
+                    DataChannelEvent::OnMessage(message) => {
+                        // Remonta fragmentos (arquivos client→agent e
+                        // input grande); mensagem crua de peer antigo
+                        // passa direto.
+                        let Some((data, is_text)) =
+                            reassembler.push(&message.data, message.is_string)
+                        else {
+                            continue;
+                        };
+                        match label.as_str() {
+                            "input" if is_text => {
+                                if let Ok(text) = std::str::from_utf8(&data) {
+                                    if let Ok(parsed) = parse_server_message(text) {
+                                        (shared.on_input)(parsed);
+                                    }
                                 }
                             }
-                        }
-                        "files" => {
-                            if message.is_string {
-                                if let Ok(text) = std::str::from_utf8(&message.data) {
-                                    (shared.on_file)(FileChannelEvent::Text(text.to_string()));
+                            "files" => {
+                                if is_text {
+                                    if let Ok(text) = std::str::from_utf8(&data) {
+                                        (shared.on_file)(FileChannelEvent::Text(
+                                            text.to_string(),
+                                        ));
+                                    }
+                                } else {
+                                    (shared.on_file)(FileChannelEvent::Binary(data));
                                 }
-                            } else {
-                                (shared.on_file)(FileChannelEvent::Binary(message.data.to_vec()));
                             }
+                            _ => {}
                         }
-                        _ => {}
-                    },
+                    }
                     DataChannelEvent::OnClose => {
                         eprintln!("[webrtc] data channel fechado: {label}");
                         match label.as_str() {
@@ -284,6 +455,11 @@ impl WebRtcSession {
             frames_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
+            frag_peer: AtomicBool::new(false),
+            max_message_size: AtomicU64::new(0),
+            next_frag_id: AtomicU64::new(1),
+            tiles_broken: AtomicBool::new(false),
+            files_broken: AtomicBool::new(false),
         });
         let (signal_tx, signal_rx) = mpsc::channel::<SignalMsg>(64);
         // Fila curta de frames: rede atrás do ritmo descarta frame
@@ -292,8 +468,8 @@ impl WebRtcSession {
         // lugares bastam pra absorver jitter; mais que isso vira
         // latência de vídeo velho em cena pesada (~90 KB/frame).
         let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(2);
-        // Fila de arquivos: chunks de até 64 KB no canal direto (ver
-        // send_file_binary_blocking). 16 lugares ≈ 1 MB de
+        // Fila de arquivos: sub-frames de até 64 KB no canal direto
+        // (fragmentados em ≤16 KB no envio). 16 lugares ≈ 1 MB de
         // backpressure; o stream de saída espera vaga em vez de
         // acumular o arquivo.
         let (file_tx, file_rx) = mpsc::channel::<FileOut>(16);
@@ -424,6 +600,14 @@ async fn run_signaling(shared: Arc<Shared>, mut signal_rx: mpsc::Receiver<Signal
                             .get("restart")
                             .and_then(|r| r.as_bool())
                             .unwrap_or(false);
+                        let frag = signal
+                            .get("frag")
+                            .and_then(|f| f.as_bool())
+                            .unwrap_or(false);
+                        shared.frag_peer.store(frag, Ordering::Relaxed);
+                        if !frag {
+                            eprintln!("[webrtc] client sem fragmentação anunciada; mensagens acima do teto caem pro WebSocket");
+                        }
                         let pc = if restart && peer.is_some() {
                             eprintln!("[webrtc] offer de ICE restart recebida");
                             peer.clone().unwrap()
@@ -447,6 +631,12 @@ async fn run_signaling(shared: Arc<Shared>, mut signal_rx: mpsc::Receiver<Signal
                                 }
                             }
                         };
+                        if let Some(sctp) = pc.sctp().await {
+                            if let Ok(max) = sctp.max_message_size().await {
+                                shared.max_message_size.store(max as u64, Ordering::Relaxed);
+                                eprintln!("[webrtc] max-message-size negociado: {max} bytes (fragmentos de até {} bytes)", shared.frag_max_message());
+                            }
+                        }
                         if let Err(error) = pc.set_remote_description(offer).await {
                             eprintln!("[webrtc] set_remote_description falhou: {error}");
                             continue;
@@ -464,6 +654,7 @@ async fn run_signaling(shared: Arc<Shared>, mut signal_rx: mpsc::Receiver<Signal
                                 if let Ok(value) = serde_json::to_value(&answer) {
                                     shared.send_signal(serde_json::json!({
                                         "kind": "answer",
+                                        "frag": true,
                                         "description": value,
                                     }));
                                     eprintln!("[webrtc] answer enviada");
@@ -541,8 +732,47 @@ async fn build_peer(
     Ok(peer)
 }
 
-/// Envia os frames da fila pelo canal `tiles`, em ordem. Falha de
-/// envio fecha o caminho P2P (fallback WS) e força keyframe.
+/// Envia uma mensagem (possivelmente fragmentada) por um canal.
+/// Sem anúncio de fragmentação do outro lado, mensagem acima do
+/// teto nem é tentada: erro claro em vez de estourar o SCTP.
+async fn send_message(
+    shared: &Shared,
+    channel: &Arc<dyn DataChannel>,
+    payload: &[u8],
+    is_text: bool,
+) -> Result<(), String> {
+    let max = shared.frag_max_message();
+    if !shared.frag_peer.load(Ordering::Relaxed) {
+        if payload.len() > max {
+            return Err(format!(
+                "mensagem de {} bytes acima do teto de {} sem fragmentação anunciada pelo client",
+                payload.len(),
+                max
+            ));
+        }
+        // Peer antigo: cru, como antes.
+        let result = if is_text {
+            channel
+                .send_text(std::str::from_utf8(payload).unwrap_or_default())
+                .await
+        } else {
+            channel.send(BytesMut::from(payload)).await
+        };
+        return result.map_err(|e| e.to_string());
+    }
+    let id = shared.next_frag_id();
+    for fragment in fragment_payload(id, payload, is_text, max) {
+        channel
+            .send(BytesMut::from(&fragment[..]))
+            .await
+            .map_err(|e| format!("{e} (fragmento de {} bytes, teto {max})", fragment.len()))?;
+    }
+    Ok(())
+}
+
+/// Envia os frames da fila pelo canal `tiles`, em ordem, em
+/// fragmentos de até 16 KB. Falha de envio fecha o caminho P2P
+/// nesta sessão (fallback WS, sem loop) e força keyframe.
 async fn run_frame_sender(shared: Arc<Shared>, mut frame_rx: mpsc::Receiver<Vec<u8>>) {
     while let Some(payload) = frame_rx.recv().await {
         let channel = shared.tiles_channel.lock().unwrap().clone();
@@ -551,14 +781,16 @@ async fn run_frame_sender(shared: Arc<Shared>, mut frame_rx: mpsc::Receiver<Vec<
             continue;
         };
         let len = payload.len() as u64;
-        match channel.send(BytesMut::from(&payload[..])).await {
+        match send_message(&shared, &channel, &payload, false).await {
             Ok(()) => {
                 shared.frames_sent.fetch_add(1, Ordering::Relaxed);
                 shared.bytes_sent.fetch_add(len, Ordering::Relaxed);
             }
             Err(error) => {
-                eprintln!("[webrtc] envio de frame falhou ({error}); voltando ao WebSocket");
-                shared.tiles_down();
+                eprintln!(
+                    "[webrtc] envio de frame de {len} bytes falhou ({error}); tiles seguem no WebSocket nesta sessão"
+                );
+                shared.tiles_broken_down();
                 shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -574,13 +806,16 @@ async fn run_file_sender(shared: Arc<Shared>, mut file_rx: mpsc::Receiver<FileOu
         let Some(channel) = channel else {
             continue;
         };
-        let result = match &message {
-            FileOut::Text(text) => channel.send_text(text).await,
-            FileOut::Binary(payload) => channel.send(BytesMut::from(&payload[..])).await,
+        let (payload, is_text): (&[u8], bool) = match &message {
+            FileOut::Text(text) => (text.as_bytes(), true),
+            FileOut::Binary(payload) => (payload, false),
         };
-        if let Err(error) = result {
-            eprintln!("[webrtc] envio de arquivo falhou ({error}); canal direto caído");
-            shared.files_down();
+        if let Err(error) = send_message(&shared, &channel, payload, is_text).await {
+            eprintln!(
+                "[webrtc] envio de arquivo de {} bytes falhou ({error}); arquivos seguem no WebSocket nesta sessão",
+                payload.len()
+            );
+            shared.files_broken_down();
         }
     }
 }
@@ -609,5 +844,60 @@ async fn run_metrics(shared: Arc<Shared>) {
         last_frames = frames;
         last_bytes = bytes;
         last_dropped = dropped;
+    }
+}
+
+#[cfg(test)]
+mod frag_tests {
+    use super::*;
+
+    fn roundtrip(payload: &[u8], is_text: bool) -> (Vec<u8>, bool) {
+        let mut reassembler = Reassembler::default();
+        let fragments = fragment_payload(7, payload, is_text, FRAG_MAX_MESSAGE);
+        assert!(fragments.iter().all(|f| f.len() <= FRAG_MAX_MESSAGE));
+        let mut out = None;
+        for fragment in &fragments {
+            out = reassembler.push(fragment, false);
+        }
+        out.expect("mensagem completa")
+    }
+
+    #[test]
+    fn keyframe_grande_fragmenta_e_remonta() {
+        let payload = vec![0xABu8; 300 * 1024];
+        let (data, is_text) = roundtrip(&payload, false);
+        assert_eq!(data, payload);
+        assert!(!is_text);
+    }
+
+    #[test]
+    fn subframe_de_arquivo_64k_mais_header() {
+        let payload = vec![0xCDu8; 64 * 1024 + 16];
+        let (data, _) = roundtrip(&payload, false);
+        assert_eq!(data, payload);
+    }
+
+    #[test]
+    fn texto_e_vazio() {
+        let (data, is_text) = roundtrip(b"{\"type\":\"PING\"}", true);
+        assert_eq!(data, b"{\"type\":\"PING\"}");
+        assert!(is_text);
+        let (data, _) = roundtrip(&[], false);
+        assert!(data.is_empty());
+    }
+
+    #[test]
+    fn mensagem_crua_de_peer_antigo_passa() {
+        let mut reassembler = Reassembler::default();
+        let (data, is_text) = reassembler.push(b"hello", true).unwrap();
+        assert_eq!(data, b"hello");
+        assert!(is_text);
+    }
+
+    #[test]
+    fn teto_menor_que_16k_respeitado() {
+        let payload = vec![1u8; 50_000];
+        let fragments = fragment_payload(1, &payload, false, 4096);
+        assert!(fragments.iter().all(|f| f.len() <= 4096));
     }
 }

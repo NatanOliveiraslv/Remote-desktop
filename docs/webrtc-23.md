@@ -85,7 +85,8 @@ Arquivos no canal direto:
 
 - **Mesmas garantias:** consentimento no PC, SHA-256 calculado durante o stream e conferido no fim, progresso, cancelamento e confirmação de salvamento — nada muda para o usuário além da velocidade.
 - **Transporte por transferência:** a resposta (aceite/recusa/chunks/confirmação) volta pelo mesmo transporte do pedido. Pedido novo prefere o canal direto quando aberto.
-- **Chunk de 256 KB em sub-frames de 64 KB** no data channel (teto de tamanho de mensagem do navegador ~256 KB), mesmo header de 16B; o outro lado só concatena os dados.
+- **Chunk de 256 KB em sub-frames de 64 KB** no data channel, mesmo header de 16B; o outro lado só concatena os dados.
+- **Fragmentação ≤16 KB em todos os data channels** (tiles, files, input): o teto negociado do SCTP (`a=max-message-size`, lido via `sctp().max_message_size()` e logado) pode ser 64 KB ou menos — keyframe a 1920 e sub-frame de 64 KB + header estouravam com "larger than maximum message size" e derrubavam o canal em loop (teste ao vivo de 2026-12-25). Fragmento: magic `ORBF` + versão + flags (último/texto) + id u32, remontagem no receptor; suporte anunciado com `"frag": true` na offer/answer, mensagem crua de peer antigo continua aceita e, sem anúncio, mensagem acima do teto cai pro WebSocket uma vez (canal marcado quebrado na sessão, sem loop de restart).
 - **Queda no meio:** envio do client que estava no canal direto volta a pendente (memória do módulo + IndexedDB, como já era) e reenvia sozinho pelo WebSocket ou pelo canal direto quando ele voltar — inclusive com o seletor de arquivos aberto por muito tempo no celular. O agent limpa a transferência que estava no canal direto ao ele cair, para o reenvio não esbarrar em "outra transferência em andamento".
 - **Backpressure:** fila curta dos dois lados (agent: 16 mensagens; client: `bufferedAmount`), sem acumular o arquivo na memória.
 

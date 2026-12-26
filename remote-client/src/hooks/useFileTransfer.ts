@@ -2,11 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "../api/http";
 import { requestWsTicket } from "../api/wsTicket";
 import { Sha256 } from "../utils/sha256";
+import { DcReassembler, FRAG_MAX_MESSAGE, sendFragmented } from "../utils/dcFragment";
 
 const CHUNK_SIZE_BYTES = 256 * 1024; // 256 KB (limite do relay)
-// No data channel WebRTC o teto de mensagem do navegador é ~256 KB:
-// o chunk vai em sub-frames de 64 KB com o mesmo header de 16 bytes;
-// o outro lado só concatena os dados (hash inalterado).
+// No data channel WebRTC o teto negociado do SCTP pode ser 64 KB
+// ou menos: o chunk vai em sub-frames de 64 KB com o mesmo header
+// de 16 bytes e cada sub-frame é fragmentado em ≤16 KB
+// (dcFragment) quando o agent anunciou remontagem; o outro lado
+// só concatena os dados (hash inalterado).
 const DC_SUBCHUNK_BYTES = 64 * 1024;
 const MAX_BUFFERED_BYTES = 1024 * 1024; // backpressure: fila curta no celular (memória)
 const KEEPALIVE_MS = 20_000;
@@ -236,7 +239,8 @@ export function useFileTransfer(
   remoteSessionId: string | null,
   enabled: boolean,
   computerId?: string | null,
-  filesChannel?: RTCDataChannel | null
+  filesChannel?: RTCDataChannel | null,
+  filesFragmentation?: boolean
 ) {
   const [channelReady, setChannelReady] = useState(false);
   const [incomingRequest, setIncomingRequest] = useState<IncomingFileRequest | null>(null);
@@ -255,6 +259,8 @@ export function useFileTransfer(
   const incomingTransportRef = useRef<FileTransport>("websocket");
   const filesChannelRef = useRef<RTCDataChannel | null>(null);
   filesChannelRef.current = filesChannel ?? null;
+  const filesFragmentationRef = useRef(false);
+  filesFragmentationRef.current = filesFragmentation === true;
   const incomingDataRef = useRef<{
     transferId: string;
     fileName: string;
@@ -361,7 +367,13 @@ export function useFileTransfer(
       const channel = dcOpen();
       if (channel) {
         try {
-          channel.send(payload);
+          if (filesFragmentationRef.current) {
+            sendFragmented(channel, new TextEncoder().encode(payload), true);
+          } else if (payload.length <= FRAG_MAX_MESSAGE) {
+            channel.send(payload);
+          } else {
+            throw new Error("payload grande sem fragmentação");
+          }
           return true;
         } catch { /* cai pro WebSocket abaixo */ }
       }
@@ -379,7 +391,13 @@ export function useFileTransfer(
       const channel = dcOpen();
       if (channel) {
         try {
-          channel.send(payload);
+          if (filesFragmentationRef.current) {
+            sendFragmented(channel, new TextEncoder().encode(payload), true);
+          } else if (payload.length <= FRAG_MAX_MESSAGE) {
+            channel.send(payload);
+          } else {
+            return false;
+          }
           return true;
         } catch {
           return false;
@@ -400,8 +418,11 @@ export function useFileTransfer(
     const socket = socketRef.current;
     const wsReady =
       !!socket && socket.readyState === WebSocket.OPEN && channelReadyRef.current;
-    const transport: FileTransport | null = dcOpen()
-      ? "webrtc"
+    // Sem fragmentação anunciada, sub-frame de 64 KB estoura o
+    // teto do SCTP: arquivo segue pelo WebSocket dedicado.
+    const transport: FileTransport | null =
+      dcOpen() && filesFragmentationRef.current
+        ? "webrtc"
       : wsReady
         ? "websocket"
         : null;
@@ -910,6 +931,7 @@ export function useFileTransfer(
     const channel = filesChannel;
     if (!channel) return;
     channel.binaryType = "arraybuffer";
+    const reassembler = new DcReassembler();
     const onMessage = (event: MessageEvent) => {
       lastMessageAtRef.current = Date.now();
       if (typeof event.data === "string") {
@@ -920,7 +942,21 @@ export function useFileTransfer(
           );
         } catch { /* mensagem inválida */ }
       } else if (event.data instanceof ArrayBuffer) {
-        handleIncomingChunk(event.data);
+        const complete = reassembler.push(new Uint8Array(event.data), false);
+        if (!complete) return;
+        if (complete.isText) {
+          try {
+            handleFileControlMessage(
+              JSON.parse(new TextDecoder().decode(complete.data)) as Record<
+                string,
+                unknown
+              >,
+              "webrtc"
+            );
+          } catch { /* mensagem inválida */ }
+        } else {
+          handleIncomingChunk(complete.data.buffer as ArrayBuffer);
+        }
       }
     };
     const onClose = () => {
@@ -1027,8 +1063,8 @@ export function useFileTransfer(
       const chunkBytes = new Uint8Array(slice);
       hasher.update(chunkBytes);
       if (transport === "webrtc") {
-        // Sub-frames de 64 KB com o mesmo header (teto de mensagem
-        // do data channel no navegador); hash sobre os dados.
+        // Sub-frames de 64 KB com o mesmo header, fragmentados em
+        // ≤16 KB (teto do SCTP); hash sobre os dados.
         for (let sub = 0; sub < chunkBytes.length; sub += DC_SUBCHUNK_BYTES) {
           const part = chunkBytes.subarray(sub, sub + DC_SUBCHUNK_BYTES);
           const frame = new Uint8Array(16 + part.length);
@@ -1039,7 +1075,15 @@ export function useFileTransfer(
             interruptOutgoing("canal direto caiu durante o envio");
             return;
           }
-          current.send(frame.buffer);
+          if (filesFragmentationRef.current) {
+            sendFragmented(current, frame, false);
+          } else {
+            // Sem fragmentação anunciada o envio nem deveria ter
+            // escolhido o canal direto; se chegou aqui, interrompe
+            // e o pendente reenvia pelo WebSocket.
+            interruptOutgoing("canal direto sem fragmentação anunciada");
+            return;
+          }
         }
       } else {
         const frame = new Uint8Array(16 + chunkBytes.length);

@@ -269,6 +269,7 @@ export function Dashboard() {
           latencyMs={session.latencyMs}
           transport={session.transport}
           filesChannel={session.filesChannel}
+          filesFragmentation={session.filesFragmentation}
           socketRef={session.socketRef}
           sendControl={session.sendControl}
           onDisconnect={session.disconnect}

@@ -46,6 +46,7 @@ interface RemoteScreenProps {
   latencyMs: number | null;
   transport: Transport;
   filesChannel: RTCDataChannel | null;
+  filesFragmentation: boolean;
   socketRef: RefObject<WebSocket | null>;
   sendControl: (message: Record<string, unknown>) => void;
   onDisconnect: () => void;
@@ -123,6 +124,7 @@ export function RemoteScreen({
   latencyMs,
   transport,
   filesChannel,
+  filesFragmentation,
   socketRef,
   sendControl,
   onDisconnect,
@@ -176,7 +178,7 @@ export function RemoteScreen({
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
 
-  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId, filesChannel);
+  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId, filesChannel, filesFragmentation);
 
   useEffect(() => {
     if (!window.matchMedia) return;

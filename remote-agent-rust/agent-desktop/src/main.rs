@@ -2411,10 +2411,11 @@ fn stream_outgoing_file(
             }
             hasher.update(&buffer[..read]);
             if transport == FileTransport::WebRtc {
-                // Data channel tem teto de tamanho de mensagem
-                // (navegador ~256 KB): o chunk de 256 KB vai em
-                // sub-frames de 64 KB com o mesmo header; o outro
-                // lado só concatena os dados, hash inalterado.
+                // O teto negociado do SCTP pode ser 64 KB ou menos:
+                // o chunk de 256 KB vai em sub-frames de 64 KB com o
+                // mesmo header, fragmentados em ≤16 KB no envio
+                // (webrtc.rs); o outro lado só concatena os dados,
+                // hash inalterado.
                 let session = webrtc_handle(app).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "canal direto caiu")
                 })?;

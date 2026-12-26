@@ -3,6 +3,7 @@ import type { RefObject } from "react";
 import { API_BASE, expireSession } from "../api/http";
 import { requestWsTicket } from "../api/wsTicket";
 import { paintTilesToCanvas, parseTileFrame } from "../utils/tileFrame";
+import { DcReassembler, FRAG_MAX_MESSAGE, sendFragmented } from "../utils/dcFragment";
 import {
   clearRecoverableSession,
   saveRecoverableSession,
@@ -61,6 +62,8 @@ type ServerMessage = {
   // Sinalização WebRTC (#23): offer/answer/ICE, opaco pro hook.
   signal?: {
     kind?: string;
+    // Agent anuncia remontagem de fragmentos (dcFragment).
+    frag?: boolean;
     description?: RTCSessionDescriptionInit;
     candidate?: RTCIceCandidateInit | null;
   };
@@ -107,6 +110,9 @@ export interface RemoteSessionState {
   // WebSocket dedicado). Quem transfere decide o transporte na
   // hora do envio e responde pelo mesmo canal do pedido.
   filesChannel: RTCDataChannel | null;
+  // Agent anunciou fragmentação: arquivos/input pelo canal direto
+  // vão em fragmentos de até 16 KB (teto do SCTP pode ser menor).
+  filesFragmentation: boolean;
   socketRef: RefObject<WebSocket | null>;
   // Envia controle/input pelo data channel quando aberto, senão WS.
   sendControl: (message: Record<string, unknown>) => void;
@@ -132,6 +138,7 @@ export function useRemoteSession(): RemoteSessionState {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [transport, setTransport] = useState<Transport>("websocket");
   const [filesChannel, setFilesChannel] = useState<RTCDataChannel | null>(null);
+  const [filesFragmentation, setFilesFragmentation] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // Pintura de frames limitada: no máximo um frame pintando e um
@@ -191,6 +198,7 @@ export function useRemoteSession(): RemoteSessionState {
   const webrtcRestartsRef = useRef(0);
   const webrtcSendSignalRef = useRef<((signal: Record<string, unknown>) => void) | null>(null);
   const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const agentFragRef = useRef(false);
 
   function closeWebRtc(reason: string) {
     if (webrtcStatsTimerRef.current !== null) {
@@ -205,6 +213,8 @@ export function useRemoteSession(): RemoteSessionState {
     inputChannelRef.current = null;
     filesChannelRef.current = null;
     setFilesChannel(null);
+    agentFragRef.current = false;
+    setFilesFragmentation(false);
     webrtcSessionRef.current = null;
     webrtcSendSignalRef.current = null;
     pendingIceRef.current = [];
@@ -223,8 +233,20 @@ export function useRemoteSession(): RemoteSessionState {
     const payload = JSON.stringify({ ...message, remoteSessionId: session.remoteSessionId });
     const input = inputChannelRef.current;
     if (input && input.readyState === "open") {
-      input.send(payload);
-      return;
+      try {
+        if (agentFragRef.current) {
+          sendFragmented(input, new TextEncoder().encode(payload), true);
+        } else if (payload.length <= FRAG_MAX_MESSAGE) {
+          input.send(payload);
+        } else {
+          // Sem fragmentação anunciada, texto grande (colar texto)
+          // estouraria o teto do SCTP: vai pelo WebSocket.
+          throw new Error("payload grande sem fragmentação");
+        }
+        return;
+      } catch {
+        // Cai pro WebSocket abaixo, sem derrubar o canal.
+      }
     }
     const socket = socketRef.current;
     if (socket && socket.readyState === WebSocket.OPEN) {
@@ -265,6 +287,7 @@ export function useRemoteSession(): RemoteSessionState {
       webrtcSendSignalRef.current?.({
         kind: "offer",
         restart: true,
+        frag: true,
         description: peer.localDescription,
       });
     } catch (error) {
@@ -396,10 +419,17 @@ export function useRemoteSession(): RemoteSessionState {
         scheduleWebRtcRecovery(remoteSessionId, 2_000);
       }
     };
+    const tilesReassembler = new DcReassembler();
     tiles.onmessage = (event: MessageEvent) => {
       lastMessageAtRef.current = Date.now();
       if (event.data instanceof ArrayBuffer) {
-        processTileBuffer(event.data, () => peerRef.current === peer);
+        const complete = tilesReassembler.push(new Uint8Array(event.data), false);
+        if (complete) {
+          processTileBuffer(
+            complete.data.buffer as ArrayBuffer,
+            () => peerRef.current === peer
+          );
+        }
       }
     };
     input.onopen = () => console.info("[webrtc] canal input aberto");
@@ -426,7 +456,7 @@ export function useRemoteSession(): RemoteSessionState {
     try {
       const offer = await peer.createOffer();
       await peer.setLocalDescription(offer);
-      sendSignal({ kind: "offer", description: peer.localDescription });
+      sendSignal({ kind: "offer", frag: true, description: peer.localDescription });
       console.info("[webrtc] offer enviada");
     } catch (error) {
       console.warn("[webrtc] falha ao criar offer; seguindo no WebSocket", error);
@@ -476,6 +506,12 @@ export function useRemoteSession(): RemoteSessionState {
     if (!peer || !signal) return;
     try {
       if (signal.kind === "answer" && signal.description) {
+        agentFragRef.current = signal.frag === true;
+        setFilesFragmentation(agentFragRef.current);
+        console.info(
+          "[webrtc] fragmentação do agent:",
+          agentFragRef.current ? "anunciada (fragmentos de até 16 KB)" : "não anunciada"
+        );
         await peer.setRemoteDescription(signal.description);
         console.info("[webrtc] answer aplicada");
         for (const candidate of pendingIceRef.current.splice(0)) {
@@ -1108,6 +1144,7 @@ export function useRemoteSession(): RemoteSessionState {
     latencyMs,
     transport,
     filesChannel,
+    filesFragmentation,
     socketRef,
     sendControl,
     connect,
