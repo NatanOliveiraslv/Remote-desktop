@@ -178,7 +178,19 @@ export function RemoteScreen({
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
 
-  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId, filesChannel, filesFragmentation);
+  // Arquivos NÃO desligam durante a reconexão da sessão
+  // (status "connecting" dentro da graça): desligar fechava o
+  // canal, cancelava o envio em andamento e, ao religar, o
+  // pedido era reenviado — consentimento/download duplicados no
+  // PC após o seletor de arquivos. Com sessão e dimensões já
+  // conhecidos, o canal de arquivos atravessa a reconexão.
+  const fileTransferEnabled =
+    !!remoteSessionId &&
+    !!remoteScreenWidth &&
+    !!remoteScreenHeight &&
+    status !== "disconnected" &&
+    status !== "error";
+  const fileTransfer = useFileTransfer(remoteSessionId, fileTransferEnabled, computerId, filesChannel, filesFragmentation);
 
   useEffect(() => {
     if (!window.matchMedia) return;

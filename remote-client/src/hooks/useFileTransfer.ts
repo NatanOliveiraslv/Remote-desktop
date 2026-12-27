@@ -28,6 +28,7 @@ export interface IncomingFileRequest {
   fileName: string;
   fileSize: number;
   sha256: string;
+  chunkOffset: boolean;
 }
 
 export interface ActiveTransferUi {
@@ -75,6 +76,7 @@ interface PendingUploadMark {
   stage: "picker" | "sending";
   at: number;
   pageId?: string;
+  transferId?: string;
 }
 function savePendingUpload(mark: Omit<PendingUploadMark, "pageId">) {
   try {
@@ -105,11 +107,20 @@ function clearPendingUpload(motivo: string) {
 // voltando. Agora: memória do módulo (sobrevive a desmontar/
 // remontar na mesma página) + IndexedDB (sobrevive ao reload;
 // o Blob é restaurado e enviado sozinho na retomada).
+// Estágio do envio pendente: sobrevive à reconexão/reload junto
+// com o transferId estável. Pedido já enviado/aceito NÃO vira um
+// pedido novo na retomada — o mesmo transferId é reapresentado e
+// o agent responde o estado atual (consentimento aberto, aceite
+// com receivedBytes ou desfecho), sem consentimento/download
+// duplicados.
+type PendingSendStage = "queued" | "requested" | "accepted" | "streaming" | "completing";
 interface PendingSend {
   file: File;
   queuedAt: number;
   remoteSessionId: string | null;
   computerId: string | null;
+  transferId: string;
+  stage: PendingSendStage;
 }
 let modulePendingSend: PendingSend | null = null;
 // Geração do pendente: um put no IndexedDB que termina depois do
@@ -130,6 +141,8 @@ interface StoredPendingSend {
   fileType: string;
   blob: Blob;
   queuedAt: number;
+  transferId?: string;
+  stage?: PendingSendStage;
 }
 
 function idbOpen(): Promise<IDBDatabase | null> {
@@ -160,6 +173,8 @@ async function idbPutPending(pending: PendingSend, generation: number) {
     fileType: pending.file.type,
     blob: pending.file,
     queuedAt: pending.queuedAt,
+    transferId: pending.transferId,
+    stage: pending.stage,
   };
   await new Promise<void>((resolve) => {
     try {
@@ -253,6 +268,10 @@ export function useFileTransfer(
     file: File;
     cancelled: boolean;
     transport: FileTransport;
+    streaming: boolean;
+    bytesSent: number;
+    generation: number;
+    chunkOffset: boolean;
   } | null>(null);
   // Transporte do pedido de download em aberto (aceite/recusa
   // voltam por ele).
@@ -269,7 +288,10 @@ export function useFileTransfer(
     chunks: BlobPart[];
     bytesReceived: number;
     hasher: Sha256;
+    chunkOffset: boolean;
   } | null>(null);
+  const lastGapAcceptAtRef = useRef(0);
+  const staleProbeRef = useRef<number | null>(null);
   // Aguarda a confirmação do agent após o último chunk (FILE_TRANSFER_RECEIVED).
   // Sem ela, o banner ficaria preso em "Aguardando confirmação..." se o agent
   // for uma versão antiga que não envia a confirmação: após 30s, considera
@@ -318,6 +340,22 @@ export function useFileTransfer(
     modulePendingSend = pending;
     const generation = ++pendingGeneration;
     void idbPutPending(pending, generation);
+  }
+
+  // Atualiza o estágio do pendente em todos os lugares onde ele
+  // sobrevive (ref, memória do módulo, IndexedDB, marcador).
+  function updatePendingStage(stage: PendingSendStage) {
+    const pending = pendingSendRef.current;
+    if (!pending || pending.stage === stage) return;
+    pending.stage = stage;
+    if (modulePendingSend?.transferId === pending.transferId) {
+      modulePendingSend.stage = stage;
+    }
+    if (stage !== "streaming") {
+      const generation = ++pendingGeneration;
+      void idbPutPending(pending, generation);
+    }
+    console.info("[arquivos] envio pendente:", stage, pending.transferId);
   }
 
   function showWaitingBanner(file: File, label: string) {
@@ -407,11 +445,14 @@ export function useFileTransfer(
     return false;
   }
 
-  // Envia (ou reenvia) o arquivo pendente se algum canal estiver
-  // pronto: canal direto primeiro, WebSocket dedicado como
-  // fallback. O pendente só é limpo na confirmação/recusa/falha:
-  // se a conexão cair depois do pedido, o próximo canal pronto
-  // reenvia sozinho.
+  // Envia (ou reapresenta) o arquivo pendente se algum canal
+  // estiver pronto: canal direto primeiro, WebSocket dedicado
+  // como fallback. O transferId é ESTÁVEL (gerado na seleção):
+  // se o pedido já chegou ao PC e a conexão recarregou, a
+  // reapresentação com o mesmo id faz o agent responder o estado
+  // atual — consentimento já aberto continua um só, download em
+  // andamento retoma de receivedBytes, encerrado devolve o
+  // desfecho. Nunca um segundo consentimento/download.
   function startPendingSend(): boolean {
     const pending = pendingSendRef.current;
     if (!pending || outgoingRef.current) return false;
@@ -434,15 +475,25 @@ export function useFileTransfer(
       return false;
     }
     clearPendingRetry();
-    const transferId = generateUuid();
+    const transferId = pending.transferId;
+    const resuming = pending.stage !== "queued";
     // O pedido vai imediatamente: o SHA-256 é calculado durante o
     // envio e segue no FILE_TRANSFER_COMPLETE.
-    outgoingRef.current = { transferId, file: pending.file, cancelled: false, transport };
+    outgoingRef.current = {
+      transferId,
+      file: pending.file,
+      cancelled: false,
+      transport,
+      streaming: false,
+      bytesSent: 0,
+      generation: 0,
+      chunkOffset: false,
+    };
     setActiveTransfer({
       transferId,
       fileName: pending.file.name,
       direction: "upload",
-      statusLabel: "Aguardando aprovação...",
+      statusLabel: resuming ? "Retomando envio..." : "Aguardando aprovação...",
       progressPercent: 0,
       bytesTransferred: 0,
       totalBytes: pending.file.size,
@@ -456,6 +507,7 @@ export function useFileTransfer(
         fileName: pending.file.name,
         fileSize: pending.file.size,
         sha256: "",
+        chunkOffset: true,
       })
     );
     if (!sent) {
@@ -464,18 +516,22 @@ export function useFileTransfer(
       schedulePendingRetry();
       return false;
     }
+    if (!resuming) updatePendingStage("requested");
     console.info(
-      "[arquivos] pedido de envio (re)enviado via",
+      resuming
+        ? "[arquivos] pedido reapresentado com o mesmo transferId via"
+        : "[arquivos] pedido de envio enviado via",
       transport === "webrtc" ? "WebRTC" : "WebSocket",
       ":",
-      pending.file.name
+      pending.file.name,
+      transferId
     );
     return true;
   }
 
   // Queda no meio do pedido/envio: para o stream atual, mas mantém o
   // arquivo pendente para reenviar quando o canal voltar.
-  function interruptOutgoing(motivo: string) {
+  function interruptOutgoing(motivo: string, resetDeadline = true) {
     const out = outgoingRef.current;
     if (out) {
       out.cancelled = true;
@@ -487,7 +543,7 @@ export function useFileTransfer(
       // O teto de espera conta da interrupção, não da seleção:
       // arquivo grande que caiu no fim do envio ainda tem a
       // janela inteira para a conexão voltar.
-      pending.queuedAt = Date.now();
+      if (resetDeadline) pending.queuedAt = Date.now();
       console.info("[arquivos] envio interrompido, aguardando reconexão:", motivo);
       showWaitingBanner(pending.file, "Reconectando canal de arquivos...");
       schedulePendingRetry();
@@ -505,11 +561,48 @@ export function useFileTransfer(
   // mesmo frame (16 bytes de UUID + dados), mesma remontagem.
   function handleIncomingChunk(buffer: ArrayBuffer) {
     const buf = new Uint8Array(buffer);
-    if (buf.length <= 16) return;
-    const transferId = bytesToUuid(buf.subarray(0, 16));
-    const chunk = buf.slice(16);
     const current = incomingDataRef.current;
-    if (!current || current.transferId !== transferId) return;
+    if (!current) return;
+    const headerBytes = current.chunkOffset ? 24 : 16;
+    if (buf.length <= headerBytes) return;
+    const transferId = bytesToUuid(buf.subarray(0, 16));
+    if (current.transferId !== transferId) return;
+    let chunk = buf.slice(headerBytes);
+    if (current.chunkOffset) {
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const offset = Number(view.getBigUint64(16, false));
+      const end = offset + chunk.length;
+      if (end <= current.bytesReceived) {
+        // Chunk repetido de retomada: já está no arquivo.
+        return;
+      }
+      if (offset > current.bytesReceived) {
+        // Lacuna: pede retomada do ponto certo (o agent reenvia
+        // daí), sem descartar o que já chegou.
+        const now = Date.now();
+        if (now - lastGapAcceptAtRef.current >= 1000) {
+          lastGapAcceptAtRef.current = now;
+          console.info(
+            "[arquivos] lacuna no download, pedindo retomada de",
+            current.bytesReceived,
+            "bytes"
+          );
+          sendTextVia(
+            incomingTransportRef.current,
+            JSON.stringify({
+              type: "FILE_TRANSFER_ACCEPT",
+              transferId,
+              receivedBytes: current.bytesReceived,
+              chunkOffset: true,
+            })
+          );
+        }
+        return;
+      }
+      if (offset < current.bytesReceived) {
+        chunk = chunk.slice(current.bytesReceived - offset);
+      }
+    }
     current.chunks.push(chunk);
     current.hasher.update(chunk);
     current.bytesReceived += chunk.length;
@@ -532,6 +625,29 @@ export function useFileTransfer(
     });
   }
 
+  // Download interrompido pela queda: ao canal voltar, pede a
+  // retomada do ponto já recebido (mesmo transferId), sem novo
+  // pedido de consentimento na tela.
+  function resumeIncomingDownload(transport: FileTransport) {
+    const current = incomingDataRef.current;
+    if (!current) return;
+    console.info(
+      "[arquivos] retomando download de",
+      current.bytesReceived,
+      "bytes via",
+      transport === "webrtc" ? "WebRTC" : "WebSocket"
+    );
+    sendTextVia(
+      transport,
+      JSON.stringify({
+        type: "FILE_TRANSFER_ACCEPT",
+        transferId: current.transferId,
+        receivedBytes: current.bytesReceived,
+        chunkOffset: current.chunkOffset,
+      })
+    );
+  }
+
   // Controle de transferência (JSON), pelo transporte que trouxe a
   // mensagem. O protocolo é o mesmo nos dois canais.
   function handleFileControlMessage(msg: Record<string, unknown>, transport: FileTransport) {
@@ -539,6 +655,7 @@ export function useFileTransfer(
     case "FILE_CHANNEL_READY":
       console.info("[arquivos] canal pronto");
       setReady(true);
+      resumeIncomingDownload("websocket");
       // Arquivo escolhido durante a queda (seletor aberto no
       // celular) é enviado agora, sem escolher de novo.
       startPendingSend();
@@ -547,27 +664,124 @@ export function useFileTransfer(
     case "PONG":
       break;
 
-    case "FILE_TRANSFER_REQUEST":
+    case "FILE_TRANSFER_REQUEST": {
+      const requestId = String(msg.transferId ?? "");
+      // Pedido repetido do mesmo download (agent reapresentando
+      // após reconexão): se já estamos recebendo, responde o
+      // aceite com o que já chegou — sem pedir de novo na tela.
+      if (incomingDataRef.current?.transferId === requestId) {
+        incomingTransportRef.current = transport;
+        sendTextVia(
+          transport,
+          JSON.stringify({
+            type: "FILE_TRANSFER_ACCEPT",
+            transferId: requestId,
+            receivedBytes: incomingDataRef.current.bytesReceived,
+            chunkOffset: incomingDataRef.current.chunkOffset,
+          })
+        );
+        break;
+      }
       incomingTransportRef.current = transport;
-      setIncomingRequest({
-        transferId: String(msg.transferId ?? ""),
-        fileName: String(msg.fileName ?? ""),
-        fileSize: Number(msg.fileSize ?? 0),
-        sha256: String(msg.sha256 ?? ""),
-      });
+      setIncomingRequest((curr) =>
+        curr?.transferId === requestId
+          ? curr
+          : {
+              transferId: requestId,
+              fileName: String(msg.fileName ?? ""),
+              fileSize: Number(msg.fileSize ?? 0),
+              sha256: String(msg.sha256 ?? ""),
+              chunkOffset: msg.chunkOffset === true,
+            }
+      );
       break;
+    }
 
     case "FILE_TRANSFER_ACCEPT": {
-      const out = outgoingRef.current;
-      if (out && out.transferId === msg.transferId) {
-        void streamOutgoingFile(out.transferId, out.file, out.transport);
+      const transferId = String(msg.transferId ?? "");
+      const receivedBytes = Math.max(0, Number(msg.receivedBytes ?? 0));
+      const chunkOffset = msg.chunkOffset === true;
+      let out = outgoingRef.current;
+      if (!out && pendingSendRef.current?.transferId === transferId) {
+        out = {
+          transferId,
+          file: pendingSendRef.current.file,
+          cancelled: false,
+          transport,
+          streaming: false,
+          bytesSent: receivedBytes,
+          generation: 0,
+          chunkOffset,
+        };
+        outgoingRef.current = out;
       }
+      if (!out || out.transferId !== transferId) break;
+      if (receivedBytes > out.file.size || (!chunkOffset && receivedBytes > 0)) {
+        console.warn(
+          "[arquivos] aceite de retomada inválido:",
+          receivedBytes,
+          "bytes, chunkOffset",
+          chunkOffset
+        );
+        break;
+      }
+      if (out.streaming) {
+        if (receivedBytes < out.bytesSent) {
+          // O agent detectou lacuna: reinicia o stream do ponto
+          // que ele realmente tem, sem novo pedido/consentimento.
+          console.info(
+            "[arquivos] retomando envio de",
+            receivedBytes,
+            "bytes (lacuna detectada pelo computador)"
+          );
+          out.cancelled = true;
+          const next = {
+            transferId,
+            file: out.file,
+            cancelled: false,
+            transport,
+            streaming: false,
+            bytesSent: receivedBytes,
+            generation: out.generation + 1,
+            chunkOffset,
+          };
+          outgoingRef.current = next;
+          updatePendingStage("accepted");
+          void streamOutgoingFile(next, receivedBytes);
+        } else {
+          console.info("[arquivos] aceite repetido ignorado: envio já em andamento");
+        }
+        break;
+      }
+      out.transport = transport;
+      out.chunkOffset = chunkOffset;
+      out.bytesSent = receivedBytes;
+      updatePendingStage(receivedBytes > 0 ? "streaming" : "accepted");
+      void streamOutgoingFile(out, receivedBytes);
       break;
     }
 
     case "FILE_TRANSFER_REJECT": {
+      const busyPending = pendingSendRef.current;
+      if (
+        String(msg.reason ?? "").includes("Outra transferência") &&
+        busyPending &&
+        busyPending.transferId === msg.transferId
+      ) {
+        // Agent ainda segurando transferência anterior retida:
+        // espera e reapresenta o mesmo transferId, sem desistir.
+        interruptOutgoing("computador ocupado com outra transferência", false);
+        showWaitingBanner(
+          busyPending.file,
+          "Aguardando o computador liberar a transferência anterior..."
+        );
+        break;
+      }
       const out = outgoingRef.current;
-      if (out && out.transferId === msg.transferId) {
+      if (
+        (out && out.transferId === msg.transferId) ||
+        pendingSendRef.current?.transferId === msg.transferId
+      ) {
         outgoingRef.current = null;
         clearConfirmTimeout();
         finishPendingSend("envio recusado");
@@ -585,8 +799,12 @@ export function useFileTransfer(
       }
       clearConfirmTimeout();
       // Cancelamento de um download não pode matar um envio
-      // pendente aguardando reconexão.
-      if (currentOut && currentOut.transferId === msg.transferId) {
+      // pendente aguardando reconexão; mas cancelamento do
+      // próprio envio (mesmo transferId) encerra o pendente.
+      if (
+        (currentOut && currentOut.transferId === msg.transferId) ||
+        pendingSendRef.current?.transferId === msg.transferId
+      ) {
         finishPendingSend("transferência cancelada");
       }
       if (incomingDataRef.current?.transferId === msg.transferId) {
@@ -625,19 +843,27 @@ export function useFileTransfer(
     case "FILE_TRANSFER_RECEIVED": {
       // Confirmação do agent: o arquivo foi gravado e verificado no PC remoto.
       const out = outgoingRef.current;
-      if (out && out.transferId === msg.transferId) {
+      const pending = pendingSendRef.current;
+      if (
+        (out && out.transferId === msg.transferId) ||
+        pending?.transferId === msg.transferId
+      ) {
+        const name = out?.file.name ?? pending?.file.name ?? "";
         outgoingRef.current = null;
         clearConfirmTimeout();
         finishPendingSend("arquivo salvo");
         setActiveTransfer(null);
-        showNotice(`Arquivo salvo no computador remoto: ${out.file.name}`);
+        showNotice(`Arquivo salvo no computador remoto: ${name}`);
       }
       break;
     }
 
     case "FILE_TRANSFER_FAILED": {
       const out = outgoingRef.current;
-      if (out && out.transferId === msg.transferId) {
+      if (
+        (out && out.transferId === msg.transferId) ||
+        pendingSendRef.current?.transferId === msg.transferId
+      ) {
         outgoingRef.current = null;
         clearConfirmTimeout();
         finishPendingSend("falha ao salvar");
@@ -732,6 +958,12 @@ export function useFileTransfer(
             queuedAt: Date.now(),
             remoteSessionId,
             computerId: computerId ?? stored.computerId,
+            // Mesmo transferId de antes do reload: o agent
+            // deduplica e responde o estado atual, sem segundo
+            // consentimento/download. Pendente antigo (sem id)
+            // ganha um novo — não há como recuperar o anterior.
+            transferId: stored.transferId ?? generateUuid(),
+            stage: stored.stage ?? "queued",
           };
           console.info("[arquivos] envio pendente restaurado do IndexedDB:", restored.file.name);
         } else if (stored) {
@@ -767,10 +999,32 @@ export function useFileTransfer(
       if (cancelled || channelReadyRef.current) return;
       const socket = socketRef.current;
       if (socket && socket.readyState === WebSocket.OPEN) {
-        // Aberto mas sem registro confirmado: pode estar meio-aberto
-        // (página suspensa). Se está mudo há muito tempo, derruba
-        // para o onclose reconectar; senão, aguarda o READY.
-        if (Date.now() - lastMessageAtRef.current > STALE_MS) socket.close();
+        // Aberto mas mudo há muito tempo (página suspensa no
+        // seletor): NÃO derruba de cara — derrubar recarrega a
+        // conexão e era o gatilho do pedido duplicado. Primeiro
+        // prova com PING: se responder, a conexão estava viva e
+        // nada recarrega; só fecha se continuar mudo.
+        if (
+          Date.now() - lastMessageAtRef.current > STALE_MS &&
+          staleProbeRef.current === null
+        ) {
+          const lastSeen = lastMessageAtRef.current;
+          console.info("[arquivos] canal mudo após suspensão, provando com PING antes de reconectar");
+          try {
+            socket.send(JSON.stringify({ type: "PING" }));
+          } catch { /* o timeout abaixo decide */ }
+          staleProbeRef.current = window.setTimeout(() => {
+            staleProbeRef.current = null;
+            if (
+              socketRef.current === socket &&
+              socket.readyState === WebSocket.OPEN &&
+              lastMessageAtRef.current <= lastSeen
+            ) {
+              console.warn("[arquivos] canal não respondeu ao PING, reconectando");
+              socket.close();
+            }
+          }, 5_000);
+        }
         return;
       }
       if (socket && socket.readyState === WebSocket.CONNECTING) return;
@@ -964,20 +1218,34 @@ export function useFileTransfer(
       if (outgoingRef.current?.transport === "webrtc") {
         interruptOutgoing("canal direto caiu");
       }
+      // Download em andamento e pedido aguardando aceite ficam
+      // retidos: quando um canal voltar, a retomada pede só o
+      // que falta (mesmo transferId), sem duplicar consentimento.
       if (incomingDataRef.current && incomingTransportRef.current === "webrtc") {
-        incomingDataRef.current = null;
-        setActiveTransfer(null);
-        showNotice("Download interrompido: a conexão direta caiu.");
-      }
-      if (incomingTransportRef.current === "webrtc") {
-        setIncomingRequest(null);
+        setActiveTransfer({
+          transferId: incomingDataRef.current.transferId,
+          fileName: incomingDataRef.current.fileName,
+          direction: "download",
+          statusLabel: "Reconectando canal de arquivos...",
+          progressPercent: Math.round(
+            (incomingDataRef.current.bytesReceived /
+              Math.max(1, incomingDataRef.current.fileSize)) *
+              100
+          ),
+          bytesTransferred: incomingDataRef.current.bytesReceived,
+          totalBytes: incomingDataRef.current.fileSize,
+        });
+        resumeIncomingDownload("websocket");
       }
     };
     channel.addEventListener("message", onMessage);
     channel.addEventListener("close", onClose);
-    if (channel.readyState === "open" && pendingSendRef.current) {
-      console.info("[arquivos] canal direto pronto, tentando envio pendente");
-      if (!startPendingSend()) schedulePendingRetry();
+    if (channel.readyState === "open") {
+      resumeIncomingDownload("webrtc");
+      if (pendingSendRef.current) {
+        console.info("[arquivos] canal direto pronto, tentando envio pendente");
+        if (!startPendingSend()) schedulePendingRetry();
+      }
     }
     return () => {
       channel.removeEventListener("message", onMessage);
@@ -1009,18 +1277,27 @@ export function useFileTransfer(
     // pelo de envio (mesma página). Se a página recarregar daqui em
     // diante, o aviso é o de envio interrompido; sem reload, nenhum
     // marcador bloqueia ou gera aviso — o envio segue normal.
+    const transferId = generateUuid();
     savePendingUpload({
       remoteSessionId: remoteSessionId ?? "",
       fileName: file.name,
       stage: "sending",
       at: Date.now(),
+      transferId,
     });
     // O canal pode ter caído enquanto o seletor de arquivos estava
     // aberto (página suspensa no celular): o arquivo fica pendente
     // e é enviado sozinho quando a conexão voltar, sem prazo curto
     // de desistência e sem precisar selecionar de novo.
     console.info("[arquivos] arquivo selecionado, enfileirando envio:", file.name, file.size, "bytes");
-    setPendingSend({ file, queuedAt: Date.now(), remoteSessionId, computerId: computerId ?? null });
+    setPendingSend({
+      file,
+      queuedAt: Date.now(),
+      remoteSessionId,
+      computerId: computerId ?? null,
+      transferId,
+      stage: "queued",
+    });
     if (!startPendingSend()) {
       showWaitingBanner(file, "Reconectando canal de arquivos...");
       reconnectNowRef.current?.();
@@ -1028,110 +1305,142 @@ export function useFileTransfer(
     }
   }
 
-  async function streamOutgoingFile(transferId: string, file: File, transport: FileTransport) {
+  async function streamOutgoingFile(
+    out: NonNullable<typeof outgoingRef.current>,
+    resumeOffset: number
+  ) {
+    const { transferId, file, transport, generation } = out;
     const idBytes = uuidToBytes(transferId);
     const hasher = new Sha256();
     let lastProgressAt = 0;
     let chunkIndex = 0;
+    const isCurrent = () =>
+      outgoingRef.current?.transferId === transferId &&
+      outgoingRef.current.generation === generation &&
+      !outgoingRef.current.cancelled;
+    out.streaming = true;
+    out.bytesSent = resumeOffset;
+    updatePendingStage("streaming");
+    if (resumeOffset > 0) {
+      console.info(
+        "[arquivos] enviando a partir de",
+        resumeOffset,
+        "de",
+        file.size,
+        "bytes (retomada, mesmo transferId)"
+      );
+    }
     try {
+      for (let offset = 0; offset < file.size; offset += CHUNK_SIZE_BYTES) {
+        if (!isCurrent()) return;
+        const socket = socketRef.current;
+        const channel = dcOpen();
+        if (transport === "webrtc" ? !channel : !socket || socket.readyState !== WebSocket.OPEN) {
+          interruptOutgoing("canal caiu durante o envio");
+          return;
+        }
 
-    for (let offset = 0; offset < file.size; offset += CHUNK_SIZE_BYTES) {
-      const out = outgoingRef.current;
-      if (!out || out.cancelled || out.transferId !== transferId) {
-        return;
-      }
-      const socket = socketRef.current;
-      const channel = dcOpen();
-      if (transport === "webrtc" ? !channel : !socket || socket.readyState !== WebSocket.OPEN) {
-        interruptOutgoing("canal caiu durante o envio");
-        return;
-      }
+        // Backpressure: espera a fila do transporte drenar em vez de
+        // ritmo fixo; em rede rápida isso libera a vazão, no celular
+        // não acumula o arquivo inteiro na memória.
+        const buffered = () =>
+          transport === "webrtc"
+            ? (dcOpen()?.bufferedAmount ?? Number.MAX_SAFE_INTEGER)
+            : (socketRef.current?.bufferedAmount ?? Number.MAX_SAFE_INTEGER);
+        while (buffered() > MAX_BUFFERED_BYTES) {
+          await sleep(10);
+          if (!isCurrent()) return;
+        }
 
-      // Backpressure: espera a fila do transporte drenar em vez de
-      // ritmo fixo; em rede rápida isso libera a vazão, no celular
-      // não acumula o arquivo inteiro na memória.
-      const buffered = () =>
-        transport === "webrtc"
-          ? (dcOpen()?.bufferedAmount ?? Number.MAX_SAFE_INTEGER)
-          : (socketRef.current?.bufferedAmount ?? Number.MAX_SAFE_INTEGER);
-      while (buffered() > MAX_BUFFERED_BYTES) {
-        await sleep(10);
-        if (outgoingRef.current?.transferId !== transferId || outgoingRef.current.cancelled) return;
-      }
-
-      const slice = await file.slice(offset, offset + CHUNK_SIZE_BYTES).arrayBuffer();
-      const chunkBytes = new Uint8Array(slice);
-      hasher.update(chunkBytes);
-      if (transport === "webrtc") {
-        // Sub-frames de 64 KB com o mesmo header, fragmentados em
-        // ≤16 KB (teto do SCTP); hash sobre os dados.
-        for (let sub = 0; sub < chunkBytes.length; sub += DC_SUBCHUNK_BYTES) {
-          const part = chunkBytes.subarray(sub, sub + DC_SUBCHUNK_BYTES);
-          const frame = new Uint8Array(16 + part.length);
-          frame.set(idBytes, 0);
-          frame.set(part, 16);
-          const current = dcOpen();
-          if (!current) {
-            interruptOutgoing("canal direto caiu durante o envio");
-            return;
-          }
-          if (filesFragmentationRef.current) {
-            sendFragmented(current, frame, false);
+        const slice = await file.slice(offset, offset + CHUNK_SIZE_BYTES).arrayBuffer();
+        const chunkBytes = new Uint8Array(slice);
+        // Hash cobre o arquivo inteiro mesmo na retomada; só o
+        // que falta (a partir de resumeOffset) é enviado.
+        hasher.update(chunkBytes);
+        const chunkEnd = offset + chunkBytes.length;
+        if (chunkEnd > resumeOffset) {
+          const skip = Math.max(0, resumeOffset - offset);
+          const data = chunkBytes.subarray(skip);
+          const dataOffset = offset + skip;
+          const headerBytes = out.chunkOffset ? 24 : 16;
+          const makeFrame = (part: Uint8Array, partOffset: number) => {
+            const frame = new Uint8Array(headerBytes + part.length);
+            frame.set(idBytes, 0);
+            if (out.chunkOffset) {
+              new DataView(frame.buffer).setBigUint64(16, BigInt(partOffset), false);
+            }
+            frame.set(part, headerBytes);
+            return frame;
+          };
+          if (transport === "webrtc") {
+            // Sub-frames de 64 KB com o mesmo header, fragmentados em
+            // ≤16 KB (teto do SCTP); hash sobre os dados.
+            for (let sub = 0; sub < data.length; sub += DC_SUBCHUNK_BYTES) {
+              const part = data.subarray(sub, sub + DC_SUBCHUNK_BYTES);
+              const current = dcOpen();
+              if (!current) {
+                interruptOutgoing("canal direto caiu durante o envio");
+                return;
+              }
+              if (filesFragmentationRef.current) {
+                sendFragmented(current, makeFrame(part, dataOffset + sub), false);
+              } else {
+                // Sem fragmentação anunciada o envio nem deveria ter
+                // escolhido o canal direto; se chegou aqui, interrompe
+                // e o pendente reenvia pelo WebSocket.
+                interruptOutgoing("canal direto sem fragmentação anunciada");
+                return;
+              }
+            }
           } else {
-            // Sem fragmentação anunciada o envio nem deveria ter
-            // escolhido o canal direto; se chegou aqui, interrompe
-            // e o pendente reenvia pelo WebSocket.
-            interruptOutgoing("canal direto sem fragmentação anunciada");
-            return;
+            socketRef.current?.send(makeFrame(data, dataOffset).buffer);
           }
         }
-      } else {
-        const frame = new Uint8Array(16 + chunkBytes.length);
-        frame.set(idBytes, 0);
-        frame.set(chunkBytes, 16);
-        socketRef.current?.send(frame.buffer);
-      }
+        out.bytesSent = chunkEnd;
 
-      const sent = Math.min(file.size, offset + chunkBytes.length);
-      // Progresso no máximo ~5x/s e respiro periódico para a pintura
-      // da tela/GC: hash + envio não podem monopolizar o celular a
-      // ponto de o navegador descartar a página.
-      if (Date.now() - lastProgressAt >= 200 || sent === file.size) {
-        lastProgressAt = Date.now();
-        setActiveTransfer({
-          transferId,
-          fileName: file.name,
-          direction: "upload",
-          statusLabel: "Enviando...",
-          progressPercent: Math.round((sent / file.size) * 100),
-          bytesTransferred: sent,
-          totalBytes: file.size,
-        });
+        // Progresso no máximo ~5x/s e respiro periódico para a pintura
+        // da tela/GC: hash + envio não podem monopolizar o celular a
+        // ponto de o navegador descartar a página.
+        if (Date.now() - lastProgressAt >= 200 || chunkEnd === file.size) {
+          lastProgressAt = Date.now();
+          setActiveTransfer({
+            transferId,
+            fileName: file.name,
+            direction: "upload",
+            statusLabel: "Enviando...",
+            progressPercent: Math.round((chunkEnd / file.size) * 100),
+            bytesTransferred: chunkEnd,
+            totalBytes: file.size,
+          });
+        }
+        if (++chunkIndex % 4 === 0) await sleep(0);
       }
-      if (++chunkIndex % 4 === 0) await sleep(0);
-    }
     } catch {
-      if (outgoingRef.current?.transferId === transferId) {
+      if (isCurrent()) {
         // Falha lendo/enviando um chunk (ex.: socket morreu no meio):
         // mantém pendente para reenviar na reconexão.
         interruptOutgoing("falha durante o envio");
       }
       return;
+    } finally {
+      if (
+        outgoingRef.current?.transferId === transferId &&
+        outgoingRef.current.generation === generation
+      ) {
+        outgoingRef.current.streaming = false;
+      }
     }
 
     const transportAlive =
       transport === "webrtc"
         ? !!dcOpen()
         : socketRef.current?.readyState === WebSocket.OPEN;
-    if (
-      outgoingRef.current?.transferId === transferId &&
-      !outgoingRef.current.cancelled &&
-      !transportAlive
-    ) {
+    if (isCurrent() && !transportAlive) {
       interruptOutgoing("canal caiu antes da conclusão");
       return;
     }
-    if (outgoingRef.current?.transferId === transferId && !outgoingRef.current.cancelled && transportAlive) {
+    if (isCurrent() && transportAlive) {
+      updatePendingStage("completing");
       sendTextVia(
         transport,
         JSON.stringify({
@@ -1142,7 +1451,9 @@ export function useFileTransfer(
       );
       // Não marca como "enviado" ainda: o agent confirma com
       // FILE_TRANSFER_RECEIVED após gravar e verificar o SHA-256.
-      // Antes disso o arquivo podia sumir no agent e o cliente jurar que enviou.
+      // Se a confirmação se perder na reconexão, reapresenta o
+      // mesmo transferId: o agent devolve o desfecho registrado
+      // (ou o aceite com receivedBytes), sem baixar de novo.
       setActiveTransfer({
         transferId,
         fileName: file.name,
@@ -1155,11 +1466,12 @@ export function useFileTransfer(
       clearConfirmTimeout();
       confirmTimeoutRef.current = window.setTimeout(() => {
         confirmTimeoutRef.current = null;
-        if (outgoingRef.current?.transferId === transferId) {
-          outgoingRef.current = null;
-          finishPendingSend("confirmação por timeout");
-          setActiveTransfer(null);
-          showNotice(`Arquivo enviado: ${file.name}`);
+        if (outgoingRef.current?.transferId === transferId && pendingSendRef.current) {
+          console.info(
+            "[arquivos] confirmação não chegou; reapresentando o mesmo transferId"
+          );
+          interruptOutgoing("confirmação não chegou");
+          if (!startPendingSend()) schedulePendingRetry();
         }
       }, 30_000);
     }
@@ -1178,6 +1490,7 @@ export function useFileTransfer(
       chunks: [],
       bytesReceived: 0,
       hasher: new Sha256(),
+      chunkOffset: req.chunkOffset,
     };
     setActiveTransfer({
       transferId: req.transferId,
@@ -1193,6 +1506,8 @@ export function useFileTransfer(
       JSON.stringify({
         type: "FILE_TRANSFER_ACCEPT",
         transferId: req.transferId,
+        receivedBytes: 0,
+        chunkOffset: req.chunkOffset,
       })
     );
   }
@@ -1217,6 +1532,7 @@ export function useFileTransfer(
     const socket = socketRef.current;
     if (!current) return;
 
+    const pendingTransferId = pendingSendRef.current?.transferId;
     clearConfirmTimeout();
     finishPendingSend("cancelado pelo usuário");
     if (outgoingRef.current?.transferId === current.transferId) {
@@ -1229,10 +1545,14 @@ export function useFileTransfer(
     setActiveTransfer(null);
 
     // Cancela nos dois transportes: se o direto morreu, o
-    // WebSocket ainda avisa o agent para limpar a transferência.
+    // WebSocket ainda avisa o agent para limpar a transferência
+    // (inclusive o consentimento aberto, pelo transferId estável).
     const cancelPayload = JSON.stringify({
       type: "FILE_TRANSFER_CANCEL",
-      transferId: current.transferId,
+      transferId:
+        current.transferId === "aguardando-canal"
+          ? (pendingTransferId ?? current.transferId)
+          : current.transferId,
     });
     sendTextVia("webrtc", cancelPayload);
     if (socket?.readyState === WebSocket.OPEN) {

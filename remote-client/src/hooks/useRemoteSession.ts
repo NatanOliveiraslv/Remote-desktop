@@ -186,6 +186,7 @@ export function useRemoteSession(): RemoteSessionState {
   // Última mensagem recebida: com a tela transmitindo, silêncio longo
   // = socket meio-aberto (página suspensa no celular).
   const lastMessageAtRef = useRef(0);
+  const staleProbeRef = useRef<number | null>(null);
   const userDisconnectedRef = useRef(false);
   // WebRTC (#23): peer e canais da sessão atual.
   const peerRef = useRef<RTCPeerConnection | null>(null);
@@ -1101,10 +1102,30 @@ export function useRemoteSession(): RemoteSessionState {
         socket &&
         socket.readyState === WebSocket.OPEN &&
         sessionRef.current &&
-        Date.now() - lastMessageAtRef.current > 25_000
+        Date.now() - lastMessageAtRef.current > 25_000 &&
+        staleProbeRef.current === null
       ) {
-        console.info("[sessão] socket mudo após suspensão, forçando reconexão");
-        socket.close();
+        // Não derruba de cara: socket mudo após o seletor de
+        // arquivos pode estar vivo (só suspenso). Derrubar
+        // recarregava a conexão e duplicava pedido de arquivo.
+        // Prova com PING; só reconecta se continuar mudo.
+        const lastSeen = lastMessageAtRef.current;
+        console.info("[sessão] socket mudo após suspensão, provando com PING antes de reconectar");
+        try {
+          socket.send(JSON.stringify({ type: "PING" }));
+        } catch { /* o timeout abaixo decide */ }
+        staleProbeRef.current = window.setTimeout(() => {
+          staleProbeRef.current = null;
+          if (
+            socketRef.current === socket &&
+            socket.readyState === WebSocket.OPEN &&
+            sessionRef.current &&
+            lastMessageAtRef.current <= lastSeen
+          ) {
+            console.warn("[sessão] socket não respondeu ao PING, forçando reconexão");
+            socket.close();
+          }
+        }, 5_000);
       }
     };
     document.addEventListener("visibilitychange", onResume);
