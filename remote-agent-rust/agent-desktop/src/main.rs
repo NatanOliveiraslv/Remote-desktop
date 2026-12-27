@@ -1515,10 +1515,13 @@ fn capture_loop(
     // negociar/conectar (tiles JPEG até lá e em qualquer falha).
     // ORBITA_DXGI_ENCODE=1 sozinho: mesma cadeia em modo bench
     // (mede e descarta, tiles entregues).
+    // Bitrate por preset pensado pra texto de desktop em baseline
+    // (sem CABAC): 4 Mbps a 1080p30 borrava mesmo com o VBV certo.
+    // Alta 8 Mbps ≈ 1 MB/s, ainda abaixo dos 1,7–3 MB/s do JPEG.
     let video_bitrate = match quality {
-        QualityPreset::Low => 1_500_000,
-        QualityPreset::Medium => 2_500_000,
-        QualityPreset::High => 4_000_000,
+        QualityPreset::Low => 2_500_000,
+        QualityPreset::Medium => 5_000_000,
+        QualityPreset::High => 8_000_000,
     };
     let mut hw_encoder: Option<dxgi::H264EncoderChain> = None;
     let mut hw_reason: Option<String> = None;
@@ -1540,9 +1543,9 @@ fn capture_loop(
         }
         if encoder.is_available() {
             log_line(&format!(
-                "[dxgi] encoder H.264 ativo: {} ({width}x{height}, {} Mbps alvo, 30 fps, IMFTransform direto{})",
+                "[dxgi] encoder H.264 ativo: {} ({width}x{height}, {:.1} Mbps alvo, 30 fps, IMFTransform direto{})",
                 encoder.description().unwrap_or_else(|| "?".into()),
-                video_bitrate / 1_000_000,
+                video_bitrate as f64 / 1_000_000.0,
                 if dxgi_enabled { "" } else { ", modo bench" }
             ));
             hw_encoder = Some(encoder);
@@ -1562,6 +1565,10 @@ fn capture_loop(
     let mut st_last_hardware = true;
     let mut last_video_keyframe = std::time::Instant::now() - std::time::Duration::from_secs(60);
     let mut last_video_sent_at: Option<std::time::Instant> = None;
+    let mut last_dirty_at: Option<std::time::Instant> = None;
+    let mut video_refresh_needed = false;
+    let mut video_stats_since = std::time::Instant::now();
+    let mut prev_encoder_stats = dxgi::EncoderStats::default();
     let mut raw_frame: Vec<u8> = Vec::new();
     // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
     // xcap entrega RGBA. A extração RGB das tiles respeita isto.
@@ -1709,6 +1716,9 @@ fn capture_loop(
         let capture_ms = started.elapsed().as_secs_f64() * 1000.0;
         st_capture_ms += capture_ms;
 
+        if !dirty_coords.is_empty() {
+            last_dirty_at = Some(std::time::Instant::now());
+        }
         let header = |keyframe: bool, tile_count: usize| -> Vec<u8> {
             let mut payload = Vec::with_capacity(16);
             payload.extend_from_slice(&capture_ts_ms.to_be_bytes());
@@ -1722,60 +1732,84 @@ fn capture_loop(
 
         if dirty_coords.is_empty() {
             previous_hashes.clone_from(&hashes);
-            // Encoder com um frame de atraso: drena a saída pendente
-            // sem alimentar duplicado, senão a última mudança antes
-            // da tela parar só apareceria no próximo movimento.
-            let mut pending_sent = false;
-            if dxgi_enabled
-                && webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false)
-                && hw_encoder
-                    .as_ref()
-                    .map(|encoder| encoder.has_pending_output())
+            // Tela assentou após movimento: um keyframe de
+            // refinamento recompõe a nitidez que os P-frames do
+            // movimento degradaram (sem ele, a imagem borrada do
+            // vídeo ficava na tela até o keyframe de 15 s). Sem
+            // refinamento devido, só drena a saída pendente do
+            // pipeline, sem alimentar duplicado.
+            let video_open = dxgi_enabled
+                && hw_encoder.is_some()
+                && webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false);
+            let refine_due = video_open
+                && video_refresh_needed
+                && last_dirty_at
+                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(700))
                     .unwrap_or(false)
+                && last_video_keyframe.elapsed() >= std::time::Duration::from_secs(2);
+            let mut pending_sent = false;
+            if video_open
+                && (refine_due
+                    || hw_encoder
+                        .as_ref()
+                        .map(|encoder| encoder.has_pending_output())
+                        .unwrap_or(false))
             {
-                let result = hw_encoder.as_mut().unwrap().poll_output();
+                let result = if refine_due {
+                    hw_encoder
+                        .as_mut()
+                        .unwrap()
+                        .encode(&raw_frame, width, frame_bgra, true)
+                } else {
+                    hw_encoder.as_mut().unwrap().poll_output()
+                };
                 if let Some(encoder) = hw_encoder.as_mut() {
                     for line in encoder.take_diagnostics() {
                         log_line(&line);
                     }
                 }
                 match result {
-                    Ok(Some(encoded)) => {
-                        st_last_hardware = encoded.hardware;
-                        st_hw_ms += encoded.ms;
-                        st_hw_frames += 1;
-                        st_hw_bytes += encoded.data.len() as u64;
-                        st_encode_ms += encoded.ms;
-                        let payload_len = encoded.data.len() as u64;
-                        let duration = last_video_sent_at
-                            .map(|t| t.elapsed())
-                            .unwrap_or(std::time::Duration::from_millis(33))
-                            .clamp(
-                                std::time::Duration::from_millis(1),
-                                std::time::Duration::from_millis(1000),
-                            );
-                        if webrtc
-                            .as_ref()
-                            .map(|s| s.try_send_video(encoded.data, duration))
-                            .unwrap_or(false)
-                        {
-                            pending_sent = true;
-                            last_video_sent_at = Some(std::time::Instant::now());
-                            st_sent += 1;
-                            st_video_sent += 1;
-                            st_bytes += payload_len;
-                            if encoded.keyframe {
-                                last_video_keyframe = std::time::Instant::now();
-                                last_keyframe = std::time::Instant::now();
-                                force_keyframe.store(false, Relaxed);
-                                refresh_pending = false;
+                    Ok(outcome) => {
+                        if outcome.fed {
+                            video_refresh_needed = false;
+                        }
+                        if let Some(encoded) = outcome.frame {
+                            st_last_hardware = encoded.hardware;
+                            st_hw_ms += encoded.ms;
+                            st_hw_frames += 1;
+                            st_hw_bytes += encoded.data.len() as u64;
+                            st_encode_ms += encoded.ms;
+                            let payload_len = encoded.data.len() as u64;
+                            let duration = last_video_sent_at
+                                .map(|t| t.elapsed())
+                                .unwrap_or(std::time::Duration::from_millis(33))
+                                .clamp(
+                                    std::time::Duration::from_millis(1),
+                                    std::time::Duration::from_millis(1000),
+                                );
+                            if webrtc
+                                .as_ref()
+                                .map(|s| s.try_send_video(encoded.data, duration))
+                                .unwrap_or(false)
+                            {
+                                pending_sent = true;
+                                last_video_sent_at = Some(std::time::Instant::now());
+                                st_sent += 1;
+                                st_video_sent += 1;
+                                st_bytes += payload_len;
+                                if encoded.keyframe {
+                                    last_video_keyframe = std::time::Instant::now();
+                                    last_keyframe = std::time::Instant::now();
+                                    force_keyframe.store(false, Relaxed);
+                                    refresh_pending = false;
+                                    video_refresh_needed = false;
+                                }
+                            } else {
+                                st_dropped += 1;
+                                force_keyframe.store(true, Relaxed);
                             }
-                        } else {
-                            st_dropped += 1;
-                            force_keyframe.store(true, Relaxed);
                         }
                     }
-                    Ok(None) => {}
                     Err(e) => {
                         log_line(&format!(
                             "[dxgi] encoder H.264 falhou em todas as tentativas ao drenar saída ({e}); desligando o vídeo e voltando pros tiles"
@@ -1829,7 +1863,15 @@ fn capture_loop(
                     }
                 }
                 match result {
-                    Ok(Some(encoded)) => {
+                    Ok(outcome) if outcome.frame.is_some() => {
+                        let encoded = outcome.frame.unwrap();
+                        if outcome.fed {
+                            video_refresh_needed = true;
+                            // Frame aceito no pipeline confirma os
+                            // hashes já; a saída dele vem na volta
+                            // seguinte e não pode ser realimentada.
+                            previous_hashes.clone_from(&hashes);
+                        }
                         st_last_hardware = encoded.hardware;
                         st_hw_ms += encoded.ms;
                         st_hw_frames += 1;
@@ -1863,6 +1905,7 @@ fn capture_loop(
                                 last_keyframe = std::time::Instant::now();
                                 force_keyframe.store(false, Relaxed);
                                 refresh_pending = false;
+                                video_refresh_needed = false;
                             }
                         } else {
                             st_dropped += 1;
@@ -1872,12 +1915,21 @@ fn capture_loop(
                         }
                         handled_by_video = true;
                     }
-                    // Encoder aguardando crédito/saída: nada
-                    // entregue nesta volta. A cadeia só troca de
-                    // tentativa se ficar ~1 s sem saída; enquanto
-                    // isso, não mandar tiles por cima evita misturar
-                    // dois caminhos de tela.
-                    Ok(None) => {
+                    // Sem saída nesta volta: ou o frame entrou no
+                    // pipeline (fed — confirma hashes, saída vem na
+                    // próxima volta) ou foi descartado sem crédito
+                    // (não confirma; a próxima captura reapresenta a
+                    // tela mais nova). Nunca tiles por cima: misturar
+                    // dois caminhos de tela é pior que um frame a
+                    // menos. Travado ~1 s, a cadeia troca de tentativa.
+                    Ok(outcome) => {
+                        if outcome.fed {
+                            video_refresh_needed = true;
+                            previous_hashes.clone_from(&hashes);
+                            st_dirty += dirty_coords.len() as u64;
+                        } else if outcome.dropped_no_credit {
+                            st_dropped += 1;
+                        }
                         handled_by_video = true;
                     }
                     Err(e) => {
@@ -2039,6 +2091,54 @@ fn capture_loop(
             }
         }
 
+        // Telemetria do encoder por segundo: alimentados,
+        // entregues, descartados sem crédito, ms de conversão /
+        // espera / transform, bitrate real vs alvo e QP médio.
+        // É o log que separa as causas quando a imagem borra ou o
+        // FPS cai (antes tudo era um `hw-enc` agregado de 5 s).
+        if video_stats_since.elapsed() >= std::time::Duration::from_secs(1) {
+            let secs = video_stats_since.elapsed().as_secs_f64();
+            if let Some(encoder) = hw_encoder.as_ref() {
+                let stats = encoder.stats();
+                let fed = stats.fed - prev_encoder_stats.fed;
+                let delivered = stats.delivered - prev_encoder_stats.delivered;
+                let dropped = stats.dropped_no_credit - prev_encoder_stats.dropped_no_credit;
+                if fed > 0 || delivered > 0 || dropped > 0 {
+                    let conv_ms = stats.conversion_ms - prev_encoder_stats.conversion_ms;
+                    let wait_ms = stats.wait_ms - prev_encoder_stats.wait_ms;
+                    let process_ms = stats.process_ms - prev_encoder_stats.process_ms;
+                    let bytes = stats.bytes - prev_encoder_stats.bytes;
+                    let qp_frames = stats.qp_frames - prev_encoder_stats.qp_frames;
+                    let qp = if qp_frames > 0 {
+                        format!(
+                            "{:.1}",
+                            (stats.qp_sum - prev_encoder_stats.qp_sum) as f64 / qp_frames as f64
+                        )
+                    } else {
+                        "n/d".to_string()
+                    };
+                    log_line(&format!(
+                        "[video] alimentados {:.0}/s entregues {:.0}/s descartados-sem-crédito {} | conversão {:.1} ms/frame espera {:.1} ms transform {:.1} ms/frame | {:.2} Mbps (alvo {:.1}) | QP médio {}",
+                        fed as f64 / secs,
+                        delivered as f64 / secs,
+                        dropped,
+                        if fed > 0 { conv_ms / fed as f64 } else { 0.0 },
+                        wait_ms,
+                        if fed + delivered > 0 {
+                            process_ms / (fed + delivered) as f64
+                        } else {
+                            0.0
+                        },
+                        bytes as f64 * 8.0 / secs / 1_000_000.0,
+                        video_bitrate as f64 / 1_000_000.0,
+                        qp,
+                    ));
+                }
+                prev_encoder_stats = stats;
+            }
+            video_stats_since = std::time::Instant::now();
+        }
+
         if stats_since.elapsed() >= std::time::Duration::from_secs(5) {
             let secs = stats_since.elapsed().as_secs_f64();
             let per_capture = |total: f64| {
@@ -2141,13 +2241,14 @@ fn capture_loop(
                     log_line(&line);
                 }
                 match result {
-                    Ok(Some(encoded)) => {
-                        st_last_hardware = encoded.hardware;
-                        st_hw_ms += encoded.ms;
-                        st_hw_frames += 1;
-                        st_hw_bytes += encoded.data.len() as u64;
+                    Ok(outcome) => {
+                        if let Some(encoded) = outcome.frame {
+                            st_last_hardware = encoded.hardware;
+                            st_hw_ms += encoded.ms;
+                            st_hw_frames += 1;
+                            st_hw_bytes += encoded.data.len() as u64;
+                        }
                     }
-                    Ok(None) => {}
                     Err(e) => {
                         log_line(&format!(
                             "[dxgi] bench de encode falhou em todas as tentativas ({e}); desligando o bench"

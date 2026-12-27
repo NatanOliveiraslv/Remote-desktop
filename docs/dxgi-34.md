@@ -40,7 +40,7 @@ atual:
   versões de bench com sink quebraram no notebook, 0x80070002 e
   0x80070057; o código que mede agora é o que entrega), entrada
   NV12 convertida em CPU, saída Annex-B com SPS/PPS, CBR por
-  preset (Baixa 1,5 / Média 2,5 / Alta 4 Mbps), sem B-frames,
+  preset (Baixa 2,5 / Média 5 / Alta 8 Mbps), sem B-frames,
   keyframe sob demanda (PLI/FIR via interceptor RTCP, reconexão,
   descarte). MFT assíncrono é dirigido por créditos:
   `START_OF_STREAM`, `ProcessInput` só após `METransformNeedInput`
@@ -95,6 +95,39 @@ dos tipos, tipos negociados a partir dos disponíveis, amostras
 conforme `GetInput/OutputStreamInfo`, e cadeia hardware com
 manager → hardware sem manager → software → tiles, com etapa e
 HRESULT de cada tentativa no log. Aguardando reteste ao vivo.
+
+Reteste seguinte (2026-12-27): Quick Sync ativou e entregou
+(`caminho H.264 hw`), mas imagem borrada, qualidade horrível e FPS
+caindo — `hw-enc` 30–61 ms/frame e só 7–226 KB/s contra o alvo.
+Causas encontradas no código, todas corrigidas nesta etapa:
+
+1. **`AVEncCommonBufferSize` é em bits**, e o código passava bytes
+   de dois frames (~33 mil) = VBV de ~4 KB. Keyframe 1080p saía
+   com 14 KB. Agora VBV de 250 ms (`bitrate/4` bits), cenário
+   `DisplayRemoting`, teto de QP 36, `QualityVsSpeed` 70 e leitura
+   de volta de bitrate/VBV/QP no log.
+2. **Espera bloqueante por crédito/saída** (10+12 ms dentro da
+   volta) somada à conversão NV12 escalar em duas passadas.
+   Agora: crédito sondado antes de converter (sem crédito,
+   descarta contado e não converte), conversão em uma passada em
+   bandas paralelas, encode sem espera — saída é a do frame
+   anterior (pipeline de um frame). Frame aceito confirma os
+   hashes; descartado sem crédito não confirma e a próxima
+   captura reapresenta a tela mais nova.
+3. **Timestamps por índice** presumiam 30 fps contínuos mesmo
+   alimentando só com mudança; agora timestamp/duração pelo
+   relógio real. Tela assentada após movimento ganha keyframe de
+   refinamento (~700 ms) em vez de ficar borrada até os 15 s.
+4. Bitrate de preset pra texto em baseline: Baixa 2,5 / Média 5 /
+   Alta 8 Mbps (≈1 MB/s, abaixo dos 1,7–3 MB/s do JPEG).
+5. Log `[video]` por segundo: alimentados/entregues/descartados
+   sem crédito, ms de conversão/espera/transform, Mbps real vs
+   alvo e QP médio da amostra (`MFSampleExtension_VideoEncodeQP`).
+
+Client conferido: `<video>` em `object-fit: contain` na mesma
+geometria do canvas, sem downscale extra — o borrão era do encode.
+Aguardando reteste: esperado imagem nítida comparável ao preset,
+~30 fps em vídeo, Mbps perto do alvo e espera ~0 no `[video]`.
 
 ## O que falta pra virar padrão
 
