@@ -22,6 +22,8 @@ use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
 mod webrtc;
+#[cfg(windows)]
+mod dxgi;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -1433,6 +1435,45 @@ fn capture_loop(
         src_h
     };
     let mut gdi = GdiCapture::new(width, height);
+    // Spike DXGI (#34), atrás de flag enquanto mede: captura Desktop
+    // Duplication como caminho preferido, GDI de fallback na mesma
+    // volta em qualquer falha. A direção final é nativa e sempre
+    // ativa, sem toggle — a flag é só do spike.
+    let dxgi_enabled = std::env::var("ORBITA_DXGI").map(|v| v == "1").unwrap_or(false);
+    let mut dxgi_capture: Option<dxgi::DxgiCapture> = None;
+    let mut dxgi_retry_at = std::time::Instant::now();
+    let mut via = "GDI";
+    if dxgi_enabled {
+        for line in dxgi::probe() {
+            eprintln!("{line}");
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+                let _ = writeln!(file, "{line}");
+            }
+        }
+        match dxgi::DxgiCapture::new(width, height) {
+            Ok(capture) => {
+                eprintln!(
+                    "[dxgi] captura ativa: fonte {}x{} -> preset {}x{}",
+                    capture.source_size.0, capture.source_size.1, width, height
+                );
+                dxgi_capture = Some(capture);
+            }
+            Err(e) => eprintln!("[dxgi] captura indisponível ({e}); seguindo em GDI"),
+        }
+    }
+    // Bench de encode H.264 de hardware (ORBITA_DXGI_ENCODE=1): mede
+    // custo/bitrate sem entregar; os tiles JPEG seguem pro client.
+    let mut hw_bench: Option<dxgi::HwEncodeBench> = None;
+    if std::env::var("ORBITA_DXGI_ENCODE").map(|v| v == "1").unwrap_or(false) {
+        match dxgi::HwEncodeBench::new(width, height, 4_000_000) {
+            Ok(bench) => {
+                eprintln!("[dxgi] bench de encode H.264 ativo ({width}x{height}, 4 Mbps alvo)");
+                hw_bench = Some(bench);
+            }
+            Err(e) => eprintln!("[dxgi] bench de encode indisponível: {e}"),
+        }
+    }
+    let (mut st_hw_ms, mut st_hw_frames, mut st_hw_bytes) = (0f64, 0u64, 0u64);
     let mut raw_frame: Vec<u8> = Vec::new();
     // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
     // xcap entrega RGBA. A extração RGB das tiles respeita isto.
@@ -1454,12 +1495,49 @@ fn capture_loop(
             .unwrap_or(0);
         let raw_started = std::time::Instant::now();
         let mut resize_ms = 0f64;
-        let captured = match gdi.as_mut() {
-            Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
-            None => false,
-        };
+        // DXGI primeiro (spike): frame novo ou "sem mudança" (reusa o
+        // anterior, tela parada custa ~0). Falha (access lost em
+        // UAC/lock/resolução) cai pro GDI nesta volta e tenta
+        // recriar a duplicação a cada 5 s, sem derrubar a sessão.
+        if dxgi_enabled && dxgi_capture.is_none() && std::time::Instant::now() >= dxgi_retry_at {
+            if let Ok(capture) = dxgi::DxgiCapture::new(width, height) {
+                eprintln!("[dxgi] captura de volta");
+                dxgi_capture = Some(capture);
+            }
+            dxgi_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        }
+        let mut captured = false;
+        if let Some(capture) = dxgi_capture.as_mut() {
+            match capture.capture(&mut raw_frame) {
+                dxgi::DxgiOutcome::Frame => {
+                    captured = true;
+                    via = "DXGI";
+                }
+                dxgi::DxgiOutcome::NoChange if !raw_frame.is_empty() => {
+                    captured = true;
+                    via = "DXGI";
+                }
+                dxgi::DxgiOutcome::NoChange => {}
+                dxgi::DxgiOutcome::Failed(reason) => {
+                    eprintln!("[dxgi] captura falhou ({reason}); voltando ao GDI");
+                    dxgi_capture = None;
+                    dxgi_retry_at =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                }
+            }
+        }
+        if !captured {
+            captured = match gdi.as_mut() {
+                Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
+                None => false,
+            };
+            if captured {
+                via = "GDI";
+            }
+        }
         frame_bgra = captured;
         if !captured {
+            via = "xcap";
             // Fallback xcap (GDI indisponível/falhou): captura nativa
             // + downscale manual rápido, nunca o resize da `image`.
             gdi = None;
@@ -1717,14 +1795,23 @@ fn capture_loop(
                     0
                 }
             };
+            let hw_part = if st_hw_frames > 0 {
+                format!(
+                    " | hw-enc {:.0} ms/frame | hw {:.0} KB/s",
+                    st_hw_ms / st_hw_frames as f64,
+                    st_hw_bytes as f64 / secs / 1024.0
+                )
+            } else {
+                String::new()
+            };
             let line = format!(
-                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}",
+                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{hw_part}",
                 st_captures as f64 / secs,
                 per_capture(st_capture_ms),
                 per_capture(st_raw_ms),
                 per_capture(st_resize_ms),
                 per_capture(st_diff_ms),
-                if gdi.is_some() { "GDI" } else { "xcap" },
+                via,
                 st_sent as f64 / secs,
                 st_heartbeats as f64 / secs,
                 if st_sent > 0 { (st_encode_ms / st_sent as f64).round() as i64 } else { 0 },
@@ -1749,6 +1836,28 @@ fn capture_loop(
             st_encode_ms = 0.0;
             st_dirty = 0;
             st_bytes = 0;
+            st_hw_ms = 0.0;
+            st_hw_frames = 0;
+            st_hw_bytes = 0;
+        }
+
+        // Bench de encode de hardware: só em frame com mudança, sem
+        // entregar a saída. Erro desliga o bench (log uma vez), a
+        // sessão segue nos tiles JPEG.
+        if !dirty_coords.is_empty() {
+            if let Some(bench) = hw_bench.as_mut() {
+                match bench.encode(&raw_frame, width, frame_bgra) {
+                    Ok((ms, bytes)) => {
+                        st_hw_ms += ms;
+                        st_hw_frames += 1;
+                        st_hw_bytes += bytes;
+                    }
+                    Err(e) => {
+                        eprintln!("[dxgi] bench de encode falhou ({e}); desligando o bench");
+                        hw_bench = None;
+                    }
+                }
+            }
         }
 
         // Pacing simples e comprovado: completa o período de 50 ms
