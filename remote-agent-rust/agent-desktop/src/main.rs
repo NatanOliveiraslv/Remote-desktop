@@ -1399,6 +1399,10 @@ fn capture_loop(
     use std::io::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
 
+    // A thread da sessão cria captura DXGI e o MFT H.264. Inicializar
+    // COM aqui (MTA) faz parte do contrato do encoder assíncrono; o
+    // guard vive até depois de todos os objetos COM da sessão.
+    let com_guard = dxgi::ComGuard::new();
     let monitors = match xcap::Monitor::all() {
         Ok(m) => m,
         Err(_) => return,
@@ -1459,6 +1463,9 @@ fn capture_loop(
             Err(_) => (false, "ausente".into()),
         }
     };
+    if let Some(diagnostic) = &com_guard.diagnostic {
+        log_line(diagnostic);
+    }
     let (dxgi_enabled, dxgi_flag) = flag("ORBITA_DXGI");
     let (encode_enabled, encode_flag) = flag("ORBITA_DXGI_ENCODE");
     log_line(&format!(
@@ -1501,46 +1508,60 @@ fn capture_loop(
             }
         }
     }
-    // Encoder H.264 de hardware direto via IMFTransform (#34).
+    // Encoder H.264 direto via IMFTransform (#34), em cadeia:
+    // hardware com IMFDXGIDeviceManager sobre o device da
+    // duplicação -> hardware sem manager -> software -> tiles.
     // ORBITA_DXGI=1: entrega pela track de vídeo WebRTC quando ela
     // negociar/conectar (tiles JPEG até lá e em qualquer falha).
-    // ORBITA_DXGI_ENCODE=1 sozinho: mesmo encoder em modo bench
-    // (mede e descarta, tiles entregues) — o código que mede é o
-    // que entrega, sem sink writer no caminho.
+    // ORBITA_DXGI_ENCODE=1 sozinho: mesma cadeia em modo bench
+    // (mede e descarta, tiles entregues).
     let video_bitrate = match quality {
         QualityPreset::Low => 1_500_000,
         QualityPreset::Medium => 2_500_000,
         QualityPreset::High => 4_000_000,
     };
-    let mut hw_encoder: Option<dxgi::HwH264Encoder> = None;
+    let mut hw_encoder: Option<dxgi::H264EncoderChain> = None;
     let mut hw_reason: Option<String> = None;
     if dxgi_enabled || encode_enabled {
-        match dxgi::HwH264Encoder::new(width, height, video_bitrate, 30) {
-            Ok(encoder) => {
-                log_line(&format!(
-                    "[dxgi] encoder H.264 de hardware ativo: {} ({width}x{height}, {} Mbps alvo, 30 fps, IMFTransform direto{})",
-                    encoder.name(),
-                    video_bitrate / 1_000_000,
-                    if dxgi_enabled { "" } else { ", modo bench" }
-                ));
-                hw_encoder = Some(encoder);
-            }
-            Err(e) => {
-                log_line(&format!(
-                    "[dxgi] encoder H.264 de hardware indisponível: {e}; seguindo nos tiles JPEG"
-                ));
-                hw_reason = Some(format!("indisponível: {e}"));
-                if let Some(session) = &webrtc {
-                    session.disable_video(&e);
-                }
+        let (device, device_source) = match dxgi_capture.as_ref() {
+            Some(capture) => (
+                Some(capture.device()),
+                "device da duplicação DXGI".to_string(),
+            ),
+            None => (
+                None,
+                "sem captura DXGI ativa; device próprio do adaptador anexado".to_string(),
+            ),
+        };
+        let mut encoder =
+            dxgi::H264EncoderChain::new(width, height, video_bitrate, 30, device, device_source);
+        for line in encoder.take_diagnostics() {
+            log_line(&line);
+        }
+        if encoder.is_available() {
+            log_line(&format!(
+                "[dxgi] encoder H.264 ativo: {} ({width}x{height}, {} Mbps alvo, 30 fps, IMFTransform direto{})",
+                encoder.description().unwrap_or_else(|| "?".into()),
+                video_bitrate / 1_000_000,
+                if dxgi_enabled { "" } else { ", modo bench" }
+            ));
+            hw_encoder = Some(encoder);
+        } else {
+            let reason = encoder.failure_summary();
+            log_line(&format!(
+                "[dxgi] encoder H.264 indisponível em todas as tentativas: {reason}; seguindo nos tiles JPEG"
+            ));
+            hw_reason = Some(format!("indisponível: {reason}"));
+            if let Some(session) = &webrtc {
+                session.disable_video(&reason);
             }
         }
     }
     let (mut st_hw_ms, mut st_hw_frames, mut st_hw_bytes) = (0f64, 0u64, 0u64);
     let mut st_video_sent: u64 = 0;
+    let mut st_last_hardware = true;
     let mut last_video_keyframe = std::time::Instant::now() - std::time::Duration::from_secs(60);
     let mut last_video_sent_at: Option<std::time::Instant> = None;
-    let mut video_none_streak: u32 = 0;
     let mut raw_frame: Vec<u8> = Vec::new();
     // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
     // xcap entrega RGBA. A extração RGB das tiles respeita isto.
@@ -1700,14 +1721,82 @@ fn capture_loop(
         };
 
         if dirty_coords.is_empty() {
-            // Tela estática: frame vazio de 16 bytes pro FPS e a
-            // latência do client refletirem a taxa real de captura,
-            // sem enviar pixel nenhum.
             previous_hashes.clone_from(&hashes);
-            match route_frame(&commands, &webrtc, header(false, 0)) {
-                Ok(()) => st_heartbeats += 1,
-                Err(true) => break,
-                Err(false) => {}
+            // Encoder com um frame de atraso: drena a saída pendente
+            // sem alimentar duplicado, senão a última mudança antes
+            // da tela parar só apareceria no próximo movimento.
+            let mut pending_sent = false;
+            if dxgi_enabled
+                && webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false)
+                && hw_encoder
+                    .as_ref()
+                    .map(|encoder| encoder.has_pending_output())
+                    .unwrap_or(false)
+            {
+                let result = hw_encoder.as_mut().unwrap().poll_output();
+                if let Some(encoder) = hw_encoder.as_mut() {
+                    for line in encoder.take_diagnostics() {
+                        log_line(&line);
+                    }
+                }
+                match result {
+                    Ok(Some(encoded)) => {
+                        st_last_hardware = encoded.hardware;
+                        st_hw_ms += encoded.ms;
+                        st_hw_frames += 1;
+                        st_hw_bytes += encoded.data.len() as u64;
+                        st_encode_ms += encoded.ms;
+                        let payload_len = encoded.data.len() as u64;
+                        let duration = last_video_sent_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or(std::time::Duration::from_millis(33))
+                            .clamp(
+                                std::time::Duration::from_millis(1),
+                                std::time::Duration::from_millis(1000),
+                            );
+                        if webrtc
+                            .as_ref()
+                            .map(|s| s.try_send_video(encoded.data, duration))
+                            .unwrap_or(false)
+                        {
+                            pending_sent = true;
+                            last_video_sent_at = Some(std::time::Instant::now());
+                            st_sent += 1;
+                            st_video_sent += 1;
+                            st_bytes += payload_len;
+                            if encoded.keyframe {
+                                last_video_keyframe = std::time::Instant::now();
+                                last_keyframe = std::time::Instant::now();
+                                force_keyframe.store(false, Relaxed);
+                                refresh_pending = false;
+                            }
+                        } else {
+                            st_dropped += 1;
+                            force_keyframe.store(true, Relaxed);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        log_line(&format!(
+                            "[dxgi] encoder H.264 falhou em todas as tentativas ao drenar saída ({e}); desligando o vídeo e voltando pros tiles"
+                        ));
+                        hw_reason = Some(format!("falhou: {e}"));
+                        hw_encoder = None;
+                        if let Some(session) = &webrtc {
+                            session.disable_video(&e);
+                        }
+                    }
+                }
+            }
+            if !pending_sent {
+                // Tela estática: frame vazio de 16 bytes pro FPS e a
+                // latência do client refletirem a taxa real de captura,
+                // sem enviar pixel nenhum.
+                match route_frame(&commands, &webrtc, header(false, 0)) {
+                    Ok(()) => st_heartbeats += 1,
+                    Err(true) => break,
+                    Err(false) => {}
+                }
             }
         } else if !webrtc.as_ref().map(|s| s.tiles_open()).unwrap_or(false)
             && commands.max_capacity() - commands.capacity() >= 4
@@ -1734,9 +1823,14 @@ fn capture_loop(
                     .as_mut()
                     .unwrap()
                     .encode(&raw_frame, width, frame_bgra, force);
+                if let Some(encoder) = hw_encoder.as_mut() {
+                    for line in encoder.take_diagnostics() {
+                        log_line(&line);
+                    }
+                }
                 match result {
                     Ok(Some(encoded)) => {
-                        video_none_streak = 0;
+                        st_last_hardware = encoded.hardware;
                         st_hw_ms += encoded.ms;
                         st_hw_frames += 1;
                         st_hw_bytes += encoded.data.len() as u64;
@@ -1778,28 +1872,17 @@ fn capture_loop(
                         }
                         handled_by_video = true;
                     }
-                    // Encoder segurando um frame (buffering inicial):
-                    // nada entregue nesta volta, próximo destrava.
-                    // Segurando demais (~1 s) é encoder travado:
-                    // desliga o vídeo e os tiles voltam.
+                    // Encoder aguardando crédito/saída: nada
+                    // entregue nesta volta. A cadeia só troca de
+                    // tentativa se ficar ~1 s sem saída; enquanto
+                    // isso, não mandar tiles por cima evita misturar
+                    // dois caminhos de tela.
                     Ok(None) => {
-                        video_none_streak += 1;
-                        if video_none_streak >= 30 {
-                            log_line(
-                                "[dxgi] encoder H.264 sem entregar frame há ~1 s; desligando o vídeo e voltando pros tiles",
-                            );
-                            hw_reason = Some("sem entregar frame".into());
-                            hw_encoder = None;
-                            if let Some(session) = &webrtc {
-                                session.disable_video("encoder sem entregar frame");
-                            }
-                        } else {
-                            handled_by_video = true;
-                        }
+                        handled_by_video = true;
                     }
                     Err(e) => {
                         log_line(&format!(
-                            "[dxgi] encoder H.264 falhou ({e}); desligando o vídeo e voltando pros tiles"
+                            "[dxgi] encoder H.264 falhou em todas as tentativas ({e}); desligando o vídeo e voltando pros tiles"
                         ));
                         hw_reason = Some(format!("falhou: {e}"));
                         hw_encoder = None;
@@ -1965,17 +2048,24 @@ fn capture_loop(
                     0
                 }
             };
-            // Caminho vigente da tela nesta janela: H.264 de
-            // hardware pela track, ou tiles JPEG.
+            // Caminho vigente da tela nesta janela: H.264 pela
+            // track (hardware ou software, conforme a tentativa que
+            // entregou), ou tiles JPEG.
             let caminho = if st_video_sent > 0 {
-                "H.264 hw"
+                if st_last_hardware {
+                    "H.264 hw"
+                } else {
+                    "H.264 sw"
+                }
             } else {
                 "tiles"
             };
             let hw_part = if st_hw_frames > 0 {
                 format!(
-                    " | hw-enc {:.0} ms/frame | hw {:.0} KB/s",
+                    " | {}-enc {:.0} ms/frame | {} {:.0} KB/s",
+                    if st_last_hardware { "hw" } else { "sw" },
                     st_hw_ms / st_hw_frames as f64,
+                    if st_last_hardware { "hw" } else { "sw" },
                     st_hw_bytes as f64 / secs / 1024.0
                 )
             } else if dxgi_enabled || encode_enabled {
@@ -2046,8 +2136,13 @@ fn capture_loop(
         // conectar — sem custo extra escondido).
         if encode_enabled && !dxgi_enabled && !dirty_coords.is_empty() {
             if let Some(encoder) = hw_encoder.as_mut() {
-                match encoder.encode(&raw_frame, width, frame_bgra, false) {
+                let result = encoder.encode(&raw_frame, width, frame_bgra, false);
+                for line in encoder.take_diagnostics() {
+                    log_line(&line);
+                }
+                match result {
                     Ok(Some(encoded)) => {
+                        st_last_hardware = encoded.hardware;
                         st_hw_ms += encoded.ms;
                         st_hw_frames += 1;
                         st_hw_bytes += encoded.data.len() as u64;
@@ -2055,7 +2150,7 @@ fn capture_loop(
                     Ok(None) => {}
                     Err(e) => {
                         log_line(&format!(
-                            "[dxgi] bench de encode falhou ({e}); desligando o bench"
+                            "[dxgi] bench de encode falhou em todas as tentativas ({e}); desligando o bench"
                         ));
                         hw_reason = Some(format!("falhou: {e}"));
                         hw_encoder = None;
@@ -2521,7 +2616,12 @@ fn handle_file_event(app: &AppHandle, event: FileEvent, transport: FileTransport
                     send_finished_outcome(app, &record, transport);
                 }
                 RequestAction::RejectBusy => {
-                    reject_file(app, &transfer_id, "Outra transferência em andamento", transport);
+                    reject_file(
+                        app,
+                        &transfer_id,
+                        "Outra transferência em andamento",
+                        transport,
+                    );
                 }
                 RequestAction::RejectInvalid => {
                     reject_file(app, &transfer_id, "Invalid file metadata", transport);
@@ -2720,7 +2820,10 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
     enum ChunkOutcome {
         Progress(String, u64, u64),
         Duplicate,
-        Gap { received: u64, transport: FileTransport },
+        Gap {
+            received: u64,
+            transport: FileTransport,
+        },
         Failed(String, u64, FileTransport, String),
         Ignored,
     }
@@ -2753,7 +2856,10 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
                     .unwrap_or(true);
                 if due {
                     incoming.last_gap_resume_at = Some(std::time::Instant::now());
-                    ChunkOutcome::Gap { received, transport }
+                    ChunkOutcome::Gap {
+                        received,
+                        transport,
+                    }
                 } else {
                     ChunkOutcome::Ignored
                 }
@@ -2798,7 +2904,10 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
         ChunkOutcome::Duplicate => {
             // Chunk repetido da retomada: já está no arquivo.
         }
-        ChunkOutcome::Gap { received, transport } => {
+        ChunkOutcome::Gap {
+            received,
+            transport,
+        } => {
             eprintln!(
                 "[agent] lacuna no download {transfer_id}: pedindo retomada de {received} bytes"
             );
@@ -3156,11 +3265,7 @@ fn schedule_retained_transfer_expiry(
                 }
             };
             let outgoing = match guard.outgoing_file.take() {
-                Some(o)
-                    if o.transfer_id == transfer_id && !o.streaming =>
-                {
-                    Some(o)
-                }
+                Some(o) if o.transfer_id == transfer_id && !o.streaming => Some(o),
                 other => {
                     guard.outgoing_file = other;
                     None
@@ -3438,9 +3543,7 @@ async fn file_consent_response(
                             &pending.transfer_id,
                             &pending.file_name,
                             pending.file_size,
-                            FinishedOutcome::Rejected(
-                                "Failed to create local file".to_string(),
-                            ),
+                            FinishedOutcome::Rejected("Failed to create local file".to_string()),
                         );
                         ConsentOutcome::CreateFailed(pending, error.to_string())
                     }

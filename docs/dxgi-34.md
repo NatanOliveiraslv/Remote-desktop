@@ -14,11 +14,13 @@ Desenho alvo, com fallback em cadeia sondado na inicialização:
    Access lost (UAC, lock, troca de resolução) volta ao GDI na mesma
    volta e tenta recriar a duplicação periodicamente, sem derrubar a
    sessão.
-2. **Encode**: H.264 de hardware via Media Foundation (HEVC só como
-   bônus sondado) → tiles JPEG SIMD atuais. A sondagem mede se o
-   encoder bate o deadline de frame e fixa a escolha por sessão —
-   decisão tomada uma vez, sem oscilar durante a sessão (lição da
-   resolução adaptativa revertida em 2026-12-22).
+2. **Encode**: H.264 via Media Foundation em cadeia — hardware com
+   `IMFDXGIDeviceManager` sobre o device da duplicação → hardware
+   sem manager (NV12 em memória do sistema) → H.264 software →
+   tiles JPEG SIMD atuais. HEVC só como bônus sondado. A tentativa
+   que entrega fixa a escolha por sessão; só avança em falha, sem
+   oscilar durante a sessão (lição da resolução adaptativa revertida
+   em 2026-12-22).
 3. **Entrega**: track de vídeo WebRTC quando o H.264 virar o
    caminho; data channels seguem pra input/arquivos e o fallback
    WebSocket permanece.
@@ -33,27 +35,30 @@ atual:
   captura DXGI preferida com fallback GDI. Tela parada: o
   `AcquireNextFrame` com timeout devolve "sem mudança" e o frame
   anterior é reaproveitado (custo ~0, heartbeat segue).
-- `ORBITA_DXGI=1` também tenta a **track de vídeo H.264**: encoder
-  de hardware direto via IMFTransform (sem sink writer — as duas
+- `ORBITA_DXGI=1` também tenta a **track de vídeo H.264**: cadeia
+  de encoders direta via IMFTransform (sem sink writer — as duas
   versões de bench com sink quebraram no notebook, 0x80070002 e
   0x80070057; o código que mede agora é o que entrega), entrada
   NV12 convertida em CPU, saída Annex-B com SPS/PPS, CBR por
   preset (Baixa 1,5 / Média 2,5 / Alta 4 Mbps), sem B-frames,
   keyframe sob demanda (PLI/FIR via interceptor RTCP, reconexão,
-  descarte). O client oferece transceiver recvonly com preferência
-  H.264 e mostra `<video>` sob o canvas (canvas transparente por
-  cima segue como superfície de input/zoom). Encoder ou track
-  falhando em qualquer ponto: tiles JPEG seguem, sem derrubar a
+  descarte). MFT assíncrono é dirigido por créditos:
+  `START_OF_STREAM`, `ProcessInput` só após `METransformNeedInput`
+  e `ProcessOutput` só após `METransformHaveOutput`. O client
+  oferece transceiver recvonly com preferência H.264 e mostra
+  `<video>` sob o canvas (canvas transparente por cima segue como
+  superfície de input/zoom). Encoder ou track falhando em qualquer
+  ponto: próxima tentativa da cadeia ou tiles JPEG, sem derrubar a
   sessão nem pedir PIN; client antigo sem m-line de vídeo nem
   recebe a track.
-- `ORBITA_DXGI_ENCODE=1` sozinho — o mesmo encoder em modo bench
+- `ORBITA_DXGI_ENCODE=1` sozinho — a mesma cadeia em modo bench
   (mede ms/frame e KB/s no `[fps]`, descarta a saída, tiles
   entregues).
 
 Métricas comparáveis nos mesmos cenários de sempre (tela parada,
 uso normal, vídeo): linha `[fps]` com `via DXGI|GDI|xcap`, caminho
-vigente (`H.264 hw` ou `tiles`), alvo de ritmo, ms por etapa,
-`hw-enc ms/frame` e `hw KB/s`; no client, indicador
+vigente (`H.264 hw`, `H.264 sw` ou `tiles`), alvo de ritmo, ms por
+etapa, `hw-enc`/`sw-enc ms/frame` e KB/s; no client, indicador
 `WebRTC · H.264` e FPS dos frames apresentados pelo decoder.
 
 ## Medido no notebook (2026-12-27)
@@ -74,8 +79,22 @@ Reteste com alvo 30/s (2026-12-27): captura chegou a 30/s parado
 (bruta 0–4 ms), mas em vídeo caiu pra 14–27/s — encode JPEG
 18–42 ms com ~18 tiles/frame e 1,7–3 MB/s, captura bruta subindo
 pra 11–25 ms sob carga (agent+servidor+client no mesmo notebook).
-O teto é o JPEG: implementada a track H.264 descrita acima,
-aguardando validação ao vivo.
+O teto é o JPEG: implementada a track H.264 descrita acima.
+
+Primeira validação da track (2026-12-27): o Quick Sync ativou, mas
+a primeira saída falhou com `ProcessOutput: 0x8000FFFF`
+(`E_UNEXPECTED`) e o fallback segurou nos tiles (~20 fps no
+YouTube). Causa encontrada no código: faltava
+`MFT_MESSAGE_NOTIFY_START_OF_STREAM` e `ProcessOutput` era chamado
+sem esperar `METransformHaveOutput` — exatamente a chamada que o
+modelo assíncrono define como `E_UNEXPECTED`. Correção: máquina de
+créditos NeedInput/HaveOutput, COM MTA na thread da sessão, device
+da duplicação com `VIDEO_SUPPORT` + multithread protection,
+`IMFDXGIDeviceManager` quando `MF_SA_D3D11_AWARE=1`, CodecAPI antes
+dos tipos, tipos negociados a partir dos disponíveis, amostras
+conforme `GetInput/OutputStreamInfo`, e cadeia hardware com
+manager → hardware sem manager → software → tiles, com etapa e
+HRESULT de cada tentativa no log. Aguardando reteste ao vivo.
 
 ## O que falta pra virar padrão
 
