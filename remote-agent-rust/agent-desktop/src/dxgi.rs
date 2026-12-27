@@ -570,7 +570,9 @@ pub struct EncoderStats {
 /// crédito é descartado de forma consciente e NÃO confirma — a
 /// próxima captura reapresenta a tela mais nova.
 pub struct EncodeOutcome {
-    pub frame: Option<EncodedFrame>,
+    /// Saídas coletadas nesta chamada, uma por frame codificado
+    /// (pode ser mais de uma quando o pipeline drena).
+    pub frames: Vec<EncodedFrame>,
     pub fed: bool,
     pub dropped_no_credit: bool,
 }
@@ -866,30 +868,50 @@ impl H264EncoderChain {
                     continue;
                 }
                 return Ok(EncodeOutcome {
-                    frame: None,
+                    frames: Vec::new(),
                     fed: false,
                     dropped_no_credit: true,
                 });
             }
-            let result = if can_feed {
-                if !converted {
-                    let conversion_started = std::time::Instant::now();
-                    bgra_to_nv12(
-                        frame,
-                        frame_width,
-                        self.width,
-                        self.height,
-                        bgra,
-                        &mut self.nv12,
-                        self.conversion_threads,
-                    );
-                    encoder.note_conversion(conversion_started.elapsed());
-                    converted = true;
+            // Coletar saída libera o crédito de entrada do próximo
+            // frame: quem só coleta e volta perde este frame sem
+            // nem contar descarte — era o teto de ~15 fps medido no
+            // notebook (captura 23–30/s, alimentados 11–15/s,
+            // descartados-sem-crédito ~0). A ordem certa numa volta
+            // só: drena saída, relê os créditos, alimenta ESTE frame
+            // se o crédito chegou, drena de novo.
+            let (enc_w, enc_h, conv_threads) = (self.width, self.height, self.conversion_threads);
+            let nv12 = &mut self.nv12;
+            let result: Result<EncodeOutcome, String> = (|| {
+                let mut frames = Vec::new();
+                let mut fed = false;
+                let mut can_feed = can_feed;
+                if !can_feed {
+                    let outcome = encoder.poll_output()?;
+                    frames.extend(outcome.frames);
+                    can_feed = encoder.ready()?.0;
                 }
-                encoder.encode_nv12(&self.nv12, force)
-            } else {
-                encoder.poll_output()
-            };
+                if can_feed {
+                    if !converted {
+                        let conversion_started = std::time::Instant::now();
+                        bgra_to_nv12(frame, frame_width, enc_w, enc_h, bgra, nv12, conv_threads);
+                        encoder.note_conversion(conversion_started.elapsed());
+                        converted = true;
+                    }
+                    let outcome = encoder.encode_nv12(nv12, force)?;
+                    fed = outcome.fed;
+                    frames.extend(outcome.frames);
+                }
+                if !fed {
+                    encoder.note_dropped_no_credit();
+                    encoder.check_no_progress()?;
+                }
+                Ok(EncodeOutcome {
+                    frames,
+                    fed,
+                    dropped_no_credit: !fed,
+                })
+            })();
             self.diagnostics.extend(encoder.take_diagnostics());
             match result {
                 Ok(outcome) => {
@@ -897,7 +919,7 @@ impl H264EncoderChain {
                     if outcome.fed {
                         self.force_next_keyframe = false;
                     }
-                    if let Some(encoded) = outcome.frame.as_mut() {
+                    for encoded in outcome.frames.iter_mut() {
                         encoded.ms = started.elapsed().as_secs_f64() * 1000.0;
                     }
                     self.current = Some(encoder);
@@ -946,7 +968,7 @@ impl H264EncoderChain {
         self.diagnostics.extend(encoder.take_diagnostics());
         match result {
             Ok(outcome) => {
-                if outcome.frame.is_some() {
+                if !outcome.frames.is_empty() {
                     self.force_next_keyframe = false;
                 }
                 self.current = Some(encoder);
@@ -965,7 +987,7 @@ impl H264EncoderChain {
                             .into(),
                     );
                     Ok(EncodeOutcome {
-                        frame: None,
+                        frames: Vec::new(),
                         fed: false,
                         dropped_no_credit: false,
                     })
@@ -1870,16 +1892,15 @@ impl MftH264Encoder {
         if force_keyframe || self.submitted_frames == 0 {
             self.request_keyframe();
         }
-        let (data, keyframe, fed) = if self.events.is_some() {
+        let (outputs, fed) = if self.events.is_some() {
             self.encode_async(nv12)?
         } else {
-            let (data, keyframe) = self.encode_sync(nv12)?;
-            (data, keyframe, true)
+            (self.encode_sync(nv12)?, true)
         };
         self.process_ms += started.elapsed().as_secs_f64() * 1000.0;
-        let frame = self.finalize_output(data, keyframe, started)?;
+        let frames = self.finalize_output(outputs, started)?;
         Ok(EncodeOutcome {
-            frame,
+            frames,
             fed,
             dropped_no_credit: !fed,
         })
@@ -1888,20 +1909,19 @@ impl MftH264Encoder {
     fn poll_output(&mut self) -> Result<EncodeOutcome, String> {
         let started = std::time::Instant::now();
         self.touch_encode_clock();
-        let mut data = Vec::new();
-        let mut keyframe = false;
+        let mut outputs = Vec::new();
         if self.events.is_some() {
             self.poll_events()?;
             if self.have_output_credits > 0 {
-                self.collect_outputs(&mut data, &mut keyframe)?;
+                self.collect_outputs(&mut outputs)?;
             }
         } else {
-            self.collect_outputs(&mut data, &mut keyframe)?;
+            self.collect_outputs(&mut outputs)?;
         }
         self.process_ms += started.elapsed().as_secs_f64() * 1000.0;
-        let frame = self.finalize_output(data, keyframe, started)?;
+        let frames = self.finalize_output(outputs, started)?;
         Ok(EncodeOutcome {
-            frame,
+            frames,
             fed: false,
             dropped_no_credit: false,
         })
@@ -1909,94 +1929,104 @@ impl MftH264Encoder {
 
     fn finalize_output(
         &mut self,
-        mut data: Vec<u8>,
-        mut keyframe: bool,
+        outputs: Vec<(Vec<u8>, bool)>,
         started: std::time::Instant,
-    ) -> Result<Option<EncodedFrame>, String> {
-        if data.is_empty() {
+    ) -> Result<Vec<EncodedFrame>, String> {
+        if outputs.is_empty() {
             self.check_no_progress()?;
-            return Ok(None);
+            return Ok(Vec::new());
         }
-
-        data = to_annex_b(&data);
-        keyframe = keyframe || annex_b_has_nal(&data, 5);
-        if keyframe && !annex_b_has_nal(&data, 7) {
-            if self.sequence_header.is_empty() {
-                self.sequence_header =
-                    Self::read_sequence_header(&self.transform, self.output_stream_id);
-            }
-            if !self.sequence_header.is_empty() {
-                let mut with_header = self.sequence_header.clone();
-                with_header.extend_from_slice(&data);
-                data = with_header;
-            } else if !self.first_output_logged {
-                self.diagnostics.push(format!(
-                    "[dxgi] encoder H.264 tentativa {}: aviso: keyframe sem SPS e sem MF_MT_MPEG_SEQUENCE_HEADER",
-                    self.spec.label
-                ));
-            }
-        }
-        self.output_bytes += data.len() as u64;
-        if !self.first_output_logged {
-            self.first_output_logged = true;
-            self.diagnostics.push(format!(
-                "[dxgi] encoder H.264 tentativa {}: primeira saída ok ({} bytes, keyframe={}, SPS={}, QP={:?}, submetidos={}, entregues={})",
-                self.spec.label,
-                data.len(),
-                keyframe,
-                annex_b_has_nal(&data, 7),
-                self.last_qp,
-                self.submitted_frames,
-                self.delivered_frames
-            ));
-        }
-        Ok(Some(EncodedFrame {
-            data,
-            keyframe,
-            ms: started.elapsed().as_secs_f64() * 1000.0,
-            hardware: self.spec.hardware,
-        }))
-    }
-
-    fn encode_async(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool, bool), String> {
-        // Sem espera nenhuma: alimenta se há crédito, coleta o que
-        // já saiu, e volta. A saída deste frame chega na próxima
-        // volta da captura (~33 ms) — pipeline, não bloqueio. As
-        // esperas de 10+12 ms da versão anterior somavam com a
-        // conversão escalar e derrubavam a captura pra ~20/s.
-        self.poll_events()?;
-        let mut fed = false;
-        if self.need_input_credits > 0 {
-            match self.feed(nv12)? {
-                FeedResult::Accepted => fed = true,
-                FeedResult::NotAccepting => {
-                    return Err(format!(
-                        "etapa=ProcessInput MF_E_NOTACCEPTING apesar de METransformNeedInput (créditos entrada restantes={}, saída={}, submetidos={}, entregues={})",
-                        self.need_input_credits,
-                        self.have_output_credits,
-                        self.submitted_frames,
-                        self.delivered_frames
+        let mut frames = Vec::with_capacity(outputs.len());
+        for (mut data, mut keyframe) in outputs {
+            data = to_annex_b(&data);
+            keyframe = keyframe || annex_b_has_nal(&data, 5);
+            if keyframe && !annex_b_has_nal(&data, 7) {
+                if self.sequence_header.is_empty() {
+                    self.sequence_header =
+                        Self::read_sequence_header(&self.transform, self.output_stream_id);
+                }
+                if !self.sequence_header.is_empty() {
+                    let mut with_header = self.sequence_header.clone();
+                    with_header.extend_from_slice(&data);
+                    data = with_header;
+                } else if !self.first_output_logged {
+                    self.diagnostics.push(format!(
+                        "[dxgi] encoder H.264 tentativa {}: aviso: keyframe sem SPS e sem MF_MT_MPEG_SEQUENCE_HEADER",
+                        self.spec.label
                     ));
                 }
             }
-            // O feed pode ter gerado HaveOutput imediato.
-            self.poll_events()?;
+            self.output_bytes += data.len() as u64;
+            if !self.first_output_logged {
+                self.first_output_logged = true;
+                self.diagnostics.push(format!(
+                    "[dxgi] encoder H.264 tentativa {}: primeira saída ok ({} bytes, keyframe={}, SPS={}, QP={:?}, submetidos={}, entregues={})",
+                    self.spec.label,
+                    data.len(),
+                    keyframe,
+                    annex_b_has_nal(&data, 7),
+                    self.last_qp,
+                    self.submitted_frames,
+                    self.delivered_frames
+                ));
+            }
+            frames.push(EncodedFrame {
+                data,
+                keyframe,
+                ms: started.elapsed().as_secs_f64() * 1000.0,
+                hardware: self.spec.hardware,
+            });
         }
-        let mut data = Vec::new();
-        let mut keyframe = false;
-        if self.have_output_credits > 0 {
-            self.collect_outputs(&mut data, &mut keyframe)?;
-        }
-        Ok((data, keyframe, fed))
+        Ok(frames)
     }
 
-    fn encode_sync(&mut self, nv12: &[u8]) -> Result<(Vec<u8>, bool), String> {
-        let mut data = Vec::new();
-        let mut keyframe = false;
+    fn encode_async(&mut self, nv12: &[u8]) -> Result<(Vec<(Vec<u8>, bool)>, bool), String> {
+        // Sem espera nenhuma, mas drenando em laço: coleta o que já
+        // saiu (isso libera crédito de entrada), alimenta este
+        // frame se o crédito chegou, coleta de novo. Voltar depois
+        // de só coletar — sem realimentar — quantizava a alimentação
+        // pra uma a cada duas voltas da captura (~15 fps medidos).
+        let mut outputs = Vec::new();
+        let mut fed = false;
+        for _ in 0..4 {
+            self.poll_events()?;
+            let mut progressed = false;
+            if self.have_output_credits > 0 {
+                self.collect_outputs(&mut outputs)?;
+                progressed = true;
+                self.poll_events()?;
+            }
+            if !fed && self.need_input_credits > 0 {
+                match self.feed(nv12)? {
+                    FeedResult::Accepted => {
+                        fed = true;
+                        progressed = true;
+                    }
+                    FeedResult::NotAccepting => {
+                        return Err(format!(
+                            "etapa=ProcessInput MF_E_NOTACCEPTING apesar de METransformNeedInput (créditos entrada restantes={}, saída={}, submetidos={}, entregues={})",
+                            self.need_input_credits,
+                            self.have_output_credits,
+                            self.submitted_frames,
+                            self.delivered_frames
+                        ));
+                    }
+                }
+                self.poll_events()?;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok((outputs, fed))
+    }
+
+    fn encode_sync(&mut self, nv12: &[u8]) -> Result<Vec<(Vec<u8>, bool)>, String> {
+        let mut outputs = Vec::new();
         match self.feed(nv12)? {
             FeedResult::Accepted => {}
             FeedResult::NotAccepting => {
-                self.collect_outputs(&mut data, &mut keyframe)?;
+                self.collect_outputs(&mut outputs)?;
                 match self.feed(nv12)? {
                     FeedResult::Accepted => {}
                     FeedResult::NotAccepting => {
@@ -2008,8 +2038,8 @@ impl MftH264Encoder {
                 }
             }
         }
-        self.collect_outputs(&mut data, &mut keyframe)?;
-        Ok((data, keyframe))
+        self.collect_outputs(&mut outputs)?;
+        Ok(outputs)
     }
 
     fn check_no_progress(&self) -> Result<(), String> {
@@ -2214,7 +2244,7 @@ impl MftH264Encoder {
     /// `METransformHaveOutput` autoriza um `ProcessOutput`; a única
     /// continuação sem novo evento é `INCOMPLETE`, em que a própria
     /// flag manda chamar de novo. Retorna se houve stream change.
-    fn collect_outputs(&mut self, data: &mut Vec<u8>, keyframe: &mut bool) -> Result<bool, String> {
+    fn collect_outputs(&mut self, outputs: &mut Vec<(Vec<u8>, bool)>) -> Result<bool, String> {
         if self.events.is_some() {
             while self.have_output_credits > 0 {
                 self.have_output_credits -= 1;
@@ -2225,7 +2255,7 @@ impl MftH264Encoder {
                         incomplete,
                         qp,
                     } => {
-                        self.accept_output(data, keyframe, sample_data, sample_keyframe, qp);
+                        self.accept_output(outputs, sample_data, sample_keyframe, qp, false);
                         let mut incomplete = incomplete;
                         let mut guard = 0;
                         while incomplete && guard < 16 {
@@ -2237,7 +2267,7 @@ impl MftH264Encoder {
                                     incomplete: still_incomplete,
                                     qp,
                                 } => {
-                                    self.accept_output(data, keyframe, more, more_keyframe, qp);
+                                    self.accept_output(outputs, more, more_keyframe, qp, true);
                                     incomplete = still_incomplete;
                                 }
                                 OutputOnce::StreamChange => {
@@ -2279,7 +2309,7 @@ impl MftH264Encoder {
                         keyframe: sample_keyframe,
                         qp,
                         ..
-                    } => self.accept_output(data, keyframe, sample_data, sample_keyframe, qp),
+                    } => self.accept_output(outputs, sample_data, sample_keyframe, qp, false),
                     OutputOnce::NoSample => {
                         self.zero_length_outputs += 1;
                         break;
@@ -2294,15 +2324,26 @@ impl MftH264Encoder {
 
     fn accept_output(
         &mut self,
-        data: &mut Vec<u8>,
-        keyframe: &mut bool,
+        outputs: &mut Vec<(Vec<u8>, bool)>,
         sample_data: Vec<u8>,
         sample_keyframe: bool,
         qp: Option<u32>,
+        continuation: bool,
     ) {
-        data.extend_from_slice(&sample_data);
-        *keyframe = *keyframe || sample_keyframe;
-        self.delivered_frames += 1;
+        // Cada amostra é um frame: concatenar várias numa só (como
+        // antes) entrega access units coladas num sample RTP só, com
+        // duração errada. Continuação INCOMPLETE é o mesmo frame.
+        if continuation {
+            if let Some(last) = outputs.last_mut() {
+                last.0.extend_from_slice(&sample_data);
+                last.1 = last.1 || sample_keyframe;
+            } else {
+                outputs.push((sample_data, sample_keyframe));
+            }
+        } else {
+            outputs.push((sample_data, sample_keyframe));
+            self.delivered_frames += 1;
+        }
         self.last_output_at = Some(std::time::Instant::now());
         if let Some(qp) = qp {
             self.last_qp = Some(qp);
@@ -2675,29 +2716,46 @@ fn bgra_to_nv12(
             let (y_row0, rest) = y_rows[pair * w..].split_at_mut(w);
             let y_row1 = &mut rest[..w];
             let uv_row = &mut uv_rows[(pair / 2) * w..(pair / 2 + 1) * w];
-            for x in (0..w).step_by(2) {
-                // Bloco 2×2: Y por pixel, UV da média do bloco.
-                let (mut r_sum, mut g_sum, mut b_sum) = (0i32, 0i32, 0i32);
-                for (row, y_row) in [(row0, &mut *y_row0), (row1, &mut *y_row1)] {
-                    for dx in 0..2 {
-                        let i = (x + dx) * 4;
-                        let (r, g, b) = if bgra {
-                            (row[i + 2] as i32, row[i + 1] as i32, row[i] as i32)
-                        } else {
-                            (row[i] as i32, row[i + 1] as i32, row[i + 2] as i32)
-                        };
-                        r_sum += r;
-                        g_sum += g;
-                        b_sum += b;
-                        let yv = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                        y_row[x + dx] = yv.clamp(16, 235) as u8;
-                    }
+            // Sem clamp: os coeficientes BT.601 faixa limitada já
+            // garantem Y em 16–235 e U/V em 16–240 para entradas
+            // 0–255. Iteradores em chunks evitam bounds check por
+            // pixel — a versão indexada media 6–14 ms/frame a 1080p
+            // no notebook, competindo com servidor+client.
+            let px = |p: &[u8]| -> (i32, i32, i32) {
+                if bgra {
+                    (p[2] as i32, p[1] as i32, p[0] as i32)
+                } else {
+                    (p[0] as i32, p[1] as i32, p[2] as i32)
                 }
-                let (r, g, b) = (r_sum / 4, g_sum / 4, b_sum / 4);
-                let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uv_row[x] = u.clamp(16, 240) as u8;
-                uv_row[x + 1] = v.clamp(16, 240) as u8;
+            };
+            let y_of =
+                |(r, g, b): (i32, i32, i32)| (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            for ((((c0, c1), (y0a, y0b)), (y1a, y1b)), uv) in row0
+                .chunks_exact(8)
+                .zip(row1.chunks_exact(8))
+                .zip(y_row0.chunks_exact_mut(2).map(|c| {
+                    let (a, b) = c.split_at_mut(1);
+                    (&mut a[0], &mut b[0])
+                }))
+                .zip(y_row1.chunks_exact_mut(2).map(|c| {
+                    let (a, b) = c.split_at_mut(1);
+                    (&mut a[0], &mut b[0])
+                }))
+                .zip(uv_row.chunks_exact_mut(2))
+            {
+                let p00 = px(&c0[0..4]);
+                let p01 = px(&c0[4..8]);
+                let p10 = px(&c1[0..4]);
+                let p11 = px(&c1[4..8]);
+                *y0a = y_of(p00);
+                *y0b = y_of(p01);
+                *y1a = y_of(p10);
+                *y1b = y_of(p11);
+                let r = (p00.0 + p01.0 + p10.0 + p11.0) / 4;
+                let g = (p00.1 + p01.1 + p10.1 + p11.1) / 4;
+                let b = (p00.2 + p01.2 + p10.2 + p11.2) / 4;
+                uv[0] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+                uv[1] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
             }
         }
     };

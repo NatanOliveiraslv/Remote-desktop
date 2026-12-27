@@ -126,8 +126,23 @@ Causas encontradas no código, todas corrigidas nesta etapa:
 
 Client conferido: `<video>` em `object-fit: contain` na mesma
 geometria do canvas, sem downscale extra — o borrão era do encode.
-Aguardando reteste: esperado imagem nítida comparável ao preset,
-~30 fps em vídeo, Mbps perto do alvo e espera ~0 no `[video]`.
+
+Reteste (2026-12-27, `34af962`): qualidade melhorou (keyframe de
+109 KB), transform ~4–6 ms/frame, espera 0, bitrate 3–4 Mbps —
+mas vídeo a ~15 fps: captura 23–30/s e encoder alimentado só
+11–15/s, com descartados-sem-crédito ~0. Causa: volta sem crédito
+de entrada só coletava a saída e perdia o frame sem contar
+descarte (coletar é o que libera o crédito do próximo), e a
+alimentação era gated pelo diff amostrado de tiles. Correção:
+track ativa alimenta todo frame novo da duplicação (tela parada
+pula contado, com manutenção de 1/s e refinamento ao assentar),
+drenagem em laço coletar → reler créditos → alimentar o mesmo
+frame → coletar, saídas separadas por frame (sem access units
+coladas num sample só) e conversão NV12 por iteradores em chunks
+sem clamp. Log `[video]` ganhou capturas/s e pulados-estática.
+Conversão na GPU (video processor D3D11) fica pra próxima rodada
+se a conversão em CPU continuar acima de ~5 ms/frame após isto:
+o gargalo medido era alimentação, não conversão.
 
 ## O que falta pra virar padrão
 
