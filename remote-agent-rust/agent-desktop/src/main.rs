@@ -1439,38 +1439,82 @@ fn capture_loop(
     // Duplication como caminho preferido, GDI de fallback na mesma
     // volta em qualquer falha. A direção final é nativa e sempre
     // ativa, sem toggle — a flag é só do spike.
-    let dxgi_enabled = std::env::var("ORBITA_DXGI").map(|v| v == "1").unwrap_or(false);
+    // Observabilidade do spike: toda linha [dxgi] vai pro terminal E
+    // pro orbita-fps.log (release não tem console). Sem isto, flag
+    // desligada, binário antigo e duplicação falhando geravam o
+    // mesmo log silencioso em GDI — foi o que aconteceu no primeiro
+    // teste no notebook (2026-12-27): nenhuma linha [dxgi], sem
+    // como saber o motivo.
+    let log_line = |line: &str| {
+        eprintln!("{line}");
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+            let _ = writeln!(file, "{line}");
+        }
+    };
+    let flag = |name: &str| -> (bool, String) {
+        match std::env::var(name) {
+            Ok(v) => (v.trim() == "1", format!("{v:?}")),
+            Err(_) => (false, "ausente".into()),
+        }
+    };
+    let (dxgi_enabled, dxgi_flag) = flag("ORBITA_DXGI");
+    let (encode_enabled, encode_flag) = flag("ORBITA_DXGI_ENCODE");
+    log_line(&format!(
+        "[dxgi] flags do spike (#34): ORBITA_DXGI={dxgi_flag} ORBITA_DXGI_ENCODE={encode_flag}{}",
+        if dxgi_enabled || encode_enabled {
+            ""
+        } else {
+            " — spike desligado neste processo, captura segue em GDI"
+        }
+    ));
     let mut dxgi_capture: Option<dxgi::DxgiCapture> = None;
     let mut dxgi_retry_at = std::time::Instant::now();
     let mut via = "GDI";
-    if dxgi_enabled {
+    // Motivo atual de não estar em DXGI, mostrado na linha [fps].
+    let mut dxgi_reason = if dxgi_enabled {
+        "iniciando".to_string()
+    } else {
+        "desligado".to_string()
+    };
+    if dxgi_enabled || encode_enabled {
         for line in dxgi::probe() {
-            eprintln!("{line}");
-            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
-                let _ = writeln!(file, "{line}");
-            }
+            log_line(&line);
         }
+    }
+    if dxgi_enabled {
         match dxgi::DxgiCapture::new(width, height) {
             Ok(capture) => {
-                eprintln!(
+                log_line(&format!(
                     "[dxgi] captura ativa: fonte {}x{} -> preset {}x{}",
                     capture.source_size.0, capture.source_size.1, width, height
-                );
+                ));
                 dxgi_capture = Some(capture);
+                dxgi_reason = "ativo".into();
             }
-            Err(e) => eprintln!("[dxgi] captura indisponível ({e}); seguindo em GDI"),
+            Err(e) => {
+                log_line(&format!(
+                    "[dxgi] captura indisponível ({e}); seguindo em GDI, nova tentativa a cada 5 s"
+                ));
+                dxgi_reason = format!("indisponível: {e}");
+            }
         }
     }
     // Bench de encode H.264 de hardware (ORBITA_DXGI_ENCODE=1): mede
     // custo/bitrate sem entregar; os tiles JPEG seguem pro client.
     let mut hw_bench: Option<dxgi::HwEncodeBench> = None;
-    if std::env::var("ORBITA_DXGI_ENCODE").map(|v| v == "1").unwrap_or(false) {
+    let mut hw_reason: Option<String> = None;
+    if encode_enabled {
         match dxgi::HwEncodeBench::new(width, height, 4_000_000) {
             Ok(bench) => {
-                eprintln!("[dxgi] bench de encode H.264 ativo ({width}x{height}, 4 Mbps alvo)");
+                log_line(&format!(
+                    "[dxgi] bench de encode H.264 ativo ({width}x{height}, 4 Mbps alvo)"
+                ));
                 hw_bench = Some(bench);
             }
-            Err(e) => eprintln!("[dxgi] bench de encode indisponível: {e}"),
+            Err(e) => {
+                log_line(&format!("[dxgi] bench de encode indisponível: {e}"));
+                hw_reason = Some(format!("indisponível: {e}"));
+            }
         }
     }
     let (mut st_hw_ms, mut st_hw_frames, mut st_hw_bytes) = (0f64, 0u64, 0u64);
@@ -1500,9 +1544,13 @@ fn capture_loop(
         // UAC/lock/resolução) cai pro GDI nesta volta e tenta
         // recriar a duplicação a cada 5 s, sem derrubar a sessão.
         if dxgi_enabled && dxgi_capture.is_none() && std::time::Instant::now() >= dxgi_retry_at {
-            if let Ok(capture) = dxgi::DxgiCapture::new(width, height) {
-                eprintln!("[dxgi] captura de volta");
-                dxgi_capture = Some(capture);
+            match dxgi::DxgiCapture::new(width, height) {
+                Ok(capture) => {
+                    log_line("[dxgi] captura de volta");
+                    dxgi_capture = Some(capture);
+                    dxgi_reason = "ativo".into();
+                }
+                Err(e) => dxgi_reason = format!("indisponível: {e}"),
             }
             dxgi_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
         }
@@ -1512,14 +1560,21 @@ fn capture_loop(
                 dxgi::DxgiOutcome::Frame => {
                     captured = true;
                     via = "DXGI";
+                    dxgi_reason = "ativo".into();
                 }
                 dxgi::DxgiOutcome::NoChange if !raw_frame.is_empty() => {
                     captured = true;
                     via = "DXGI";
+                    dxgi_reason = "ativo".into();
                 }
-                dxgi::DxgiOutcome::NoChange => {}
+                dxgi::DxgiOutcome::NoChange => {
+                    dxgi_reason = "aguardando primeiro frame".into();
+                }
                 dxgi::DxgiOutcome::Failed(reason) => {
-                    eprintln!("[dxgi] captura falhou ({reason}); voltando ao GDI");
+                    log_line(&format!(
+                        "[dxgi] captura falhou ({reason}); voltando ao GDI"
+                    ));
+                    dxgi_reason = reason;
                     dxgi_capture = None;
                     dxgi_retry_at =
                         std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1801,8 +1856,24 @@ fn capture_loop(
                     st_hw_ms / st_hw_frames as f64,
                     st_hw_bytes as f64 / secs / 1024.0
                 )
+            } else if encode_enabled {
+                // Flag ligada sem hw-enc: o motivo aparece na própria
+                // linha, não só num log que pode passar batido.
+                format!(
+                    " | hw-enc: {}",
+                    hw_reason
+                        .as_deref()
+                        .unwrap_or("sem frame com mudança ainda")
+                )
             } else {
                 String::new()
+            };
+            let via_label = if via == "DXGI" {
+                "DXGI".to_string()
+            } else if dxgi_enabled {
+                format!("{via} (dxgi: {dxgi_reason})")
+            } else {
+                format!("{via} (dxgi desligado)")
             };
             let line = format!(
                 "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{hw_part}",
@@ -1811,7 +1882,7 @@ fn capture_loop(
                 per_capture(st_raw_ms),
                 per_capture(st_resize_ms),
                 per_capture(st_diff_ms),
-                via,
+                via_label,
                 st_sent as f64 / secs,
                 st_heartbeats as f64 / secs,
                 if st_sent > 0 { (st_encode_ms / st_sent as f64).round() as i64 } else { 0 },
@@ -1853,7 +1924,10 @@ fn capture_loop(
                         st_hw_bytes += bytes;
                     }
                     Err(e) => {
-                        eprintln!("[dxgi] bench de encode falhou ({e}); desligando o bench");
+                        log_line(&format!(
+                            "[dxgi] bench de encode falhou ({e}); desligando o bench"
+                        ));
+                        hw_reason = Some(format!("falhou: {e}"));
                         hw_bench = None;
                     }
                 }
