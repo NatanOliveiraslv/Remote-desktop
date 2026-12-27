@@ -44,6 +44,23 @@ pub fn split_chunk_frame(frame: &[u8]) -> Option<([u8; 16], &[u8])> {
     Some((id, &frame[16..]))
 }
 
+/// Frame de chunk com offset (negociado via `chunkOffset` no
+/// REQUEST/ACCEPT): 16 bytes de UUID + 8 bytes big-endian com a
+/// posição dos dados no arquivo + dados. O offset torna a
+/// transferência idempotente: chunk repetido após reconexão (mesmo
+/// transferId, stream retomado) é ignorado em vez de duplicar bytes
+/// e corromper o arquivo, e lacuna é detectada na hora.
+pub fn split_chunk_frame_with_offset(frame: &[u8]) -> Option<([u8; 16], u64, &[u8])> {
+    if frame.len() < 24 {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(&frame[..16]);
+    let mut offset = [0u8; 8];
+    offset.copy_from_slice(&frame[16..24]);
+    Some((id, u64::from_be_bytes(offset), &frame[24..]))
+}
+
 /// Recebe os chunks de um arquivo e verifica tamanho + SHA-256 no fim.
 #[derive(Debug)]
 pub struct IncomingFile {
@@ -205,6 +222,16 @@ pub fn chunk_frame(transfer_id: &[u8; 16], data: &[u8]) -> Vec<u8> {
     frame
 }
 
+/// Monta o frame binário de um chunk com offset:
+/// [16 bytes UUID][8 bytes offset big-endian][dados].
+pub fn chunk_frame_with_offset(transfer_id: &[u8; 16], offset: u64, data: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(24 + data.len());
+    frame.extend_from_slice(transfer_id);
+    frame.extend_from_slice(&offset.to_be_bytes());
+    frame.extend_from_slice(data);
+    frame
+}
+
 /// SHA-256 incremental para o envio: o hash é calculado chunk a
 /// chunk durante o stream e segue no FILE_TRANSFER_COMPLETE, sem
 /// ler/hashar o arquivo inteiro antes do pedido de transferência.
@@ -268,9 +295,16 @@ pub enum FileMessage {
         file_name: String,
         file_size: u64,
         sha256: String,
+        /// Remetente sabe mandar chunks com offset (retomada
+        /// idempotente após reconexão, mesmo transferId).
+        chunk_offset: bool,
     },
     Accept {
         transfer_id: String,
+        /// Bytes que o receptor já tem (retomada sem reenviar o
+        /// arquivo inteiro nem pedir consentimento de novo).
+        received_bytes: u64,
+        chunk_offset: bool,
     },
     Reject {
         transfer_id: String,
@@ -313,8 +347,22 @@ pub fn parse_file_message(json: &str) -> Option<FileMessage> {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            chunk_offset: value
+                .get("chunkOffset")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
         },
-        "FILE_TRANSFER_ACCEPT" => FileMessage::Accept { transfer_id },
+        "FILE_TRANSFER_ACCEPT" => FileMessage::Accept {
+            transfer_id,
+            received_bytes: value
+                .get("receivedBytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            chunk_offset: value
+                .get("chunkOffset")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        },
         "FILE_TRANSFER_REJECT" => FileMessage::Reject {
             transfer_id,
             reason: value
@@ -406,18 +454,46 @@ impl IncomingFileWriter {
     }
 
     pub fn write_chunk(&mut self, chunk: &[u8]) -> std::io::Result<()> {
+        self.write_chunk_at(self.received, chunk).map(|_| ())
+    }
+
+    /// Grava um chunk sabendo a posição dele no arquivo
+    /// (idempotência da retomada após reconexão):
+    /// - chunk inteiro já recebido (repetido): ignora, retorna
+    ///   `Ok(false)`;
+    /// - chunk parcialmente repetido: grava só o sufixo novo;
+    /// - chunk à frente do que já chegou (lacuna): erro
+    ///   `InvalidData` com "lacuna" na mensagem — quem chama pede
+    ///   a retomada a partir de `received()` em vez de cancelar.
+    /// Retorna `Ok(true)` se algum byte novo foi gravado.
+    pub fn write_chunk_at(&mut self, offset: u64, chunk: &[u8]) -> std::io::Result<bool> {
         use std::io::Write;
-        if self.received + chunk.len() as u64 > self.expected_size {
+        let end = offset + chunk.len() as u64;
+        if end <= self.received {
+            return Ok(false);
+        }
+        if offset > self.received {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "lacuna na transferência: chunk em {offset}, recebidos {}",
+                    self.received
+                ),
+            ));
+        }
+        if end > self.expected_size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "bytes recebidos excedem o tamanho declarado",
             ));
         }
+        let skip = (self.received - offset) as usize;
+        let fresh = &chunk[skip..];
         let out = self.out.as_mut().expect("writer aberto");
-        out.write_all(chunk)?;
-        self.hasher.update(chunk);
-        self.received += chunk.len() as u64;
-        Ok(())
+        out.write_all(fresh)?;
+        self.hasher.update(fresh);
+        self.received += fresh.len() as u64;
+        Ok(true)
     }
 
     /// Confere tamanho + SHA-256 e move o `.part` pro nome final
@@ -530,6 +606,7 @@ mod transfer_tests {
                 file_name: "a.zip".into(),
                 file_size: 123,
                 sha256: "ff".into(),
+                chunk_offset: false,
             }
         );
         assert_eq!(
@@ -537,6 +614,65 @@ mod transfer_tests {
             Some(FileMessage::ChannelReady)
         );
         assert_eq!(parse_file_message("não é json"), None);
+        // Retomada idempotente: chunkOffset no REQUEST e
+        // receivedBytes/chunkOffset no ACCEPT.
+        assert_eq!(
+            parse_file_message(
+                r#"{"type":"FILE_TRANSFER_REQUEST","transferId":"abc","fileName":"a.zip","fileSize":123,"sha256":"","chunkOffset":true}"#
+            ),
+            Some(FileMessage::Request {
+                transfer_id: "abc".into(),
+                file_name: "a.zip".into(),
+                file_size: 123,
+                sha256: "".into(),
+                chunk_offset: true,
+            })
+        );
+        assert_eq!(
+            parse_file_message(
+                r#"{"type":"FILE_TRANSFER_ACCEPT","transferId":"abc","receivedBytes":42,"chunkOffset":true}"#
+            ),
+            Some(FileMessage::Accept {
+                transfer_id: "abc".into(),
+                received_bytes: 42,
+                chunk_offset: true,
+            })
+        );
+    }
+
+    #[test]
+    fn chunk_frame_with_offset_round_trip() {
+        let id = [9u8; 16];
+        let frame = chunk_frame_with_offset(&id, 262_144, b"chunk");
+        let (parsed_id, offset, data) = split_chunk_frame_with_offset(&frame).unwrap();
+        assert_eq!(parsed_id, id);
+        assert_eq!(offset, 262_144);
+        assert_eq!(data, b"chunk");
+        assert!(split_chunk_frame_with_offset(&frame[..20]).is_none());
+    }
+
+    #[test]
+    fn writer_write_chunk_at_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!("agent-files-test-offset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let content = b"0123456789abcdef";
+        let mut writer =
+            IncomingFileWriter::new("t6", "doc.txt", content.len() as u64, "", &dir).unwrap();
+        assert!(writer.write_chunk_at(0, &content[..8]).unwrap());
+        // Chunk repetido após reconexão: ignorado, sem duplicar.
+        assert!(!writer.write_chunk_at(0, &content[..8]).unwrap());
+        assert_eq!(writer.received(), 8);
+        // Parcialmente repetido: grava só o sufixo novo.
+        assert!(writer.write_chunk_at(4, &content[4..12]).unwrap());
+        assert_eq!(writer.received(), 12);
+        // Lacuna: erro identificável, nada gravado.
+        let gap = writer.write_chunk_at(14, &content[14..]).unwrap_err();
+        assert!(gap.to_string().contains("lacuna"));
+        assert_eq!(writer.received(), 12);
+        assert!(writer.write_chunk_at(12, &content[12..]).unwrap());
+        let saved = writer.finish_and_verify_with(&sha256_hex(content)).unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), content);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

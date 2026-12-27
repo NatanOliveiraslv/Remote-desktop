@@ -84,6 +84,9 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
     // Limites de tamanho de payload para prevenir abusos
     private static final int MAX_CONTROL_PAYLOAD_SIZE = 1024; // 1 KB para mouse/teclado
     private static final int MAX_TEXT_PAYLOAD_SIZE = 8192; // 8 KB para TYPE_TEXT
+    // Sinalização WebRTC (#23): SDP/candidatos ICE passam de 8 KB.
+    // Teto abaixo do buffer de texto do container (64 KB).
+    private static final int MAX_SIGNAL_PAYLOAD_SIZE = 60 * 1024;
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) {
@@ -100,13 +103,17 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
 
             // 1. Validação rápida de tamanho total do payload
             int payloadLength = message.getPayloadLength();
-            if (payloadLength > MAX_TEXT_PAYLOAD_SIZE) {
+            if (payloadLength > MAX_SIGNAL_PAYLOAD_SIZE) {
                 sendJson(session, Map.of("type", "ERROR", "message", "Payload size exceeds limit"));
                 return;
             }
 
             JsonNode json = objectMapper.readTree(message.getPayload());
             String type = json.path("type").asText();
+            if (!type.equals("WEBRTC_SIGNAL") && payloadLength > MAX_TEXT_PAYLOAD_SIZE) {
+                sendJson(session, Map.of("type", "ERROR", "message", "Payload size exceeds limit"));
+                return;
+            }
             if (type.equals("RECONNECT") || type.equals("CONNECT") || type.equals("DISCONNECT")) {
                 System.out.println("[sessão] mensagem " + type + " recebida no socket " + session.getId());
             }
@@ -121,6 +128,18 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
                 // Encerramento explícito pelo usuário: encerra na hora,
                 // sem período de graça (que é só para queda inesperada).
                 disconnectSession(session);
+            } else if (type.equals("WEBRTC_SIGNAL")) {
+                // Sinalização WebRTC (#23): o servidor só repassa
+                // offer/ICE do client para o agent da MESMA sessão já
+                // autorizada e ativa (forwardToAgent confere sessão,
+                // remetente e estado). Sem sessão ativa, nada passa —
+                // SDP/ICE de sessão não autorizada nunca é repassado.
+                String kind = json.path("signal").path("kind").asText();
+                if (!kind.equals("offer") && !kind.equals("ice")) {
+                    sendJson(session, Map.of("type", "ERROR", "message", "Invalid WebRTC signal"));
+                    return;
+                }
+                forwardToAgent(session, json);
             } else if (type.equals("CONNECT")) {
                 ConnectComputerMessage connectMessage = objectMapper.readValue(message.getPayload(),
                         ConnectComputerMessage.class);

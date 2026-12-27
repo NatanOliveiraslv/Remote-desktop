@@ -4,7 +4,7 @@ import type {
   RefObject,
   WheelEvent as ReactWheelEvent,
 } from "react";
-import type { ConnectionStatus } from "../hooks/useRemoteSession";
+import type { ConnectionStatus, Transport } from "../hooks/useRemoteSession";
 import { useFileTransfer } from "../hooks/useFileTransfer";
 import { useZoomPan } from "../hooks/useZoomPan";
 import {
@@ -44,7 +44,11 @@ interface RemoteScreenProps {
   remoteScreenHeight: number | null;
   fps: number;
   latencyMs: number | null;
+  transport: Transport;
+  filesChannel: RTCDataChannel | null;
+  filesFragmentation: boolean;
   socketRef: RefObject<WebSocket | null>;
+  sendControl: (message: Record<string, unknown>) => void;
   onDisconnect: () => void;
 }
 
@@ -118,7 +122,11 @@ export function RemoteScreen({
   remoteScreenHeight,
   fps,
   latencyMs,
+  transport,
+  filesChannel,
+  filesFragmentation,
   socketRef,
+  sendControl,
   onDisconnect,
 }: RemoteScreenProps) {
   const pressedMouseButtonRef = useRef<string | null>(null);
@@ -170,7 +178,19 @@ export function RemoteScreen({
     !!remoteScreenWidth &&
     !!remoteScreenHeight;
 
-  const fileTransfer = useFileTransfer(remoteSessionId, canControl, computerId);
+  // Arquivos NÃO desligam durante a reconexão da sessão
+  // (status "connecting" dentro da graça): desligar fechava o
+  // canal, cancelava o envio em andamento e, ao religar, o
+  // pedido era reenviado — consentimento/download duplicados no
+  // PC após o seletor de arquivos. Com sessão e dimensões já
+  // conhecidos, o canal de arquivos atravessa a reconexão.
+  const fileTransferEnabled =
+    !!remoteSessionId &&
+    !!remoteScreenWidth &&
+    !!remoteScreenHeight &&
+    status !== "disconnected" &&
+    status !== "error";
+  const fileTransfer = useFileTransfer(remoteSessionId, fileTransferEnabled, computerId, filesChannel, filesFragmentation);
 
   useEffect(() => {
     if (!window.matchMedia) return;
@@ -280,15 +300,11 @@ export function RemoteScreen({
     }
   }
 
-  // Envia uma mensagem de controle ao Agent (via servidor).
+  // Envia controle/input ao Agent: data channel WebRTC (#23)
+  // quando aberto, senão WebSocket via servidor.
   function send(message: Record<string, unknown>) {
-    const socket = socketRef.current;
-
-    if (!socket || socket.readyState !== WebSocket.OPEN || !remoteSessionId) {
-      return;
-    }
-
-    socket.send(JSON.stringify({ ...message, remoteSessionId }));
+    if (!remoteSessionId) return;
+    sendControl(message);
   }
 
   function handleSendVirtualText(e?: React.FormEvent) {
@@ -742,7 +758,7 @@ export function RemoteScreen({
               <div className="sidebar-meta" title="Quadros por segundo e latência de ponta a ponta">
                 <span>Desempenho</span>
                 <span className="sidebar-perf">
-                  {fps} FPS · {latencyMs ?? "–"} ms
+                  {fps} FPS · {latencyMs ?? "–"} ms · {transport === "webrtc" ? "WebRTC" : "WS"}
                 </span>
               </div>
 

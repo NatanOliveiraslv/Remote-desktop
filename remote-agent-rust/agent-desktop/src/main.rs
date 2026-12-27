@@ -13,13 +13,16 @@ use agent_core::consent::{decide, ConsentDecision};
 use agent_core::consent::{hash_pin, is_valid_pin_format};
 use agent_core::credentials::AgentCredentials;
 use agent_core::files::{
-    chunk_frame, file_message_json, is_valid_file_name, split_chunk_frame, FileHasher, FileMessage,
+    chunk_frame, chunk_frame_with_offset, file_message_json, is_valid_file_name,
+    parse_file_message, split_chunk_frame, split_chunk_frame_with_offset, FileHasher, FileMessage,
     IncomingFileWriter, CHUNK_PACE_MS, CHUNK_SIZE_BYTES,
 };
 use agent_core::protocol::{AgentMessage, ServerMessage};
 use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
+mod webrtc;
+
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -54,6 +57,9 @@ struct AppState {
     active_session: Option<String>,
     capture_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     force_keyframe: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // WebRTC (#23): caminho padrão da sessão; só fica de fora com o
+    // opt-out de diagnóstico ORBITA_WEBRTC=0.
+    webrtc: Option<std::sync::Arc<webrtc::WebRtcSession>>,
     connected: bool,
     connected_since: Option<u64>,
     last_connection_error: Option<String>,
@@ -62,8 +68,27 @@ struct AppState {
     file_task: Option<tauri::async_runtime::JoinHandle<()>>,
     file_commands: Option<mpsc::Sender<FileCommand>>,
     pending_file: Option<PendingFile>,
-    incoming_file: Option<(String, IncomingFileWriter)>, // (transfer_id, writer)
+    incoming_file: Option<IncomingTransfer>,
     outgoing_file: Option<OutgoingFile>,
+    // Transferências encerradas recentes (idempotência): pedido
+    // repetido com o mesmo transferId após reconexão/reload do
+    // client recebe o desfecho de novo, sem consentimento nem
+    // download duplicados.
+    finished_file_transfers: std::collections::VecDeque<FinishedFileTransfer>,
+    // Último progresso de arquivo emitido pro overlay (throttle:
+    // sub-frame de 64 KB no canal direto não vira evento a cada um).
+    last_file_progress_emit: Option<std::time::Instant>,
+}
+
+/// Transporte de uma transferência de arquivo: canal direto
+/// WebRTC quando aberto, senão o canal WebSocket dedicado. A
+/// resposta (aceite/recusa/chunks/confirmação) volta pelo mesmo
+/// transporte do pedido.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FileTransport {
+    #[default]
+    WebSocket,
+    WebRtc,
 }
 
 #[derive(Clone, Serialize)]
@@ -72,6 +97,23 @@ struct PendingFile {
     file_name: String,
     file_size: u64,
     sha256: String,
+    #[serde(skip)]
+    transport: FileTransport,
+    /// Client sabe mandar chunks com offset (retomada idempotente).
+    #[serde(skip)]
+    chunk_offset: bool,
+}
+
+/// Download em andamento (client → agent). Sobrevive à queda do
+/// transporte: a reconexão com o mesmo transferId retoma daqui,
+/// sem novo consentimento e sem baixar de novo.
+struct IncomingTransfer {
+    transfer_id: String,
+    writer: IncomingFileWriter,
+    transport: FileTransport,
+    chunk_offset: bool,
+    /// Último pedido de retomada por lacuna (throttle do ACCEPT).
+    last_gap_resume_at: Option<std::time::Instant>,
 }
 
 struct OutgoingFile {
@@ -80,6 +122,100 @@ struct OutgoingFile {
     file_name: String,
     file_size: u64,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    transport: FileTransport,
+    /// Client sabe receber chunks com offset.
+    chunk_offset: bool,
+    streaming: bool,
+}
+
+#[derive(Clone)]
+enum FinishedOutcome {
+    Received,
+    Rejected(String),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Clone)]
+struct FinishedFileTransfer {
+    transfer_id: String,
+    file_name: String,
+    file_size: u64,
+    outcome: FinishedOutcome,
+}
+
+/// Registra o desfecho de uma transferência para deduplicar
+/// pedido repetido (mesmo transferId) após reconexão/reload.
+fn remember_finished_transfer(
+    guard: &mut AppState,
+    transfer_id: &str,
+    file_name: &str,
+    file_size: u64,
+    outcome: FinishedOutcome,
+) {
+    guard
+        .finished_file_transfers
+        .retain(|f| f.transfer_id != transfer_id);
+    guard.finished_file_transfers.push_back(FinishedFileTransfer {
+        transfer_id: transfer_id.to_string(),
+        file_name: file_name.to_string(),
+        file_size,
+        outcome,
+    });
+    while guard.finished_file_transfers.len() > 32 {
+        guard.finished_file_transfers.pop_front();
+    }
+}
+
+fn finished_transfer(guard: &AppState, transfer_id: &str) -> Option<FinishedFileTransfer> {
+    guard
+        .finished_file_transfers
+        .iter()
+        .find(|f| f.transfer_id == transfer_id)
+        .cloned()
+}
+
+/// Reenvia o desfecho de uma transferência já encerrada: pedido
+/// repetido não gera consentimento nem download de novo.
+fn send_finished_outcome(app: &AppHandle, record: &FinishedFileTransfer, transport: FileTransport) {
+    let session_id = {
+        let state = app.state::<SharedState>();
+        let guard = state.lock().unwrap();
+        guard.active_session.clone().unwrap_or_default()
+    };
+    match &record.outcome {
+        FinishedOutcome::Received => send_file_json_via(
+            app,
+            transport,
+            &[
+                ("type", serde_json::json!("FILE_TRANSFER_RECEIVED")),
+                ("remoteSessionId", serde_json::json!(session_id)),
+                ("transferId", serde_json::json!(record.transfer_id)),
+                ("fileName", serde_json::json!(record.file_name)),
+            ],
+        ),
+        FinishedOutcome::Rejected(reason) => {
+            reject_file(app, &record.transfer_id, reason, transport)
+        }
+        FinishedOutcome::Failed(reason) => send_file_json_via(
+            app,
+            transport,
+            &[
+                ("type", serde_json::json!("FILE_TRANSFER_FAILED")),
+                ("remoteSessionId", serde_json::json!(session_id)),
+                ("transferId", serde_json::json!(record.transfer_id)),
+                ("reason", serde_json::json!(reason)),
+            ],
+        ),
+        FinishedOutcome::Cancelled => send_file_json_via(
+            app,
+            transport,
+            &[
+                ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
+                ("transferId", serde_json::json!(record.transfer_id)),
+            ],
+        ),
+    }
 }
 
 type SharedState = Mutex<AppState>;
@@ -703,6 +839,41 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                 }
             }
         }
+        ServerMessage::WebRtcSignal {
+            remote_session_id,
+            signal,
+        } => {
+            // Sinalização WebRTC (#23). Só da sessão ativa; com o
+            // opt-out ORBITA_WEBRTC=0 é ignorada e o client cai no
+            // fallback WebSocket por timeout.
+            if webrtc::enabled() {
+                let session = {
+                    let state = app.state::<SharedState>();
+                    let guard = state.lock().unwrap();
+                    if guard.active_session.as_deref() == Some(remote_session_id.as_str()) {
+                        guard.webrtc.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(session) = session {
+                    session.handle_signal(signal);
+                }
+            }
+        }
+        ServerMessage::RemoteSessionClosed { .. }
+        | ServerMessage::RemoteConnectionClosed { .. } => {
+            end_session(app);
+            let _ = app.emit("session-ended", ());
+        }
+        other => handle_input_message(app, other),
+    }
+}
+
+/// Input/controle do client, venha pelo WebSocket ou pelo data
+/// channel `input` do WebRTC: mesmo tratamento.
+fn handle_input_message(app: &AppHandle, message: ServerMessage) {
+    match message {
         ServerMessage::RequestKeyframe => {
             // Client reconectou/retomou com canvas em branco.
             let state = app.state::<SharedState>();
@@ -710,11 +881,6 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
             if let Some(flag) = &guard.force_keyframe {
                 flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
-        }
-        ServerMessage::RemoteSessionClosed { .. }
-        | ServerMessage::RemoteConnectionClosed { .. } => {
-            end_session(app);
-            let _ = app.emit("session-ended", ());
         }
         other => inject_input(other),
     }
@@ -749,18 +915,61 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
     if let Some(commands) = commands {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let force_keyframe = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // WebRTC (#23): armado na sessão aceita, aguardando a offer
+        // do client. Tiles/input/arquivos tentam o canal direto e
+        // caem pro WebSocket automaticamente se ele não abrir.
+        // ORBITA_WEBRTC=0 desliga (diagnóstico).
+        let webrtc = if webrtc::enabled() {
+            let app_handle = app.clone();
+            let app_handle_files = app.clone();
+            let session = webrtc::WebRtcSession::start(
+                session_id.clone(),
+                commands.clone(),
+                std::sync::Arc::new(move |message| {
+                    handle_input_message(&app_handle, message)
+                }),
+                std::sync::Arc::new(move |event| match event {
+                    webrtc::FileChannelEvent::Text(text) => {
+                        if let Some(parsed) = parse_file_message(&text) {
+                            handle_file_event(
+                                &app_handle_files,
+                                FileEvent::Message(parsed),
+                                FileTransport::WebRtc,
+                            );
+                        }
+                    }
+                    webrtc::FileChannelEvent::Binary(frame) => {
+                        handle_file_event(
+                            &app_handle_files,
+                            FileEvent::Binary(frame),
+                            FileTransport::WebRtc,
+                        );
+                    }
+                    webrtc::FileChannelEvent::Closed => {
+                        handle_webrtc_files_closed(&app_handle_files);
+                    }
+                }),
+                force_keyframe.clone(),
+            );
+            Some(session)
+        } else {
+            None
+        };
         {
             let state = app.state::<SharedState>();
             let mut guard = state.lock().unwrap();
             guard.capture_stop = Some(stop.clone());
             guard.force_keyframe = Some(force_keyframe.clone());
+            guard.webrtc = webrtc.clone();
         }
         let quality = {
             let state = app.state::<SharedState>();
             let guard = state.lock().unwrap();
             guard.settings.quality
         };
-        std::thread::spawn(move || capture_loop(commands, stop, force_keyframe, quality));
+        std::thread::spawn(move || {
+            capture_loop(commands, stop, force_keyframe, quality, webrtc)
+        });
     }
 }
 
@@ -883,6 +1092,9 @@ fn end_session(app: &AppHandle) {
     if let Some(stop) = guard.capture_stop.take() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    if let Some(session) = guard.webrtc.take() {
+        session.shutdown();
+    }
     guard.force_keyframe = None;
 }
 
@@ -977,8 +1189,12 @@ fn screen_size() -> (u32, u32) {
 /// o frame inteiro de novo — 180–330 ms por volta mesmo com 1–2 tiles
 /// sujas, FPS ~5. Aqui o `StretchBlt` entrega direto em 960×540 numa
 /// DIB section reutilizada (sem GetDIBits, sem alocação por frame);
-/// só resta copiar os pixels trocando B↔R. Se qualquer chamada GDI
-/// falhar, o loop cai pro caminho xcap + downscale manual rápido.
+/// só resta copiar os pixels — em BGRA mesmo, sem trocar B↔R do
+/// frame inteiro: a troca acontece só na extração RGB das tiles
+/// sujas (log de 2026-12-23: captura bruta 25–42 ms é o piso do
+/// BitBlt/DWM; cada ms de cópia fora dele conta). Se qualquer
+/// chamada GDI falhar, o loop cai pro caminho xcap + downscale
+/// manual rápido (esse entrega RGBA; o loop sabe a ordem).
 #[cfg(windows)]
 struct GdiCapture {
     desktop_dc: windows::Win32::Graphics::Gdi::HDC,
@@ -1051,7 +1267,7 @@ impl GdiCapture {
     }
 
     /// Captura o retângulo (x, y, src_w, src_h) da tela já reduzido
-    /// pro tamanho da DIB, escrevendo RGBA em `out` (reutilizado).
+    /// pro tamanho da DIB, escrevendo BGRA em `out` (reutilizado).
     fn capture(&mut self, x: i32, y: i32, src_w: u32, src_h: u32, out: &mut Vec<u8>) -> bool {
         use windows::Win32::Graphics::Gdi::{BitBlt, GdiFlush, StretchBlt, SRCCOPY};
         unsafe {
@@ -1090,13 +1306,11 @@ impl GdiCapture {
             let _ = GdiFlush();
             let pixels = (self.width * self.height) as usize;
             out.resize(pixels * 4, 0);
-            let src = std::slice::from_raw_parts(self.bits.cast::<u32>(), pixels);
-            let dst = std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), pixels);
-            for (d, s) in dst.iter_mut().zip(src.iter()) {
-                // BGRA -> RGBA com alfa opaco.
-                *d = (*s & 0xFF00_FF00) | ((*s >> 16) & 0xFF) | ((*s << 16) & 0x00FF_0000)
-                    | 0xFF00_0000;
-            }
+            // Cópia BGRA pura (memcpy): nada de trocar B↔R do frame
+            // inteiro a cada volta — só as tiles sujas são convertidas
+            // pra RGB na extração pro encoder.
+            let src = std::slice::from_raw_parts(self.bits, pixels * 4);
+            out.copy_from_slice(src);
             true
         }
     }
@@ -1144,14 +1358,43 @@ fn downscale_nearest(
     }
 }
 
+/// Roteia um frame de tiles: data channel WebRTC quando aberto,
+/// WebSocket (fallback) nos demais casos.
+/// `Err(true)` = canal de comandos fechado (encerrar a captura);
+/// `Err(false)` = descartado por backpressure (não confirmar hashes).
+#[cfg(windows)]
+fn route_frame(
+    commands: &mpsc::Sender<AgentCommand>,
+    webrtc: &Option<std::sync::Arc<webrtc::WebRtcSession>>,
+    payload: Vec<u8>,
+) -> Result<(), bool> {
+    if let Some(session) = webrtc {
+        if session.tiles_open() {
+            return if session.try_send_frame(payload) {
+                Ok(())
+            } else {
+                Err(false)
+            };
+        }
+    }
+    match commands.try_send(AgentCommand::Binary(payload)) {
+        Ok(()) => Ok(()),
+        Err(error) => Err(matches!(
+            error,
+            tokio::sync::mpsc::error::TrySendError::Closed(_)
+        )),
+    }
+}
+
 #[cfg(windows)]
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     quality: QualityPreset,
+    webrtc: Option<std::sync::Arc<webrtc::WebRtcSession>>,
 ) {
-    use std::io::{Cursor, Write as _};
+    use std::io::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
 
     let monitors = match xcap::Monitor::all() {
@@ -1191,6 +1434,15 @@ fn capture_loop(
     };
     let mut gdi = GdiCapture::new(width, height);
     let mut raw_frame: Vec<u8> = Vec::new();
+    // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
+    // xcap entrega RGBA. A extração RGB das tiles respeita isto.
+    let mut frame_bgra: bool;
+    // Qualidade degradada em cena pesada (fator < 1 / 4:2:0) não pode
+    // ficar na tela depois que a cena assenta: ~700 ms após o último
+    // frame pesado, um keyframe em qualidade cheia recompõe a imagem
+    // (antes só o keyframe periódico de 15 s fazia isso).
+    let mut refresh_pending = false;
+    let mut last_heavy: Option<std::time::Instant> = None;
     let mut hashes: Vec<u64> = Vec::new();
     let mut dirty_coords: Vec<(u32, u32)> = Vec::new();
 
@@ -1206,6 +1458,7 @@ fn capture_loop(
             Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
             None => false,
         };
+        frame_bgra = captured;
         if !captured {
             // Fallback xcap (GDI indisponível/falhou): captura nativa
             // + downscale manual rápido, nunca o resize da `image`.
@@ -1234,7 +1487,12 @@ fn capture_loop(
         st_width = width;
         let cols = width.div_ceil(tile_size);
         let rows = height.div_ceil(tile_size);
+        let refresh_due = refresh_pending
+            && last_heavy
+                .map(|t| t.elapsed() >= std::time::Duration::from_millis(700))
+                .unwrap_or(false);
         let keyframe = force_keyframe.load(Relaxed)
+            || refresh_due
             || last_keyframe.elapsed() >= std::time::Duration::from_secs(15)
             || previous_hashes.len() != (cols * rows) as usize;
         st_captures += 1;
@@ -1291,12 +1549,14 @@ fn capture_loop(
             // latência do client refletirem a taxa real de captura,
             // sem enviar pixel nenhum.
             previous_hashes.clone_from(&hashes);
-            match commands.try_send(AgentCommand::Binary(header(false, 0))) {
+            match route_frame(&commands, &webrtc, header(false, 0)) {
                 Ok(()) => st_heartbeats += 1,
-                Err(_) if commands.is_closed() => break,
-                Err(_) => {}
+                Err(true) => break,
+                Err(false) => {}
             }
-        } else if commands.max_capacity() - commands.capacity() >= 4 {
+        } else if !webrtc.as_ref().map(|s| s.tiles_open()).unwrap_or(false)
+            && commands.max_capacity() - commands.capacity() >= 4
+        {
             // Backpressure: rede/relay atrás do ritmo. Descarta o
             // frame SEM confirmar os hashes; a próxima captura
             // redetecta tudo que mudou em vez de enfileirar vídeo
@@ -1304,61 +1564,112 @@ fn capture_loop(
             st_dropped += 1;
         } else {
             let encode_started = std::time::Instant::now();
-            // Encode JPEG das tiles sujas em paralelo (uma thread
-            // por núcleo), caminho original pré-correção.
+            // Encode JPEG das tiles sujas em paralelo. Log de
+            // 2026-12-23 (1366×768, vídeo): encode 60–131 ms com
+            // 10–18 tiles era o gargalo que derrubava a captura pra
+            // 5,8–9,9/s, porque captura e encode são seriais na
+            // volta. Melhorias, medidas contra o encoder antigo:
+            // - crate `jpeg-encoder` com SIMD: ~3x mais rápido e
+            //   arquivos 17–28% menores na mesma qualidade;
+            // - extração RGB direta do frame BGRA/RGBA (sem tile
+            //   RGBA intermediária nem conversão RGBA→RGB do encoder);
+            // - 4:2:0 em cena pesada (dirty > 40%): menos ~17% de
+            //   tempo e ~14% de banda; cena leve segue 4:2:2, igual
+            //   a antes, pra texto não borrar;
+            // - balanceamento dinâmico entre threads (índice atômico):
+            //   os chunks fixos de antes deixavam uma thread com
+            //   5 tiles e outra com 2 em frame de 17.
             let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
-            let quality_factor = if dirty_ratio > 0.7 {
-                0.55
-            } else if dirty_ratio > 0.4 {
-                0.75
-            } else {
+            // Keyframe é a imagem de referência: sempre qualidade
+            // cheia e 4:2:2, mesmo com dirty = 100% (antes ele caía
+            // no fator degradado de cena pesada).
+            let quality_factor = if keyframe || dirty_ratio <= 0.4 {
                 1.0
+            } else if dirty_ratio > 0.7 {
+                0.55
+            } else {
+                0.75
             };
+            if quality_factor < 1.0 {
+                refresh_pending = true;
+                last_heavy = Some(std::time::Instant::now());
+            }
             let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+            let sampling = if !keyframe && dirty_ratio > 0.4 {
+                jpeg_encoder::SamplingFactor::R_4_2_0
+            } else {
+                jpeg_encoder::SamplingFactor::R_4_2_2
+            };
             let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
                 let x = col * tile_size;
                 let y = row * tile_size;
                 let w = tile_size.min(width - x);
                 let h = tile_size.min(height - y);
-                // Copia as linhas da tile do frame bruto (sem crop
-                // genérico da crate `image`).
-                let mut tile_raw = Vec::with_capacity((w * h * 4) as usize);
+                // Extrai a tile já em RGB (3 bytes/pixel), trocando
+                // B↔R só aqui quando o frame é BGRA (GDI).
+                let mut tile_rgb = Vec::with_capacity((w * h * 3) as usize);
                 for ty in 0..h {
                     let start = (((y + ty) * width + x) * 4) as usize;
-                    tile_raw.extend_from_slice(&raw_frame[start..start + (w * 4) as usize]);
+                    let line = &raw_frame[start..start + (w * 4) as usize];
+                    if frame_bgra {
+                        for px in line.chunks_exact(4) {
+                            tile_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                        }
+                    } else {
+                        for px in line.chunks_exact(4) {
+                            tile_rgb.extend_from_slice(&px[..3]);
+                        }
+                    }
                 }
-                let tile = image::RgbaImage::from_raw(w, h, tile_raw)?;
-                let mut jpeg = Vec::new();
-                let mut cursor = Cursor::new(&mut jpeg);
-                let encoder =
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, jpeg_quality);
-                match image::DynamicImage::ImageRgba8(tile).write_with_encoder(encoder) {
+                let mut jpeg = Vec::with_capacity((w * h / 8) as usize);
+                let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, jpeg_quality);
+                encoder.set_sampling_factor(sampling);
+                match encoder.encode(
+                    &tile_rgb,
+                    w as u16,
+                    h as u16,
+                    jpeg_encoder::ColorType::Rgb,
+                ) {
                     Ok(()) => Some((col, row, jpeg)),
                     Err(_) => None,
                 }
             };
-            let threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(dirty_coords.len().max(1));
-            let chunk = dirty_coords.len().div_ceil(threads);
-            let dirty: Vec<(u32, u32, Vec<u8>)> = std::thread::scope(|scope| {
-                let handles: Vec<_> = dirty_coords
-                    .chunks(chunk)
-                    .map(|coords| {
-                        scope.spawn(move || {
-                            coords
-                                .iter()
-                                .filter_map(|(col, row)| encode_tile(*col, *row))
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .flat_map(|h| h.join().unwrap_or_default())
+            let dirty: Vec<(u32, u32, Vec<u8>)> = if dirty_coords.len() <= 2 {
+                // Poucas tiles: sequencial, sem custo de spawn.
+                dirty_coords
+                    .iter()
+                    .filter_map(|(col, row)| encode_tile(*col, *row))
                     .collect()
-            });
+            } else {
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(dirty_coords.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..threads)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    let index = next.fetch_add(1, Relaxed);
+                                    let Some((col, row)) = dirty_coords.get(index) else {
+                                        break;
+                                    };
+                                    if let Some(tile) = encode_tile(*col, *row) {
+                                        local.push(tile);
+                                    }
+                                }
+                                local
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_default())
+                        .collect()
+                })
+            };
             st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
             st_dirty += dirty.len() as u64;
 
@@ -1374,7 +1685,7 @@ fn capture_loop(
                 payload.extend_from_slice(jpeg);
             }
             let payload_len = payload.len() as u64;
-            match commands.try_send(AgentCommand::Binary(payload)) {
+            match route_frame(&commands, &webrtc, payload) {
                 Ok(()) => {
                     st_sent += 1;
                     st_bytes += payload_len;
@@ -1386,10 +1697,14 @@ fn capture_loop(
                     if keyframe {
                         last_keyframe = std::time::Instant::now();
                         force_keyframe.store(false, Relaxed);
+                        // Keyframe enviado (qualidade cheia) recompõe
+                        // a imagem; se o frame cair por backpressure,
+                        // o refresh segue pendente pra próxima volta.
+                        refresh_pending = false;
                     }
                 }
-                Err(_) if commands.is_closed() => break,
-                Err(_) => st_dropped += 1,
+                Err(true) => break,
+                Err(false) => st_dropped += 1,
             }
         }
 
@@ -1453,6 +1768,7 @@ fn capture_loop(
     _stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _force_keyframe: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _quality: QualityPreset,
+    _webrtc: Option<std::sync::Arc<webrtc::WebRtcSession>>,
 ) {
 }
 
@@ -1590,8 +1906,38 @@ fn send_file_command_blocking(app: &AppHandle, command: FileCommand) {
     }
 }
 
-fn send_file_json(app: &AppHandle, fields: &[(&str, serde_json::Value)]) {
-    send_file_command(app, FileCommand::Text(file_message_json(fields)));
+fn webrtc_handle(app: &AppHandle) -> Option<std::sync::Arc<webrtc::WebRtcSession>> {
+    let state = app.try_state::<SharedState>()?;
+    let guard = state.lock().unwrap();
+    guard.webrtc.clone()
+}
+
+/// Transporte preferido para um pedido novo de arquivo: canal
+/// direto quando aberto, senão o WebSocket dedicado.
+fn preferred_file_transport(app: &AppHandle) -> FileTransport {
+    match webrtc_handle(app) {
+        Some(session) if session.files_open() => FileTransport::WebRtc,
+        _ => FileTransport::WebSocket,
+    }
+}
+
+/// Envia controle de arquivo pelo transporte da transferência. Se o
+/// canal direto caiu entre a decisão e o envio, cai pro WebSocket:
+/// o outro lado continua ouvindo lá e a transferência não some.
+fn send_file_json_via(
+    app: &AppHandle,
+    transport: FileTransport,
+    fields: &[(&str, serde_json::Value)],
+) {
+    let text = file_message_json(fields);
+    if transport == FileTransport::WebRtc {
+        if let Some(session) = webrtc_handle(app) {
+            if session.send_file_text(text.clone()) {
+                return;
+            }
+        }
+    }
+    send_file_command(app, FileCommand::Text(text));
 }
 
 /// Progresso na barra de sessão (layout 7b/7c): emite o evento e
@@ -1663,7 +2009,7 @@ fn start_file_channel(app: &AppHandle, session_id: &str) {
     let task = tauri::async_runtime::spawn(async move {
         let forward = tauri::async_runtime::spawn(async move {
             while let Some(event) = events_rx.recv().await {
-                handle_file_event(&app_handle, event);
+                handle_file_event(&app_handle, event, FileTransport::WebSocket);
             }
         });
         run_file_connection(credentials, session_id, events_tx, commands_rx).await;
@@ -1677,17 +2023,37 @@ fn stop_file_channel(app: &AppHandle) {
     let Some(state) = app.try_state::<SharedState>() else {
         return;
     };
-    let (incoming, outgoing) = {
+    let (pending, incoming, outgoing) = {
         let mut guard = state.lock().unwrap();
         if let Some(task) = guard.file_task.take() {
             task.abort();
         }
         guard.file_commands = None;
-        guard.pending_file = None;
-        (guard.incoming_file.take(), guard.outgoing_file.take())
+        let pending = guard.pending_file.take();
+        if let Some(p) = &pending {
+            remember_finished_transfer(
+                &mut guard,
+                &p.transfer_id,
+                &p.file_name,
+                p.file_size,
+                FinishedOutcome::Cancelled,
+            );
+        }
+        let incoming = guard.incoming_file.take();
+        if let Some(t) = &incoming {
+            remember_finished_transfer(
+                &mut guard,
+                &t.transfer_id,
+                &t.writer.file_name.clone(),
+                t.writer.expected_size,
+                FinishedOutcome::Cancelled,
+            );
+        }
+        (pending, incoming, guard.outgoing_file.take())
     };
-    if let Some((_, writer)) = incoming {
-        writer.cleanup_failed();
+    drop(pending);
+    if let Some(incoming) = incoming {
+        incoming.writer.cleanup_failed();
     }
     if let Some(outgoing) = outgoing {
         outgoing
@@ -1696,9 +2062,10 @@ fn stop_file_channel(app: &AppHandle) {
     }
 }
 
-fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str) {
-    send_file_json(
+fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str, transport: FileTransport) {
+    send_file_json_via(
         app,
+        transport,
         &[
             ("type", serde_json::json!("FILE_TRANSFER_REJECT")),
             ("transferId", serde_json::json!(transfer_id)),
@@ -1707,7 +2074,7 @@ fn reject_file(app: &AppHandle, transfer_id: &str, reason: &str) {
     );
 }
 
-fn handle_file_event(app: &AppHandle, event: FileEvent) {
+fn handle_file_event(app: &AppHandle, event: FileEvent, transport: FileTransport) {
     match event {
         FileEvent::Message(FileMessage::ChannelReady) => {
             eprintln!("[agent] canal de arquivos pronto");
@@ -1717,74 +2084,203 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
             file_name,
             file_size,
             sha256,
+            chunk_offset,
         }) => {
-            if !is_valid_file_name(&file_name) || file_size == 0 {
-                reject_file(app, &transfer_id, "Invalid file metadata");
-                return;
+            // Idempotência: o client mantém o mesmo transferId no
+            // envio pendente (memória + IndexedDB). Se a conexão
+            // recarregar depois do pedido — seletor aberto por
+            // muito tempo no celular — o pedido repetido NÃO abre
+            // consentimento de novo nem baixa de novo: ele só
+            // atualiza o transporte e recebe o estado atual.
+            enum RequestAction {
+                Consent(u64),
+                DuplicatePending,
+                Resume { received: u64 },
+                Finished(FinishedFileTransfer),
+                RejectBusy,
+                RejectInvalid,
+                RejectConflict,
             }
-            let timeout = {
+            let action = {
                 let state = app.state::<SharedState>();
                 let mut guard = state.lock().unwrap();
-                if guard.pending_file.is_some() || guard.incoming_file.is_some() {
-                    drop(guard);
-                    reject_file(app, &transfer_id, "Outra transferência em andamento");
-                    return;
-                }
-                guard.pending_file = Some(PendingFile {
-                    transfer_id: transfer_id.clone(),
-                    file_name,
-                    file_size,
-                    sha256,
-                });
-                guard.settings.consent_timeout_seconds
-            };
-            open_window(app, "file-consent");
-            let _ = app.emit("file-consent-request", ());
-            // Recusa automática silenciosa (sem contagem na tela).
-            let app_handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(timeout)).await;
-                let expired = {
-                    let Some(state) = app_handle.try_state::<SharedState>() else {
-                        return;
-                    };
-                    let mut guard = state.lock().unwrap();
-                    if guard
-                        .pending_file
-                        .as_ref()
-                        .map(|p| p.transfer_id == transfer_id)
-                        .unwrap_or(false)
-                    {
-                        guard.pending_file = None;
-                        true
+                if let Some(pending) = guard.pending_file.as_mut() {
+                    if pending.transfer_id == transfer_id {
+                        if pending.file_name != file_name || pending.file_size != file_size {
+                            RequestAction::RejectConflict
+                        } else {
+                            pending.transport = transport;
+                            pending.chunk_offset = chunk_offset;
+                            RequestAction::DuplicatePending
+                        }
+                    } else if !is_valid_file_name(&file_name) || file_size == 0 {
+                        RequestAction::RejectInvalid
                     } else {
-                        false
+                        RequestAction::RejectBusy
                     }
-                };
-                if expired {
-                    close_window(&app_handle, "file-consent");
-                    reject_file(&app_handle, &transfer_id, "Tempo esgotado");
+                } else if let Some(incoming) = guard.incoming_file.as_mut() {
+                    if incoming.transfer_id == transfer_id {
+                        if incoming.writer.file_name != file_name
+                            || incoming.writer.expected_size != file_size
+                        {
+                            RequestAction::RejectConflict
+                        } else {
+                            incoming.transport = transport;
+                            incoming.chunk_offset = chunk_offset;
+                            RequestAction::Resume {
+                                received: incoming.writer.received(),
+                            }
+                        }
+                    } else if !is_valid_file_name(&file_name) || file_size == 0 {
+                        RequestAction::RejectInvalid
+                    } else {
+                        RequestAction::RejectBusy
+                    }
+                } else if let Some(record) = finished_transfer(&guard, &transfer_id) {
+                    if record.file_name != file_name || record.file_size != file_size {
+                        RequestAction::RejectConflict
+                    } else {
+                        RequestAction::Finished(record)
+                    }
+                } else if !is_valid_file_name(&file_name) || file_size == 0 {
+                    remember_finished_transfer(
+                        &mut guard,
+                        &transfer_id,
+                        &file_name,
+                        file_size,
+                        FinishedOutcome::Rejected("Invalid file metadata".to_string()),
+                    );
+                    RequestAction::RejectInvalid
+                } else {
+                    guard.pending_file = Some(PendingFile {
+                        transfer_id: transfer_id.clone(),
+                        file_name,
+                        file_size,
+                        sha256,
+                        transport,
+                        chunk_offset,
+                    });
+                    RequestAction::Consent(guard.settings.consent_timeout_seconds)
                 }
-            });
+            };
+            match action {
+                RequestAction::DuplicatePending => {
+                    eprintln!(
+                        "[agent] pedido de arquivo repetido ({transfer_id}): consentimento já aberto, sem duplicar"
+                    );
+                    // Só reabre se a janela sumiu (ex.: fechada à
+                    // força); com ela aberta, nada aparece de novo.
+                    if app.get_webview_window("file-consent").is_none() {
+                        open_window(app, "file-consent");
+                        let _ = app.emit("file-consent-request", ());
+                    }
+                }
+                RequestAction::Resume { received } => {
+                    eprintln!(
+                        "[agent] retomando download {transfer_id} de {received} bytes, sem novo consentimento"
+                    );
+                    send_file_json_via(
+                        app,
+                        transport,
+                        &[
+                            ("type", serde_json::json!("FILE_TRANSFER_ACCEPT")),
+                            ("transferId", serde_json::json!(transfer_id)),
+                            ("receivedBytes", serde_json::json!(received)),
+                            ("chunkOffset", serde_json::json!(chunk_offset)),
+                        ],
+                    );
+                }
+                RequestAction::Finished(record) => {
+                    eprintln!(
+                        "[agent] pedido repetido de transferência encerrada ({transfer_id}): reenviando desfecho"
+                    );
+                    send_finished_outcome(app, &record, transport);
+                }
+                RequestAction::RejectBusy => {
+                    reject_file(app, &transfer_id, "Outra transferência em andamento", transport);
+                }
+                RequestAction::RejectInvalid => {
+                    reject_file(app, &transfer_id, "Invalid file metadata", transport);
+                }
+                RequestAction::RejectConflict => {
+                    reject_file(app, &transfer_id, "Transferência conflitante", transport);
+                }
+                RequestAction::Consent(timeout) => {
+                    open_window(app, "file-consent");
+                    let _ = app.emit("file-consent-request", ());
+                    // Recusa automática silenciosa (sem contagem na tela).
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(timeout)).await;
+                        let expired = {
+                            let Some(state) = app_handle.try_state::<SharedState>() else {
+                                return;
+                            };
+                            let mut guard = state.lock().unwrap();
+                            match guard.pending_file.take() {
+                                Some(p) if p.transfer_id == transfer_id => {
+                                    remember_finished_transfer(
+                                        &mut guard,
+                                        &p.transfer_id,
+                                        &p.file_name,
+                                        p.file_size,
+                                        FinishedOutcome::Rejected("Tempo esgotado".to_string()),
+                                    );
+                                    Some(p.transport)
+                                }
+                                other => {
+                                    guard.pending_file = other;
+                                    None
+                                }
+                            }
+                        };
+                        if let Some(expired_transport) = expired {
+                            close_window(&app_handle, "file-consent");
+                            reject_file(
+                                &app_handle,
+                                &transfer_id,
+                                "Tempo esgotado",
+                                expired_transport,
+                            );
+                        }
+                    });
+                }
+            }
         }
-        FileEvent::Message(FileMessage::Accept { transfer_id }) => {
+        FileEvent::Message(FileMessage::Accept {
+            transfer_id,
+            received_bytes,
+            chunk_offset,
+        }) => {
             let outgoing = {
                 let state = app.state::<SharedState>();
-                let guard = state.lock().unwrap();
-                guard
-                    .outgoing_file
-                    .as_ref()
-                    .filter(|o| o.transfer_id == transfer_id)
-                    .map(|o| {
-                        (
+                let mut guard = state.lock().unwrap();
+                match guard.outgoing_file.as_mut() {
+                    Some(o) if o.transfer_id == transfer_id && !o.streaming => {
+                        o.streaming = true;
+                        o.transport = transport;
+                        o.chunk_offset = chunk_offset;
+                        o.cancelled
+                            .store(false, std::sync::atomic::Ordering::Relaxed);
+                        Some((
                             o.path.clone(),
                             o.file_name.clone(),
                             o.file_size,
                             o.cancelled.clone(),
-                        )
-                    })
+                            o.transport,
+                            o.chunk_offset,
+                        ))
+                    }
+                    Some(o) if o.transfer_id == transfer_id => {
+                        eprintln!("[agent] aceite repetido ({transfer_id}) ignorado: já enviando");
+                        None
+                    }
+                    _ => None,
+                }
             };
-            if let Some((path, file_name, file_size, cancelled)) = outgoing {
+            if let Some((path, file_name, file_size, cancelled, outgoing_transport, use_offset)) =
+                outgoing
+            {
                 let app_handle = app.clone();
                 std::thread::spawn(move || {
                     stream_outgoing_file(
@@ -1794,6 +2290,9 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
                         &file_name,
                         file_size,
                         &cancelled,
+                        outgoing_transport,
+                        received_bytes.min(file_size),
+                        use_offset,
                     );
                 });
             }
@@ -1824,13 +2323,25 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
             }
         }
         FileEvent::Message(FileMessage::Cancel { transfer_id }) => {
-            cancel_transfer_local(app, &transfer_id, false);
+            // Cancelamento repetido de transferência já encerrada
+            // recebe o desfecho (ex.: arquivo já salvo), sem efeito
+            // colateral.
+            let finished = {
+                let state = app.state::<SharedState>();
+                let guard = state.lock().unwrap();
+                finished_transfer(&guard, &transfer_id)
+            };
+            if let Some(record) = finished {
+                send_finished_outcome(app, &record, transport);
+            } else {
+                cancel_transfer_local(app, &transfer_id, false);
+            }
         }
         FileEvent::Message(FileMessage::Complete {
             transfer_id,
             sha256,
         }) => {
-            finish_incoming_file(app, &transfer_id, &sha256);
+            finish_incoming_file(app, &transfer_id, &sha256, transport);
         }
         FileEvent::Message(FileMessage::Error { message }) => {
             eprintln!("[agent] erro no canal de arquivos: {message}");
@@ -1841,91 +2352,250 @@ fn handle_file_event(app: &AppHandle, event: FileEvent) {
         }
         FileEvent::Closed => {
             eprintln!("[agent] canal de arquivos fechado");
+            // Download parcial fica retido para retomada com o
+            // mesmo transferId; expira se ninguém voltar.
+            let snapshot = {
+                let state = app.state::<SharedState>();
+                let guard = state.lock().unwrap();
+                guard
+                    .incoming_file
+                    .as_ref()
+                    .map(|t| (t.transfer_id.clone(), t.writer.received()))
+            };
+            if let Some((transfer_id, received)) = snapshot {
+                schedule_retained_transfer_expiry(app, transfer_id, Some(received));
+            }
         }
     }
 }
 
 fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
-    let Some((id_bytes, data)) = split_chunk_frame(frame) else {
-        return;
-    };
-    let transfer_id = uuid_string(&id_bytes);
-    let progress = {
+    // O formato depende do que foi negociado no REQUEST: com
+    // chunkOffset, o frame traz a posição dos dados e chunk
+    // repetido após reconexão é ignorado; sem, formato antigo.
+    let chunk_offset = {
         let state = app.state::<SharedState>();
-        let mut guard = state.lock().unwrap();
-        let Some((active_id, writer)) = guard.incoming_file.as_mut() else {
+        let guard = state.lock().unwrap();
+        guard
+            .incoming_file
+            .as_ref()
+            .map(|t| t.chunk_offset)
+            .unwrap_or(false)
+    };
+    let (transfer_id, offset, data): (String, Option<u64>, &[u8]) = if chunk_offset {
+        let Some((id_bytes, offset, data)) = split_chunk_frame_with_offset(frame) else {
             return;
         };
-        if *active_id != transfer_id {
+        (uuid_string(&id_bytes), Some(offset), data)
+    } else {
+        let Some((id_bytes, data)) = split_chunk_frame(frame) else {
+            return;
+        };
+        (uuid_string(&id_bytes), None, data)
+    };
+    enum ChunkOutcome {
+        Progress(String, u64, u64),
+        Duplicate,
+        Gap { received: u64, transport: FileTransport },
+        Failed(String, u64, FileTransport, String),
+        Ignored,
+    }
+    let outcome = {
+        let state = app.state::<SharedState>();
+        let mut guard = state.lock().unwrap();
+        let Some(incoming) = guard.incoming_file.as_mut() else {
+            return;
+        };
+        if incoming.transfer_id != transfer_id {
             return;
         }
-        match writer.write_chunk(data) {
-            Ok(()) => Some((
-                writer.file_name.clone(),
-                writer.received(),
-                writer.expected_size,
-            )),
+        let result = match offset {
+            Some(offset) => incoming.writer.write_chunk_at(offset, data),
+            None => incoming.writer.write_chunk(data).map(|_| true),
+        };
+        match result {
+            Ok(true) => ChunkOutcome::Progress(
+                incoming.writer.file_name.clone(),
+                incoming.writer.received(),
+                incoming.writer.expected_size,
+            ),
+            Ok(false) => ChunkOutcome::Duplicate,
+            Err(error) if error.to_string().contains("lacuna") => {
+                let received = incoming.writer.received();
+                let transport = incoming.transport;
+                let due = incoming
+                    .last_gap_resume_at
+                    .map(|at| at.elapsed() >= std::time::Duration::from_secs(1))
+                    .unwrap_or(true);
+                if due {
+                    incoming.last_gap_resume_at = Some(std::time::Instant::now());
+                    ChunkOutcome::Gap { received, transport }
+                } else {
+                    ChunkOutcome::Ignored
+                }
+            }
             Err(error) => {
-                let (_, writer) = guard.incoming_file.take().unwrap();
-                let file_name = writer.file_name.clone();
-                let total = writer.expected_size;
-                writer.cleanup_failed();
-                drop(guard);
-                emit_progress(
-                    app,
+                let incoming = guard.incoming_file.take().unwrap();
+                let file_name = incoming.writer.file_name.clone();
+                let total = incoming.writer.expected_size;
+                let transport = incoming.transport;
+                remember_finished_transfer(
+                    &mut guard,
+                    &transfer_id,
                     &file_name,
-                    true,
-                    0,
                     total,
-                    true,
-                    false,
-                    Some("Erro ao gravar o arquivo"),
+                    FinishedOutcome::Cancelled,
                 );
-                eprintln!("[agent] erro gravando chunk: {error}");
-                send_file_json(
-                    app,
-                    &[
-                        ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
-                        ("transferId", serde_json::json!(transfer_id)),
-                    ],
-                );
-                return;
+                incoming.writer.cleanup_failed();
+                ChunkOutcome::Failed(file_name, total, transport, error.to_string())
             }
         }
     };
-    if let Some((file_name, received, total)) = progress {
-        emit_progress(app, &file_name, true, received, total, false, false, None);
+    match outcome {
+        ChunkOutcome::Progress(file_name, received, total) => {
+            let should_emit = {
+                let state = app.state::<SharedState>();
+                let mut guard = state.lock().unwrap();
+                let due = guard
+                    .last_file_progress_emit
+                    .map(|at| at.elapsed() >= std::time::Duration::from_millis(200))
+                    .unwrap_or(true);
+                if due || received >= total {
+                    guard.last_file_progress_emit = Some(std::time::Instant::now());
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_emit {
+                emit_progress(app, &file_name, true, received, total, false, false, None);
+            }
+        }
+        ChunkOutcome::Duplicate => {
+            // Chunk repetido da retomada: já está no arquivo.
+        }
+        ChunkOutcome::Gap { received, transport } => {
+            eprintln!(
+                "[agent] lacuna no download {transfer_id}: pedindo retomada de {received} bytes"
+            );
+            send_file_json_via(
+                app,
+                transport,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_ACCEPT")),
+                    ("transferId", serde_json::json!(transfer_id)),
+                    ("receivedBytes", serde_json::json!(received)),
+                    ("chunkOffset", serde_json::json!(true)),
+                ],
+            );
+        }
+        ChunkOutcome::Failed(file_name, total, transport, error) => {
+            emit_progress(
+                app,
+                &file_name,
+                true,
+                0,
+                total,
+                true,
+                false,
+                Some("Erro ao gravar o arquivo"),
+            );
+            eprintln!("[agent] erro gravando chunk: {error}");
+            send_file_json_via(
+                app,
+                transport,
+                &[
+                    ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
+                    ("transferId", serde_json::json!(transfer_id)),
+                ],
+            );
+        }
+        ChunkOutcome::Ignored => {}
     }
 }
 
-fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) {
-    let incoming = {
+fn finish_incoming_file(
+    app: &AppHandle,
+    transfer_id: &str,
+    final_sha256: &str,
+    transport: FileTransport,
+) {
+    // Verificação e registro do desfecho sob o mesmo lock: pedido
+    // repetido durante a verificação espera e encontra o
+    // desfecho registrado, nunca um estado vazio que abriria
+    // consentimento de novo.
+    enum FinishOutcome {
+        Done {
+            file_name: String,
+            total: u64,
+            transport: FileTransport,
+            result: Result<std::path::PathBuf, String>,
+        },
+        AlreadyFinished(FinishedFileTransfer),
+        Unknown,
+    }
+    let outcome = {
         let state = app.state::<SharedState>();
         let mut guard = state.lock().unwrap();
         match guard.incoming_file.take() {
-            Some((id, writer)) if id == transfer_id => Some(writer),
+            Some(t) if t.transfer_id == transfer_id => {
+                let file_name = t.writer.file_name.clone();
+                let total = t.writer.expected_size;
+                let transport = t.transport;
+                let result = t.writer.finish_and_verify_with(final_sha256);
+                remember_finished_transfer(
+                    &mut guard,
+                    transfer_id,
+                    &file_name,
+                    total,
+                    match &result {
+                        Ok(_) => FinishedOutcome::Received,
+                        Err(reason) => FinishedOutcome::Failed(reason.clone()),
+                    },
+                );
+                FinishOutcome::Done {
+                    file_name,
+                    total,
+                    transport,
+                    result,
+                }
+            }
             other => {
                 guard.incoming_file = other;
-                None
+                match finished_transfer(&guard, transfer_id) {
+                    Some(record) => FinishOutcome::AlreadyFinished(record),
+                    None => FinishOutcome::Unknown,
+                }
             }
         }
     };
-    let Some(writer) = incoming else {
-        return;
+    let (file_name, total, transport, result) = match outcome {
+        FinishOutcome::Done {
+            file_name,
+            total,
+            transport,
+            result,
+        } => (file_name, total, transport, result),
+        FinishOutcome::AlreadyFinished(record) => {
+            // COMPLETE repetido (confirmação perdida na
+            // reconexão): reenvia o desfecho, sem baixar de novo.
+            send_finished_outcome(app, &record, transport);
+            return;
+        }
+        FinishOutcome::Unknown => return,
     };
-    let file_name = writer.file_name.clone();
-    let total = writer.expected_size;
     let session_id = {
         let state = app.state::<SharedState>();
         let guard = state.lock().unwrap();
         guard.active_session.clone().unwrap_or_default()
     };
-    match writer.finish_and_verify_with(final_sha256) {
+    match result {
         Ok(saved) => {
             eprintln!("[agent] arquivo salvo: {}", saved.display());
             emit_progress(app, &file_name, true, total, total, true, true, None);
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_RECEIVED")),
                     ("remoteSessionId", serde_json::json!(session_id)),
@@ -1945,8 +2615,9 @@ fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) 
                 false,
                 Some("Falha na verificação"),
             );
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_FAILED")),
                     ("remoteSessionId", serde_json::json!(session_id)),
@@ -1961,13 +2632,20 @@ fn finish_incoming_file(app: &AppHandle, transfer_id: &str, final_sha256: &str) 
 /// Cancela a transferência ativa (nos dois sentidos). `notify_peer`
 /// avisa o outro lado quando o cancelamento partiu daqui.
 fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) {
-    let (incoming, outgoing) = {
+    let (pending, incoming, outgoing) = {
         let Some(state) = app.try_state::<SharedState>() else {
             return;
         };
         let mut guard = state.lock().unwrap();
+        let pending = match guard.pending_file.take() {
+            Some(p) if p.transfer_id == transfer_id => Some(p),
+            other => {
+                guard.pending_file = other;
+                None
+            }
+        };
         let incoming = match guard.incoming_file.take() {
-            Some((id, writer)) if id == transfer_id => Some(writer),
+            Some(t) if t.transfer_id == transfer_id => Some(t),
             other => {
                 guard.incoming_file = other;
                 None
@@ -1980,12 +2658,36 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
                 None
             }
         };
-        (incoming, outgoing)
+        if let Some(p) = &pending {
+            remember_finished_transfer(
+                &mut guard,
+                &p.transfer_id,
+                &p.file_name,
+                p.file_size,
+                FinishedOutcome::Cancelled,
+            );
+        }
+        if let Some(t) = &incoming {
+            remember_finished_transfer(
+                &mut guard,
+                &t.transfer_id,
+                &t.writer.file_name.clone(),
+                t.writer.expected_size,
+                FinishedOutcome::Cancelled,
+            );
+        }
+        (pending, incoming, outgoing)
     };
-    if let Some(writer) = incoming {
-        let file_name = writer.file_name.clone();
-        let total = writer.expected_size;
-        writer.cleanup_failed();
+    let mut notify_transport = preferred_file_transport(app);
+    if let Some(pending) = pending {
+        notify_transport = pending.transport;
+        close_window(app, "file-consent");
+    }
+    if let Some(incoming) = incoming {
+        notify_transport = incoming.transport;
+        let file_name = incoming.writer.file_name.clone();
+        let total = incoming.writer.expected_size;
+        incoming.writer.cleanup_failed();
         emit_progress(
             app,
             &file_name,
@@ -1998,6 +2700,7 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
         );
     }
     if let Some(outgoing) = outgoing {
+        notify_transport = outgoing.transport;
         outgoing
             .cancelled
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2013,14 +2716,156 @@ fn cancel_transfer_local(app: &AppHandle, transfer_id: &str, notify_peer: bool) 
         );
     }
     if notify_peer {
-        send_file_json(
+        send_file_json_via(
             app,
+            notify_transport,
             &[
                 ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
                 ("transferId", serde_json::json!(transfer_id)),
             ],
         );
     }
+}
+
+/// Canal direto de arquivos caiu (peer falhou/fechou ou foi
+/// substituído): limpa só o que estava nele. O client mantém o
+/// arquivo pendente e reenvia pelo WebSocket (ou pelo canal direto
+/// quando ele voltar), sem esbarrar em transferência fantasma.
+/// Canal direto de arquivos caiu (peer falhou/fechou ou foi
+/// substituído): a transferência NÃO é apagada. Consentimento
+/// aberto continua aberto e o download parcial continua no disco:
+/// quando o client voltar (reconexão/reload dentro da graça) com
+/// o mesmo transferId, ele retoma sem novo consentimento e sem
+/// baixar de novo. Só expira se ninguém retomar em 180s — aí vira
+/// cancelada registrada e o pedido repetido recebe o desfecho.
+fn handle_webrtc_files_closed(app: &AppHandle) {
+    let (pending_id, incoming_snapshot, outgoing_id) = {
+        let Some(state) = app.try_state::<SharedState>() else {
+            return;
+        };
+        let mut guard = state.lock().unwrap();
+        let pending_id = guard
+            .pending_file
+            .as_ref()
+            .filter(|p| p.transport == FileTransport::WebRtc)
+            .map(|p| p.transfer_id.clone());
+        let incoming_snapshot = guard
+            .incoming_file
+            .as_ref()
+            .filter(|t| t.transport == FileTransport::WebRtc)
+            .map(|t| (t.transfer_id.clone(), t.writer.received()));
+        let outgoing_id = match guard.outgoing_file.as_mut() {
+            Some(o) if o.transport == FileTransport::WebRtc => {
+                // Para o stream atual; o registro fica para a
+                // retomada pelo aceite repetido com receivedBytes.
+                o.cancelled
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                Some(o.transfer_id.clone())
+            }
+            _ => None,
+        };
+        (pending_id, incoming_snapshot, outgoing_id)
+    };
+    if pending_id.is_some() || incoming_snapshot.is_some() {
+        eprintln!(
+            "[agent] canal direto de arquivos caiu; transferência mantida para retomada sem novo consentimento"
+        );
+    }
+    if let Some((transfer_id, received)) = incoming_snapshot {
+        schedule_retained_transfer_expiry(app, transfer_id, Some(received));
+    }
+    if let Some(transfer_id) = outgoing_id {
+        schedule_retained_transfer_expiry(app, transfer_id, None);
+    }
+}
+
+/// Expira transferência retida após queda do canal direto se
+/// ninguém retomar: sem isso, download abandonado bloquearia
+/// transferências novas para sempre.
+fn schedule_retained_transfer_expiry(
+    app: &AppHandle,
+    transfer_id: String,
+    received_snapshot: Option<u64>,
+) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(180)).await;
+        let Some(state) = app_handle.try_state::<SharedState>() else {
+            return;
+        };
+        let (incoming, outgoing) = {
+            let mut guard = state.lock().unwrap();
+            let webrtc_files_open = guard
+                .webrtc
+                .as_ref()
+                .map(|session| session.files_open())
+                .unwrap_or(false);
+            // Retomado pelo canal direto e ele continua aberto:
+            // não expira. Nos outros casos, só expira se nada
+            // chegou desde a queda (snapshot igual).
+            if webrtc_files_open
+                && guard
+                    .incoming_file
+                    .as_ref()
+                    .map(|t| t.transport == FileTransport::WebRtc)
+                    .unwrap_or(false)
+            {
+                return;
+            }
+            let incoming = match guard.incoming_file.take() {
+                Some(t)
+                    if t.transfer_id == transfer_id
+                        && received_snapshot == Some(t.writer.received()) =>
+                {
+                    remember_finished_transfer(
+                        &mut guard,
+                        &t.transfer_id,
+                        &t.writer.file_name.clone(),
+                        t.writer.expected_size,
+                        FinishedOutcome::Cancelled,
+                    );
+                    Some(t)
+                }
+                other => {
+                    guard.incoming_file = other;
+                    None
+                }
+            };
+            let outgoing = match guard.outgoing_file.take() {
+                Some(o)
+                    if o.transfer_id == transfer_id && !o.streaming =>
+                {
+                    Some(o)
+                }
+                other => {
+                    guard.outgoing_file = other;
+                    None
+                }
+            };
+            (incoming, outgoing)
+        };
+        if let Some(incoming) = incoming {
+            eprintln!("[agent] download retido expirou sem retomada: {transfer_id}");
+            let file_name = incoming.writer.file_name.clone();
+            let total = incoming.writer.expected_size;
+            incoming.writer.cleanup_failed();
+            emit_progress(
+                &app_handle,
+                &file_name,
+                true,
+                0,
+                total,
+                true,
+                false,
+                Some("Conexão interrompida"),
+            );
+        }
+        if let Some(outgoing) = outgoing {
+            outgoing
+                .cancelled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
 }
 
 fn stream_outgoing_file(
@@ -2030,6 +2875,9 @@ fn stream_outgoing_file(
     file_name: &str,
     file_size: u64,
     cancelled: &std::sync::atomic::AtomicBool,
+    transport: FileTransport,
+    resume_offset: u64,
+    chunk_offset: bool,
 ) {
     use std::io::Read;
     let id_bytes = parse_uuid_bytes(transfer_id).unwrap_or([0u8; 16]);
@@ -2047,36 +2895,82 @@ fn stream_outgoing_file(
                 break;
             }
             hasher.update(&buffer[..read]);
-            send_file_command_blocking(
-                app,
-                FileCommand::Binary(chunk_frame(&id_bytes, &buffer[..read])),
-            );
-            sent += read as u64;
+            // Retomada: o hash cobre o arquivo inteiro, mas só o
+            // que falta é enviado (offset negociado no aceite).
+            let chunk_start = sent;
+            let chunk_end = sent + read as u64;
+            if chunk_end > resume_offset {
+                let skip = resume_offset.saturating_sub(chunk_start) as usize;
+                let data = &buffer[skip..read];
+                let data_offset = chunk_start + skip as u64;
+                if transport == FileTransport::WebRtc {
+                    // O teto negociado do SCTP pode ser 64 KB ou menos:
+                    // o chunk de 256 KB vai em sub-frames de 64 KB com o
+                    // mesmo header, fragmentados em ≤16 KB no envio
+                    // (webrtc.rs); o outro lado só concatena os dados,
+                    // hash inalterado.
+                    let session = webrtc_handle(app).ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "canal direto caiu")
+                    })?;
+                    let mut sub_offset = data_offset;
+                    for sub in data.chunks(64 * 1024) {
+                        let frame = if chunk_offset {
+                            chunk_frame_with_offset(&id_bytes, sub_offset, sub)
+                        } else {
+                            chunk_frame(&id_bytes, sub)
+                        };
+                        if !session.send_file_binary_blocking(frame) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "canal direto caiu",
+                            ));
+                        }
+                        sub_offset += sub.len() as u64;
+                    }
+                } else {
+                    let frame = if chunk_offset {
+                        chunk_frame_with_offset(&id_bytes, data_offset, data)
+                    } else {
+                        chunk_frame(&id_bytes, data)
+                    };
+                    send_file_command_blocking(app, FileCommand::Binary(frame));
+                }
+            }
+            sent = chunk_end;
             emit_progress(app, file_name, false, sent, file_size, false, false, None);
             std::thread::sleep(std::time::Duration::from_millis(CHUNK_PACE_MS));
         }
         Ok(())
     })();
+    let was_cancelled = cancelled.load(std::sync::atomic::Ordering::Relaxed);
+    let channel_dropped = matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe);
     {
         if let Some(state) = app.try_state::<SharedState>() {
             let mut guard = state.lock().unwrap();
-            if guard
-                .outgoing_file
-                .as_ref()
-                .map(|o| o.transfer_id == transfer_id)
-                .unwrap_or(false)
-            {
-                guard.outgoing_file = None;
+            let retain = was_cancelled || channel_dropped;
+            match guard.outgoing_file.as_mut() {
+                Some(o) if o.transfer_id == transfer_id && retain => {
+                    // Queda do canal: registro fica para a retomada
+                    // pelo aceite repetido com receivedBytes.
+                    o.streaming = false;
+                    o.cancelled
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+                Some(o) if o.transfer_id == transfer_id => {
+                    guard.outgoing_file = None;
+                }
+                _ => {}
             }
         }
     }
-    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+    if was_cancelled {
         return; // o cancelamento já mostrou o estado final
     }
     match result {
         Ok(()) => {
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_COMPLETE")),
                     ("transferId", serde_json::json!(transfer_id)),
@@ -2084,6 +2978,22 @@ fn stream_outgoing_file(
                 ],
             );
             emit_progress(app, file_name, false, sent, file_size, true, true, None);
+        }
+        Err(_error) if channel_dropped => {
+            // Sem CANCEL: o client retoma pelo aceite repetido e o
+            // envio continua de onde parou, sem duplicar download.
+            eprintln!("[agent] envio interrompido pela queda do canal; aguardando retomada");
+            emit_progress(
+                app,
+                file_name,
+                false,
+                sent,
+                file_size,
+                false,
+                false,
+                Some("Conexão interrompida"),
+            );
+            schedule_retained_transfer_expiry(app, transfer_id.to_string(), None);
         }
         Err(error) => {
             eprintln!("[agent] erro enviando arquivo: {error}");
@@ -2097,8 +3007,9 @@ fn stream_outgoing_file(
                 false,
                 Some("Erro ao enviar"),
             );
-            send_file_json(
+            send_file_json_via(
                 app,
+                transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_CANCEL")),
                     ("transferId", serde_json::json!(transfer_id)),
@@ -2155,35 +3066,95 @@ async fn file_consent_response(
     app: AppHandle,
     state: State<'_, SharedState>,
 ) -> Result<(), String> {
-    let pending = {
+    // Transição pendente → aceito/recusado atômica sob o lock:
+    // pedido repetido durante a resposta encontra o estado novo
+    // (incoming ou desfecho registrado), nunca um vazio que
+    // abriria consentimento de novo.
+    enum ConsentOutcome {
+        Accepted(PendingFile),
+        Rejected(PendingFile),
+        CreateFailed(PendingFile, String),
+        None,
+    }
+    let outcome = {
         let mut guard = state.lock().unwrap();
-        guard.pending_file.take()
+        match guard.pending_file.take() {
+            None => ConsentOutcome::None,
+            Some(pending) if !accept => {
+                remember_finished_transfer(
+                    &mut guard,
+                    &pending.transfer_id,
+                    &pending.file_name,
+                    pending.file_size,
+                    FinishedOutcome::Rejected("User declined file transfer".to_string()),
+                );
+                ConsentOutcome::Rejected(pending)
+            }
+            Some(pending) => {
+                match IncomingFileWriter::new(
+                    &pending.transfer_id,
+                    &pending.file_name,
+                    pending.file_size,
+                    &pending.sha256,
+                    &downloads_dir(),
+                ) {
+                    Ok(writer) => {
+                        guard.incoming_file = Some(IncomingTransfer {
+                            transfer_id: pending.transfer_id.clone(),
+                            writer,
+                            transport: pending.transport,
+                            chunk_offset: pending.chunk_offset,
+                            last_gap_resume_at: None,
+                        });
+                        ConsentOutcome::Accepted(pending)
+                    }
+                    Err(error) => {
+                        remember_finished_transfer(
+                            &mut guard,
+                            &pending.transfer_id,
+                            &pending.file_name,
+                            pending.file_size,
+                            FinishedOutcome::Rejected(
+                                "Failed to create local file".to_string(),
+                            ),
+                        );
+                        ConsentOutcome::CreateFailed(pending, error.to_string())
+                    }
+                }
+            }
+        }
     };
     close_window(&app, "file-consent");
-    let Some(pending) = pending else {
-        return Ok(());
-    };
-    if !accept {
-        reject_file(&app, &pending.transfer_id, "User declined file transfer");
-        return Ok(());
-    }
-    match IncomingFileWriter::new(
-        &pending.transfer_id,
-        &pending.file_name,
-        pending.file_size,
-        &pending.sha256,
-        &downloads_dir(),
-    ) {
-        Ok(writer) => {
-            {
-                let mut guard = state.lock().unwrap();
-                guard.incoming_file = Some((pending.transfer_id.clone(), writer));
-            }
-            send_file_json(
+    match outcome {
+        ConsentOutcome::None => Ok(()),
+        ConsentOutcome::Rejected(pending) => {
+            reject_file(
                 &app,
+                &pending.transfer_id,
+                "User declined file transfer",
+                pending.transport,
+            );
+            Ok(())
+        }
+        ConsentOutcome::CreateFailed(pending, error) => {
+            eprintln!("[agent] não foi possível preparar o destino: {error}");
+            reject_file(
+                &app,
+                &pending.transfer_id,
+                "Failed to create local file",
+                pending.transport,
+            );
+            Ok(())
+        }
+        ConsentOutcome::Accepted(pending) => {
+            send_file_json_via(
+                &app,
+                pending.transport,
                 &[
                     ("type", serde_json::json!("FILE_TRANSFER_ACCEPT")),
                     ("transferId", serde_json::json!(pending.transfer_id)),
+                    ("receivedBytes", serde_json::json!(0)),
+                    ("chunkOffset", serde_json::json!(pending.chunk_offset)),
                 ],
             );
             emit_progress(
@@ -2196,13 +3167,9 @@ async fn file_consent_response(
                 false,
                 None,
             );
-        }
-        Err(error) => {
-            eprintln!("[agent] não foi possível preparar o destino: {error}");
-            reject_file(&app, &pending.transfer_id, "Failed to create local file");
+            Ok(())
         }
     }
-    Ok(())
 }
 
 /// Botão "Enviar arquivo" do overlay: seletor nativo e pedido ao client;
@@ -2242,6 +3209,7 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
         return Ok(());
     }
     let transfer_id = uuid_string(&random_uuid_bytes());
+    let transport = preferred_file_transport(&app);
     {
         let mut guard = state.lock().unwrap();
         guard.outgoing_file = Some(OutgoingFile {
@@ -2250,10 +3218,14 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
             file_name: file_name.clone(),
             file_size,
             cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            transport,
+            chunk_offset: false,
+            streaming: false,
         });
     }
-    send_file_json(
+    send_file_json_via(
         &app,
+        transport,
         &[
             ("type", serde_json::json!("FILE_TRANSFER_REQUEST")),
             ("remoteSessionId", serde_json::json!(session_id)),
@@ -2261,6 +3233,7 @@ async fn pick_and_send_file(app: AppHandle, state: State<'_, SharedState>) -> Re
             ("fileName", serde_json::json!(file_name)),
             ("fileSize", serde_json::json!(file_size)),
             ("sha256", serde_json::json!("")),
+            ("chunkOffset", serde_json::json!(true)),
         ],
     );
     emit_progress(&app, &file_name, false, 0, file_size, false, false, None);
@@ -2274,7 +3247,7 @@ async fn cancel_transfer(app: AppHandle, state: State<'_, SharedState>) -> Resul
         guard
             .incoming_file
             .as_ref()
-            .map(|(id, _)| id.clone())
+            .map(|t| t.transfer_id.clone())
             .or_else(|| guard.outgoing_file.as_ref().map(|o| o.transfer_id.clone()))
     };
     if let Some(transfer_id) = transfer_id {

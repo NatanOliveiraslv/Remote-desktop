@@ -267,7 +267,11 @@ export function Dashboard() {
           remoteScreenHeight={session.remoteScreenHeight}
           fps={session.fps}
           latencyMs={session.latencyMs}
+          transport={session.transport}
+          filesChannel={session.filesChannel}
+          filesFragmentation={session.filesFragmentation}
           socketRef={session.socketRef}
+          sendControl={session.sendControl}
           onDisconnect={session.disconnect}
         />
       )}
