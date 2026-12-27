@@ -109,6 +109,12 @@ export interface RemoteSessionState {
   // (tempo entre a captura no Agent e a chegada aqui). `null` enquanto
   // nenhum quadro com cabeçalho de timestamp chegou ainda.
   fps: number;
+  // Vídeo H.264 ativo com a tela parada: o agent economiza e só
+  // manda frame de manutenção (1–2 FPS apresentados é o desenho,
+  // não travamento — o heartbeat de tiles prova a captura viva).
+  // O indicador mostra "tela parada" em vez de um FPS baixo que
+  // parece defeito; nenhum número é inventado.
+  screenStatic: boolean;
   latencyMs: number | null;
   // Transporte carregando tiles/input agora: WebSocket (fallback)
   // ou WebRTC P2P (#23).
@@ -142,6 +148,7 @@ export function useRemoteSession(): RemoteSessionState {
     null
   );
   const [fps, setFps] = useState(0);
+  const [screenStatic, setScreenStatic] = useState(false);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [transport, setTransport] = useState<Transport>("websocket");
   const [filesChannel, setFilesChannel] = useState<RTCDataChannel | null>(null);
@@ -227,6 +234,7 @@ export function useRemoteSession(): RemoteSessionState {
     filesChannelRef.current = null;
     videoActiveRef.current = false;
     setVideoActive(false);
+    setScreenStatic(false);
     if (videoRef.current) videoRef.current.srcObject = null;
     setFilesChannel(null);
     agentFragRef.current = false;
@@ -351,6 +359,7 @@ export function useRemoteSession(): RemoteSessionState {
       setLatencyMs(null);
       frameTimestampsRef.current = [];
     } else {
+      setScreenStatic(false);
       lastKeyframeRequestAtRef.current = 0;
       requestKeyframe();
     }
@@ -424,6 +433,9 @@ export function useRemoteSession(): RemoteSessionState {
         if (now - lastStatsAtRef.current >= 500) {
           lastStatsAtRef.current = now;
           setFps(timestamps.length);
+          // Movimento de verdade: sai do estado "tela parada" na
+          // hora, sem esperar heartbeat.
+          if (timestamps.length > 2) setScreenStatic(false);
         }
         rvfc(onFrame);
       };
@@ -763,7 +775,22 @@ export function useRemoteSession(): RemoteSessionState {
       // sinal de vida. Tile com conteúdo + vídeo parado há mais
       // de 1,5 s = agent caiu pros tiles: volta pro canvas.
       const videoStale = Date.now() - lastVideoFrameAtRef.current > 1_500;
-      if (frame.tiles.length === 0 || !videoStale) return;
+      if (frame.tiles.length === 0) {
+        // Heartbeat no ritmo da captura com poucos frames de vídeo
+        // apresentados = tela parada por desenho (manutenção de
+        // 1/s no agent), não travamento: o indicador diz isso em
+        // vez de mostrar 1–2 FPS como se fosse defeito.
+        const cutoff = Date.now() - FPS_WINDOW_MS;
+        const presented = frameTimestampsRef.current.filter(
+          (t) => t >= cutoff
+        ).length;
+        if (presented <= 2) setScreenStatic(true);
+        return;
+      }
+      if (!videoStale) {
+        setScreenStatic(false);
+        return;
+      }
       setVideoShowing(false, "agent voltou pros tiles");
     }
 
@@ -1351,6 +1378,7 @@ export function useRemoteSession(): RemoteSessionState {
     remoteScreenWidth,
     remoteScreenHeight,
     fps,
+    screenStatic,
     latencyMs,
     transport,
     filesChannel,

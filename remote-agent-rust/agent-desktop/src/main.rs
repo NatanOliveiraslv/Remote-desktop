@@ -1569,6 +1569,7 @@ fn capture_loop(
     let mut video_refresh_needed = false;
     let mut last_video_fed_at: Option<std::time::Instant> = None;
     let (mut st_video_skipped_static, mut st_video_captures) = (0u64, 0u64);
+    let mut last_gpu_copy_error: Option<String> = None;
     let mut video_stats_since = std::time::Instant::now();
     let mut prev_encoder_stats = dxgi::EncoderStats::default();
     let mut raw_frame: Vec<u8> = Vec::new();
@@ -1751,6 +1752,24 @@ fn capture_loop(
         // o fallback quando a track não está ativa ou o encoder
         // falha — e o backpressure da fila de tiles não pode mais
         // segurar o vídeo.
+        // Textura BGRA residente na GPU pra conversão NV12 pelo
+        // video processor (sem voltar pra CPU). Erro da cópia GPU
+        // loga uma vez; o encoder segue na conversão CPU.
+        let gpu_frame = if via == "DXGI" {
+            dxgi_capture.as_ref().and_then(|capture| {
+                if capture.gpu_copy_error != last_gpu_copy_error {
+                    if let Some(error) = &capture.gpu_copy_error {
+                        log_line(&format!(
+                            "[dxgi] cópia do frame pra GPU falhou ({error}); conversão segue em CPU"
+                        ));
+                    }
+                    last_gpu_copy_error = capture.gpu_copy_error.clone();
+                }
+                capture.gpu_frame()
+            })
+        } else {
+            None
+        };
         let mut handled_by_video = false;
         let video_active = dxgi_enabled
             && hw_encoder.is_some()
@@ -1770,10 +1789,13 @@ fn capture_loop(
                 .unwrap_or(true);
             let feed = content_new || force_key || stale;
             let result = if feed {
-                hw_encoder
-                    .as_mut()
-                    .unwrap()
-                    .encode(&raw_frame, width, frame_bgra, force_key)
+                hw_encoder.as_mut().unwrap().encode(
+                    &raw_frame,
+                    width,
+                    frame_bgra,
+                    gpu_frame.as_ref(),
+                    force_key,
+                )
             } else {
                 st_video_skipped_static += 1;
                 if hw_encoder
@@ -2068,8 +2090,17 @@ fn capture_loop(
                     } else {
                         "n/d".to_string()
                     };
+                    let gpu_conv = stats.gpu_conversions - prev_encoder_stats.gpu_conversions;
+                    let cpu_conv = stats.cpu_conversions - prev_encoder_stats.cpu_conversions;
+                    let conv_label = if gpu_conv > 0 && cpu_conv == 0 {
+                        "conversão GPU"
+                    } else if cpu_conv > 0 && gpu_conv == 0 {
+                        "conversão CPU"
+                    } else {
+                        "conversão GPU+CPU"
+                    };
                     log_line(&format!(
-                        "[video] capturas {:.0}/s alimentados {:.0}/s entregues {:.0}/s descartados-sem-crédito {} pulados-estática {} | conversão {:.1} ms/frame espera {:.1} ms transform {:.1} ms/frame | {:.2} Mbps (alvo {:.1}) | QP médio {}",
+                        "[video] capturas {:.0}/s alimentados {:.0}/s entregues {:.0}/s descartados-sem-crédito {} pulados-estática {} | {conv_label} {:.1} ms/frame espera {:.1} ms transform {:.1} ms/frame | {:.2} Mbps (alvo {:.1}) | QP médio {}",
                         st_video_captures as f64 / secs,
                         fed as f64 / secs,
                         delivered as f64 / secs,
@@ -2191,7 +2222,7 @@ fn capture_loop(
         // conectar — sem custo extra escondido).
         if encode_enabled && !dxgi_enabled && !dirty_coords.is_empty() {
             if let Some(encoder) = hw_encoder.as_mut() {
-                let result = encoder.encode(&raw_frame, width, frame_bgra, false);
+                let result = encoder.encode(&raw_frame, width, frame_bgra, None, false);
                 for line in encoder.take_diagnostics() {
                     log_line(&line);
                 }

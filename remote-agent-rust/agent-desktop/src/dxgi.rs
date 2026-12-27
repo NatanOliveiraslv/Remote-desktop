@@ -18,17 +18,28 @@
 //! pro GDI/tiles na mesma volta, sem derrubar a sessão.
 
 use windows::core::Interface;
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_STAGING,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT,
+    D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+    D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_MODE_ROTATION_IDENTITY, DXGI_RATIONAL,
+    DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
@@ -230,15 +241,33 @@ pub enum DxgiOutcome {
     Failed(String),
 }
 
+/// Frame BGRA residente na GPU (textura própria, tamanho da fonte),
+/// pronto pra conversão BGRA→NV12 pelo video processor D3D11 sem
+/// voltar pra CPU. Clone é só AddRef COM.
+#[derive(Clone)]
+pub struct GpuFrame {
+    texture: ID3D11Texture2D,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Captura Desktop Duplication já reduzida pro tamanho do preset.
-/// A cópia pra CPU é inevitável enquanto o encode é JPEG em CPU;
-/// quando o H.264 de hardware virar o caminho, a textura fica na GPU.
+/// A cópia pra CPU segue existindo pros tiles JPEG/diff (fallback);
+/// em paralelo, cada frame novo também é copiado GPU→GPU pra uma
+/// textura própria — é ela que alimenta a conversão NV12 na GPU
+/// quando a track H.264 está ativa. A textura da duplicação em si
+/// não pode ser retida (precisa do ReleaseFrame), daí a cópia.
 pub struct DxgiCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
     staging_size: (u32, u32),
+    gpu_texture: Option<ID3D11Texture2D>,
+    gpu_size: (u32, u32),
+    /// Último erro da cópia GPU (a captura CPU segue; quem chama
+    /// loga uma vez e o encoder cai pra conversão CPU).
+    pub gpu_copy_error: Option<String>,
     dst_w: u32,
     dst_h: u32,
     pub source_size: (u32, u32),
@@ -292,6 +321,9 @@ impl DxgiCapture {
                                 duplication,
                                 staging: None,
                                 staging_size: (0, 0),
+                                gpu_texture: None,
+                                gpu_size: (0, 0),
+                                gpu_copy_error: None,
                                 dst_w,
                                 dst_h,
                                 source_size: (desc.ModeDesc.Width, desc.ModeDesc.Height),
@@ -310,6 +342,49 @@ impl DxgiCapture {
     /// `IMFDXGIDeviceManager`.
     pub fn device(&self) -> ID3D11Device {
         self.device.clone()
+    }
+
+    /// Último frame novo residente na GPU (em tela parada, o frame
+    /// anterior — é o que o frame de manutenção reapresenta).
+    pub fn gpu_frame(&self) -> Option<GpuFrame> {
+        self.gpu_texture.as_ref().map(|texture| GpuFrame {
+            texture: texture.clone(),
+            width: self.gpu_size.0,
+            height: self.gpu_size.1,
+        })
+    }
+
+    fn ensure_gpu_texture(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if self.gpu_texture.is_some() && self.gpu_size == (width, height) {
+            return Ok(());
+        }
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                // Entrada do video processor: render target + shader
+                // resource é a combinação que os drivers aceitam pra
+                // input view de textura BGRA.
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut texture: Option<ID3D11Texture2D> = None;
+            self.device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .map_err(|e| stage_error("CreateTexture2D-gpu-frame", &e))?;
+            self.gpu_texture = texture;
+            self.gpu_size = (width, height);
+            Ok(())
+        }
     }
 
     fn ensure_staging(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -367,6 +442,24 @@ impl DxgiCapture {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 texture.GetDesc(&mut desc);
                 self.source_size = (desc.Width, desc.Height);
+                // Cópia GPU→GPU pra textura própria: a da duplicação
+                // morre no ReleaseFrame, e é esta que o video
+                // processor converte pra NV12 sem voltar pra CPU.
+                // Falha aqui não derruba a captura — só desliga o
+                // caminho GPU (encoder volta pra conversão CPU).
+                match self.ensure_gpu_texture(desc.Width, desc.Height) {
+                    Ok(()) => {
+                        if let Some(gpu) = self.gpu_texture.as_ref() {
+                            self.context.CopyResource(gpu, &texture);
+                        }
+                        self.gpu_copy_error = None;
+                    }
+                    Err(e) => {
+                        self.gpu_texture = None;
+                        self.gpu_size = (0, 0);
+                        self.gpu_copy_error = Some(e);
+                    }
+                }
                 self.ensure_staging(desc.Width, desc.Height)?;
                 let staging = self.staging.as_ref().ok_or("staging ausente")?;
                 self.context.CopyResource(staging, &texture);
@@ -433,27 +526,27 @@ use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
     CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxQP,
     CODECAPI_AVLowLatencyMode, CODECAPI_AVScenarioInfo, ICodecAPI, IMFActivate,
-    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFShutdown, IMFTransform, MEError,
-    METransformDrainComplete, METransformHaveOutput, METransformMarker, METransformNeedInput,
-    MFCreateAlignedMemoryBuffer, MFCreateDXGIDeviceManager, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
-    MFSampleExtension_CleanPoint, MFSampleExtension_VideoEncodeQP, MFStartup, MFTEnumEx,
-    MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoTransferMatrix_BT601, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
-    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
-    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE,
-    MFT_OUTPUT_DATA_BUFFER_INCOMPLETE, MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_MFT_INPUT_STREAM_ID, MF_E_NOTACCEPTING,
-    MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE,
-    MF_MT_COMPRESSED, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
-    MF_MT_VIDEO_LEVEL, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE,
-    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
+    IMFDXGIDeviceManager, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFShutdown,
+    IMFTransform, MEError, METransformDrainComplete, METransformHaveOutput, METransformMarker,
+    METransformNeedInput, MFCreateAlignedMemoryBuffer, MFCreateDXGIDeviceManager,
+    MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFNominalRange_16_235, MFSampleExtension_CleanPoint,
+    MFSampleExtension_VideoEncodeQP, MFStartup, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoTransferMatrix_BT601,
+    MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE, MFT_OUTPUT_DATA_BUFFER_INCOMPLETE,
+    MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
+    MF_EVENT_MFT_INPUT_STREAM_ID, MF_E_NOTACCEPTING, MF_E_NO_EVENTS_AVAILABLE, MF_E_NO_MORE_TYPES,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_COMPRESSED, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_VIDEO_LEVEL, MF_MT_VIDEO_NOMINAL_RANGE,
+    MF_MT_YUV_MATRIX, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
 };
 fn mf_startup() -> Result<(), String> {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -557,6 +650,10 @@ pub struct EncoderStats {
     pub delivered: u64,
     pub dropped_no_credit: u64,
     pub conversion_ms: f64,
+    /// Frames convertidos na GPU vs CPU: é o que diz no log [video]
+    /// qual caminho produziu o ms/frame de conversão.
+    pub gpu_conversions: u64,
+    pub cpu_conversions: u64,
     pub wait_ms: f64,
     pub process_ms: f64,
     pub bytes: u64,
@@ -608,6 +705,288 @@ const ENCODER_ATTEMPTS: [AttemptSpec; 3] = [
     },
 ];
 
+/// Conversão BGRA→NV12 na GPU via video processor D3D11, sobre o
+/// mesmo device da duplicação. A textura NV12 de saída vai direto
+/// pro MFT como superfície DXGI — nenhum byte volta pra CPU.
+///
+/// Pool de 4 texturas de saída em rodízio: o MFT assíncrono pode
+/// ainda estar lendo a textura do frame anterior nas threads do
+/// Media Foundation enquanto convertemos o próximo; reutilizar a
+/// mesma sobrescreveria o frame em encode. Com 4, cada textura só
+/// volta a ser escrita 4 frames depois de entregue.
+///
+/// Cor: entrada BGRA faixa cheia (desktop), saída NV12 BT.601 faixa
+/// limitada — a mesma que a conversão CPU produz e que o tipo de
+/// entrada do MFT declara (MF_MT_YUV_MATRIX BT601, nominal 16–235),
+/// pra não mudar a imagem ao trocar de caminho.
+struct GpuNv12Converter {
+    _device: ID3D11Device,
+    video_device: ID3D11VideoDevice,
+    video_context: ID3D11VideoContext,
+    enumerator: ID3D11VideoProcessorEnumerator,
+    processor: ID3D11VideoProcessor,
+    input_size: (u32, u32),
+    _output_size: (u32, u32),
+    /// Input view cacheada por identidade da textura de entrada
+    /// (a captura reutiliza o mesmo objeto; troca de resolução cria
+    /// outro e a view é refeita).
+    input_view: Option<(usize, ID3D11VideoProcessorInputView)>,
+    outputs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    next_output: usize,
+    output_frame: u32,
+}
+
+impl GpuNv12Converter {
+    fn new(
+        device: ID3D11Device,
+        input_width: u32,
+        input_height: u32,
+        output_width: u32,
+        output_height: u32,
+    ) -> Result<Self, String> {
+        unsafe {
+            let video_device = device
+                .cast::<ID3D11VideoDevice>()
+                .map_err(|e| stage_error("QueryInterface-ID3D11VideoDevice-gpu", &e))?;
+            let context = device
+                .GetImmediateContext()
+                .map_err(|e| stage_error("GetImmediateContext-gpu", &e))?;
+            let video_context = context
+                .cast::<ID3D11VideoContext>()
+                .map_err(|e| stage_error("QueryInterface-ID3D11VideoContext-gpu", &e))?;
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL {
+                    Numerator: 30,
+                    Denominator: 1,
+                },
+                InputWidth: input_width,
+                InputHeight: input_height,
+                OutputFrameRate: DXGI_RATIONAL {
+                    Numerator: 30,
+                    Denominator: 1,
+                },
+                OutputWidth: output_width,
+                OutputHeight: output_height,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            };
+            let enumerator = video_device
+                .CreateVideoProcessorEnumerator(&content)
+                .map_err(|e| stage_error("CreateVideoProcessorEnumerator-gpu", &e))?;
+            // Formatos têm que ser suportados nos papéis certos;
+            // sem isso o blit falharia por frame sem diagnóstico.
+            let input_support = enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
+                .map_err(|e| stage_error("CheckVideoProcessorFormat-BGRA-gpu", &e))?;
+            if input_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 == 0 {
+                return Err(format!(
+                    "etapa=CheckVideoProcessorFormat-BGRA-gpu sem suporte de entrada (flags=0x{input_support:X})"
+                ));
+            }
+            let output_support = enumerator
+                .CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
+                .map_err(|e| stage_error("CheckVideoProcessorFormat-NV12-gpu", &e))?;
+            if output_support & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 == 0 {
+                return Err(format!(
+                    "etapa=CheckVideoProcessorFormat-NV12-gpu sem suporte de saída (flags=0x{output_support:X})"
+                ));
+            }
+            let mut caps = Default::default();
+            enumerator
+                .GetVideoProcessorCaps(&mut caps)
+                .map_err(|e| stage_error("GetVideoProcessorCaps-gpu", &e))?;
+            if caps.RateConversionCapsCount == 0 {
+                return Err(
+                    "etapa=GetVideoProcessorCaps-gpu nenhuma conversão de taxa disponível".into(),
+                );
+            }
+            let processor = video_device
+                .CreateVideoProcessor(&enumerator, 0)
+                .map_err(|e| stage_error("CreateVideoProcessor-gpu", &e))?;
+
+            // D3D11_VIDEO_PROCESSOR_COLOR_SPACE é bitfield sem
+            // helpers na crate: Usage:1, RGB_Range:1,
+            // YCbCr_Matrix:1 (0=BT.601), YCbCr_xvYCC:1,
+            // Nominal_Range:2 (1=16–235, 2=0–255), Reserved:26.
+            // Entrada: RGB faixa cheia. Saída: YCbCr BT.601 limitada.
+            let input_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 2 << 4 };
+            let output_color = D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 1 << 4 };
+            video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &input_color);
+            video_context.VideoProcessorSetOutputColorSpace(&processor, &output_color);
+            video_context.VideoProcessorSetStreamFrameFormat(
+                &processor,
+                0,
+                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+            );
+            // Sem "melhorias" automáticas do driver: latência e
+            // imagem previsíveis, iguais às da conversão CPU.
+            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+            let source_rect = RECT {
+                left: 0,
+                top: 0,
+                right: input_width as i32,
+                bottom: input_height as i32,
+            };
+            let dest_rect = RECT {
+                left: 0,
+                top: 0,
+                right: output_width as i32,
+                bottom: output_height as i32,
+            };
+            video_context.VideoProcessorSetStreamSourceRect(
+                &processor,
+                0,
+                true,
+                Some(&source_rect),
+            );
+            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest_rect));
+            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&dest_rect));
+
+            // Pool de texturas NV12 de saída (ver comentário da
+            // struct): render target é o bind que o video processor
+            // exige pra output view.
+            let mut outputs = Vec::new();
+            for _ in 0..4 {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: output_width,
+                    Height: output_height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_NV12,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut texture: Option<ID3D11Texture2D> = None;
+                device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .map_err(|e| stage_error("CreateTexture2D-NV12-gpu", &e))?;
+                let texture =
+                    texture.ok_or("etapa=CreateTexture2D-NV12-gpu textura nula".to_string())?;
+                let view_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 },
+                    },
+                };
+                let mut view: Option<ID3D11VideoProcessorOutputView> = None;
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        &texture,
+                        &enumerator,
+                        &view_desc,
+                        Some(&mut view),
+                    )
+                    .map_err(|e| stage_error("CreateVideoProcessorOutputView-gpu", &e))?;
+                let view =
+                    view.ok_or("etapa=CreateVideoProcessorOutputView-gpu view nula".to_string())?;
+                outputs.push((texture, view));
+            }
+
+            Ok(Self {
+                _device: device,
+                video_device,
+                video_context,
+                enumerator,
+                processor,
+                input_size: (input_width, input_height),
+                _output_size: (output_width, output_height),
+                input_view: None,
+                outputs,
+                next_output: 0,
+                output_frame: 0,
+            })
+        }
+    }
+
+    fn input_size(&self) -> (u32, u32) {
+        self.input_size
+    }
+
+    /// Converte um frame BGRA e devolve a textura NV12 pronta pro
+    /// MFT. O tempo medido pelo chamador é o da submissão do blit
+    /// (a GPU executa na fila do mesmo device; o MFT consome na
+    /// mesma fila via device manager).
+    fn convert(
+        &mut self,
+        input: &ID3D11Texture2D,
+        width: u32,
+        height: u32,
+    ) -> Result<ID3D11Texture2D, String> {
+        if (width, height) != self.input_size {
+            return Err(format!(
+                "etapa=conversão-GPU tamanho de entrada mudou ({}x{} -> {}x{})",
+                self.input_size.0, self.input_size.1, width, height
+            ));
+        }
+        unsafe {
+            let input_ptr = input.as_raw() as usize;
+            let needs_view = self
+                .input_view
+                .as_ref()
+                .map(|(ptr, _)| *ptr != input_ptr)
+                .unwrap_or(true);
+            if needs_view {
+                let view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    FourCC: 0,
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_VPIV {
+                            MipSlice: 0,
+                            ArraySlice: 0,
+                        },
+                    },
+                };
+                let mut view: Option<ID3D11VideoProcessorInputView> = None;
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        input,
+                        &self.enumerator,
+                        &view_desc,
+                        Some(&mut view),
+                    )
+                    .map_err(|e| stage_error("CreateVideoProcessorInputView-gpu", &e))?;
+                let view =
+                    view.ok_or("etapa=CreateVideoProcessorInputView-gpu view nula".to_string())?;
+                self.input_view = Some((input_ptr, view));
+            }
+            let (_, input_view) = self.input_view.as_ref().unwrap();
+            let slot = self.next_output;
+            self.next_output = (self.next_output + 1) % self.outputs.len();
+            let (output_texture, output_view) = &self.outputs[slot];
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                OutputIndex: 0,
+                InputFrameOrField: self.output_frame,
+                PastFrames: 0,
+                FutureFrames: 0,
+                ppPastSurfaces: std::ptr::null_mut(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(input_view.clone())),
+                ppFutureSurfaces: std::ptr::null_mut(),
+                ppPastSurfacesRight: std::ptr::null_mut(),
+                pInputSurfaceRight: std::mem::ManuallyDrop::new(None),
+                ppFutureSurfacesRight: std::ptr::null_mut(),
+            };
+            let result = self.video_context.VideoProcessorBlt(
+                &self.processor,
+                output_view,
+                self.output_frame,
+                std::slice::from_ref(&stream),
+            );
+            // A view clonada na stream é nossa: solta a referência.
+            let _ = std::mem::ManuallyDrop::take(&mut stream.pInputSurface);
+            result.map_err(|e| stage_error("VideoProcessorBlt-gpu", &e))?;
+            self.output_frame = self.output_frame.wrapping_add(1);
+            Ok(output_texture.clone())
+        }
+    }
+}
+
 /// Encoder H.264 com fallback entre topologias. Construção ou encode
 /// falhando numa tentativa avança para a próxima e reapresenta o
 /// mesmo frame; só devolve `Err` quando todas falham, caso em que o
@@ -628,6 +1007,15 @@ pub struct H264EncoderChain {
     /// Stats de tentativas já aposentadas (a vigente soma por cima).
     retired_stats: EncoderStats,
     conversion_threads: usize,
+    /// Conversor BGRA→NV12 na GPU (video processor D3D11), criado
+    /// preguiçosamente no primeiro frame com textura GPU e só na
+    /// tentativa com device manager — é a única em que o MFT aceita
+    /// superfície DXGI. Falha desliga o caminho GPU pelo resto da
+    /// sessão (motivo guardado) e a conversão CPU assume o mesmo
+    /// frame, sem aposentar o encoder.
+    gpu_converter: Option<GpuNv12Converter>,
+    gpu_disabled_reason: Option<String>,
+    gpu_logged_active: bool,
 }
 
 impl H264EncoderChain {
@@ -660,6 +1048,9 @@ impl H264EncoderChain {
                 .map(|n| n.get())
                 .unwrap_or(4)
                 .clamp(1, 4),
+            gpu_converter: None,
+            gpu_disabled_reason: None,
+            gpu_logged_active: false,
         };
         if width == 0 || height == 0 {
             chain.failures.push(
@@ -760,6 +1151,8 @@ impl H264EncoderChain {
             stats.delivered += current.delivered;
             stats.dropped_no_credit += current.dropped_no_credit;
             stats.conversion_ms += current.conversion_ms;
+            stats.gpu_conversions += current.gpu_conversions;
+            stats.cpu_conversions += current.cpu_conversions;
             stats.wait_ms += current.wait_ms;
             stats.process_ms += current.process_ms;
             stats.bytes += current.bytes;
@@ -775,6 +1168,8 @@ impl H264EncoderChain {
         self.retired_stats.delivered += stats.delivered;
         self.retired_stats.dropped_no_credit += stats.dropped_no_credit;
         self.retired_stats.conversion_ms += stats.conversion_ms;
+        self.retired_stats.gpu_conversions += stats.gpu_conversions;
+        self.retired_stats.cpu_conversions += stats.cpu_conversions;
         self.retired_stats.wait_ms += stats.wait_ms;
         self.retired_stats.process_ms += stats.process_ms;
         self.retired_stats.bytes += stats.bytes;
@@ -795,11 +1190,23 @@ impl H264EncoderChain {
     /// (hw-enc de 30–61 ms medido no notebook em 2026-12-27).
     /// Falha de uma tentativa reapresenta o mesmo frame na próxima,
     /// sempre forçando keyframe.
+    ///
+    /// Com `gpu_frame` (textura BGRA da duplicação) e a tentativa
+    /// com device manager vigente, a conversão BGRA→NV12 roda na
+    /// GPU (video processor D3D11) e a textura NV12 vai direto pro
+    /// MFT como superfície DXGI — sem voltar pra CPU. Medido no
+    /// notebook (2026-12-27): a conversão CPU disparava pra
+    /// 17–71 ms/frame sob carga (agent+servidor+client+YouTube) e
+    /// derrubava o vídeo pra ~15–20 fps, com o transform a ~6 ms.
+    /// Qualquer falha do caminho GPU desliga ele pelo resto da
+    /// sessão (motivo no log) e este mesmo frame segue pela
+    /// conversão CPU — o encoder não é aposentado por isso.
     pub fn encode(
         &mut self,
         frame: &[u8],
         frame_width: u32,
         bgra: bool,
+        gpu_frame: Option<&GpuFrame>,
         force_keyframe: bool,
     ) -> Result<EncodeOutcome, String> {
         let started = std::time::Instant::now();
@@ -882,6 +1289,11 @@ impl H264EncoderChain {
             // se o crédito chegou, drena de novo.
             let (enc_w, enc_h, conv_threads) = (self.width, self.height, self.conversion_threads);
             let nv12 = &mut self.nv12;
+            let gpu_converter = &mut self.gpu_converter;
+            let gpu_disabled_reason = &mut self.gpu_disabled_reason;
+            let gpu_logged_active = &mut self.gpu_logged_active;
+            let chain_diagnostics = &mut self.diagnostics;
+            let chain_device = self.device.clone();
             let result: Result<EncodeOutcome, String> = (|| {
                 let mut frames = Vec::new();
                 let mut fed = false;
@@ -892,15 +1304,105 @@ impl H264EncoderChain {
                     can_feed = encoder.ready()?.0;
                 }
                 if can_feed {
-                    if !converted {
-                        let conversion_started = std::time::Instant::now();
-                        bgra_to_nv12(frame, frame_width, enc_w, enc_h, bgra, nv12, conv_threads);
-                        encoder.note_conversion(conversion_started.elapsed());
-                        converted = true;
+                    // Caminho GPU: só na tentativa com device manager
+                    // (única que aceita superfície DXGI) e com textura
+                    // da duplicação em mãos. Crédito já confirmado —
+                    // converter pra descartar continua proibido.
+                    let mut gpu_outcome: Option<EncodeOutcome> = None;
+                    if spec.use_d3d_manager && gpu_disabled_reason.is_none() {
+                        if let Some(gpu) = gpu_frame {
+                            let conversion_started = std::time::Instant::now();
+                            let converted_gpu = (|| -> Result<ID3D11Texture2D, String> {
+                                // Fonte mudou de tamanho (troca de
+                                // resolução): recria o conversor em vez
+                                // de desligar a GPU pelo resto da sessão.
+                                if gpu_converter
+                                    .as_ref()
+                                    .map(|c| c.input_size() != (gpu.width, gpu.height))
+                                    .unwrap_or(false)
+                                {
+                                    *gpu_converter = None;
+                                }
+                                if gpu_converter.is_none() {
+                                    let device = chain_device.clone().ok_or(
+                                        "etapa=conversão-GPU sem device D3D11 da duplicação",
+                                    )?;
+                                    *gpu_converter = Some(GpuNv12Converter::new(
+                                        device, gpu.width, gpu.height, enc_w, enc_h,
+                                    )?);
+                                }
+                                gpu_converter.as_mut().unwrap().convert(
+                                    &gpu.texture,
+                                    gpu.width,
+                                    gpu.height,
+                                )
+                            })();
+                            match converted_gpu {
+                                Ok(nv12_texture) => {
+                                    encoder.note_conversion(conversion_started.elapsed(), true);
+                                    match encoder.encode_texture(&nv12_texture, force) {
+                                        Ok(outcome) => {
+                                            if !*gpu_logged_active {
+                                                *gpu_logged_active = true;
+                                                chain_diagnostics.push(
+                                                    "[dxgi] conversão BGRA→NV12 na GPU ativa (video processor D3D11, textura NV12 direto pro MFT, sem voltar pra CPU)"
+                                                        .into(),
+                                                );
+                                            }
+                                            gpu_outcome = Some(outcome);
+                                        }
+                                        Err(error) if is_gpu_input_error(&error) => {
+                                            // MFT recusou a superfície: desliga
+                                            // a GPU e reapresenta o mesmo frame
+                                            // em CPU, sem aposentar o encoder.
+                                            chain_diagnostics.push(format!(
+                                                "[dxgi] conversão GPU desligada ({error}); seguindo com conversão CPU"
+                                            ));
+                                            *gpu_disabled_reason = Some(error);
+                                            *gpu_converter = None;
+                                            // Saídas coletadas na tentativa GPU
+                                            // podem ter se perdido: keyframe
+                                            // recompõe a cadeia de predição.
+                                            force = true;
+                                        }
+                                        Err(error) => return Err(error),
+                                    }
+                                }
+                                Err(error) => {
+                                    chain_diagnostics.push(format!(
+                                        "[dxgi] conversão GPU indisponível ({error}); seguindo com conversão CPU"
+                                    ));
+                                    *gpu_disabled_reason = Some(error);
+                                    *gpu_converter = None;
+                                }
+                            }
+                        }
                     }
-                    let outcome = encoder.encode_nv12(nv12, force)?;
-                    fed = outcome.fed;
-                    frames.extend(outcome.frames);
+                    match gpu_outcome {
+                        Some(outcome) => {
+                            fed = outcome.fed;
+                            frames.extend(outcome.frames);
+                        }
+                        None => {
+                            if !converted {
+                                let conversion_started = std::time::Instant::now();
+                                bgra_to_nv12(
+                                    frame,
+                                    frame_width,
+                                    enc_w,
+                                    enc_h,
+                                    bgra,
+                                    nv12,
+                                    conv_threads,
+                                );
+                                encoder.note_conversion(conversion_started.elapsed(), false);
+                                converted = true;
+                            }
+                            let outcome = encoder.encode_nv12(nv12, force)?;
+                            fed = outcome.fed;
+                            frames.extend(outcome.frames);
+                        }
+                    }
                 }
                 if !fed {
                     encoder.note_dropped_no_credit();
@@ -999,6 +1501,20 @@ impl H264EncoderChain {
     }
 }
 
+/// Entrada do encoder: NV12 em memória (conversão CPU) ou textura
+/// NV12 na GPU (video processor), entregue como superfície DXGI.
+enum InputKind<'a> {
+    Nv12(&'a [u8]),
+    Texture(&'a ID3D11Texture2D),
+}
+
+/// Erro é do caminho GPU (montagem da superfície ou ProcessInput
+/// com textura)? A cadeia desliga só a conversão GPU e reapresenta
+/// o frame em CPU; qualquer outro erro aposenta a tentativa.
+fn is_gpu_input_error(error: &str) -> bool {
+    error.contains("-gpu")
+}
+
 enum FeedResult {
     Accepted,
     NotAccepting,
@@ -1063,6 +1579,8 @@ struct MftH264Encoder {
     keyframe_request_failure_logged: bool,
     dropped_no_credit: u64,
     conversion_ms: f64,
+    gpu_conversions: u64,
+    cpu_conversions: u64,
     wait_ms: f64,
     process_ms: f64,
     output_bytes: u64,
@@ -1403,6 +1921,8 @@ impl MftH264Encoder {
                 keyframe_request_failure_logged: false,
                 dropped_no_credit: 0,
                 conversion_ms: 0.0,
+                gpu_conversions: 0,
+                cpu_conversions: 0,
                 wait_ms: 0.0,
                 process_ms: 0.0,
                 output_bytes: 0,
@@ -1842,6 +2362,8 @@ impl MftH264Encoder {
             delivered: self.delivered_frames,
             dropped_no_credit: self.dropped_no_credit,
             conversion_ms: self.conversion_ms,
+            gpu_conversions: self.gpu_conversions,
+            cpu_conversions: self.cpu_conversions,
             wait_ms: self.wait_ms,
             process_ms: self.process_ms,
             bytes: self.output_bytes,
@@ -1850,8 +2372,13 @@ impl MftH264Encoder {
         }
     }
 
-    fn note_conversion(&mut self, elapsed: std::time::Duration) {
+    fn note_conversion(&mut self, elapsed: std::time::Duration, gpu: bool) {
         self.conversion_ms += elapsed.as_secs_f64() * 1000.0;
+        if gpu {
+            self.gpu_conversions += 1;
+        } else {
+            self.cpu_conversions += 1;
+        }
     }
 
     fn note_dropped_no_credit(&mut self) {
@@ -1887,15 +2414,41 @@ impl MftH264Encoder {
     }
 
     fn encode_nv12(&mut self, nv12: &[u8], force_keyframe: bool) -> Result<EncodeOutcome, String> {
+        self.encode_input(InputKind::Nv12(nv12), force_keyframe)
+    }
+
+    /// Frame já convertido na GPU: textura NV12 entregue ao MFT
+    /// como superfície DXGI, sem cópia pra CPU. Erros de montagem
+    /// da amostra e de ProcessInput neste caminho vêm marcados
+    /// (`etapa=...-gpu`) pra cadeia desligar só a conversão GPU e
+    /// reapresentar o frame em CPU, sem aposentar o encoder.
+    fn encode_texture(
+        &mut self,
+        nv12_texture: &ID3D11Texture2D,
+        force_keyframe: bool,
+    ) -> Result<EncodeOutcome, String> {
+        self.encode_input(InputKind::Texture(nv12_texture), force_keyframe)
+    }
+
+    fn encode_input(
+        &mut self,
+        input: InputKind<'_>,
+        force_keyframe: bool,
+    ) -> Result<EncodeOutcome, String> {
         let started = std::time::Instant::now();
         self.touch_encode_clock();
         if force_keyframe || self.submitted_frames == 0 {
             self.request_keyframe();
         }
+        // Amostra montada antes de tocar em crédito/saída: se a
+        // superfície GPU for recusada aqui, nenhum crédito foi
+        // consumido e a cadeia reapresenta o frame em CPU limpo.
+        let gpu_input = matches!(input, InputKind::Texture(_));
+        let sample = self.make_input_sample(input)?;
         let (outputs, fed) = if self.events.is_some() {
-            self.encode_async(nv12)?
+            self.encode_async(&sample, gpu_input)?
         } else {
-            (self.encode_sync(nv12)?, true)
+            (self.encode_sync(&sample, gpu_input)?, true)
         };
         self.process_ms += started.elapsed().as_secs_f64() * 1000.0;
         let frames = self.finalize_output(outputs, started)?;
@@ -1980,7 +2533,11 @@ impl MftH264Encoder {
         Ok(frames)
     }
 
-    fn encode_async(&mut self, nv12: &[u8]) -> Result<(Vec<(Vec<u8>, bool)>, bool), String> {
+    fn encode_async(
+        &mut self,
+        sample: &IMFSample,
+        gpu_input: bool,
+    ) -> Result<(Vec<(Vec<u8>, bool)>, bool), String> {
         // Sem espera nenhuma, mas drenando em laço: coleta o que já
         // saiu (isso libera crédito de entrada), alimenta este
         // frame se o crédito chegou, coleta de novo. Voltar depois
@@ -1997,7 +2554,7 @@ impl MftH264Encoder {
                 self.poll_events()?;
             }
             if !fed && self.need_input_credits > 0 {
-                match self.feed(nv12)? {
+                match self.feed(sample, gpu_input)? {
                     FeedResult::Accepted => {
                         fed = true;
                         progressed = true;
@@ -2021,13 +2578,17 @@ impl MftH264Encoder {
         Ok((outputs, fed))
     }
 
-    fn encode_sync(&mut self, nv12: &[u8]) -> Result<Vec<(Vec<u8>, bool)>, String> {
+    fn encode_sync(
+        &mut self,
+        sample: &IMFSample,
+        gpu_input: bool,
+    ) -> Result<Vec<(Vec<u8>, bool)>, String> {
         let mut outputs = Vec::new();
-        match self.feed(nv12)? {
+        match self.feed(sample, gpu_input)? {
             FeedResult::Accepted => {}
             FeedResult::NotAccepting => {
                 self.collect_outputs(&mut outputs)?;
-                match self.feed(nv12)? {
+                match self.feed(sample, gpu_input)? {
                     FeedResult::Accepted => {}
                     FeedResult::NotAccepting => {
                         return Err(
@@ -2083,36 +2644,61 @@ impl MftH264Encoder {
         }
     }
 
-    fn make_input_sample(
-        &mut self,
-        nv12: &[u8],
-    ) -> Result<windows::Win32::Media::MediaFoundation::IMFSample, String> {
+    fn make_input_sample(&mut self, input: InputKind<'_>) -> Result<IMFSample, String> {
         unsafe {
-            let buffer_len = self.input_buffer_size.max(nv12.len() as u32);
-            let buffer = create_aligned_buffer(buffer_len, self.input_alignment)
-                .map_err(|e| stage_error("MFCreateMemoryBuffer-input", &e))?;
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            buffer
-                .Lock(&mut ptr, None, None)
-                .map_err(|e| stage_error("Lock-input-NV12", &e))?;
-            if ptr.is_null() {
-                let _ = buffer.Unlock();
-                return Err("etapa=Lock-input-NV12 ponteiro nulo".into());
-            }
-            std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
-            if (buffer_len as usize) > nv12.len() {
-                std::ptr::write_bytes(ptr.add(nv12.len()), 0, buffer_len as usize - nv12.len());
-            }
-            buffer
-                .Unlock()
-                .map_err(|e| stage_error("Unlock-input-NV12", &e))?;
-            buffer
-                .SetCurrentLength(buffer_len)
-                .map_err(|e| stage_error("SetCurrentLength-input", &e))?;
+            let buffer = match input {
+                InputKind::Nv12(nv12) => {
+                    let buffer_len = self.input_buffer_size.max(nv12.len() as u32);
+                    let buffer = create_aligned_buffer(buffer_len, self.input_alignment)
+                        .map_err(|e| stage_error("MFCreateMemoryBuffer-input", &e))?;
+                    let mut ptr: *mut u8 = std::ptr::null_mut();
+                    buffer
+                        .Lock(&mut ptr, None, None)
+                        .map_err(|e| stage_error("Lock-input-NV12", &e))?;
+                    if ptr.is_null() {
+                        let _ = buffer.Unlock();
+                        return Err("etapa=Lock-input-NV12 ponteiro nulo".into());
+                    }
+                    std::ptr::copy_nonoverlapping(nv12.as_ptr(), ptr, nv12.len());
+                    if (buffer_len as usize) > nv12.len() {
+                        std::ptr::write_bytes(
+                            ptr.add(nv12.len()),
+                            0,
+                            buffer_len as usize - nv12.len(),
+                        );
+                    }
+                    buffer
+                        .Unlock()
+                        .map_err(|e| stage_error("Unlock-input-NV12", &e))?;
+                    buffer
+                        .SetCurrentLength(buffer_len)
+                        .map_err(|e| stage_error("SetCurrentLength-input", &e))?;
+                    buffer
+                }
+                InputKind::Texture(texture) => {
+                    // Superfície DXGI direto da GPU: o MFT com device
+                    // manager lê a textura NV12 sem cópia pra CPU. O
+                    // comprimento corrente é o tamanho NV12 do frame.
+                    let buffer =
+                        MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, texture, 0, false)
+                            .map_err(|e| stage_error("MFCreateDXGISurfaceBuffer-gpu", &e))?;
+                    buffer
+                        .SetCurrentLength(self.width * self.height * 3 / 2)
+                        .map_err(|e| stage_error("SetCurrentLength-input-gpu", &e))?;
+                    buffer
+                }
+            };
             let sample = MFCreateSample().map_err(|e| stage_error("MFCreateSample-input", &e))?;
-            sample
-                .AddBuffer(&buffer)
-                .map_err(|e| stage_error("AddBuffer-input", &e))?;
+            sample.AddBuffer(&buffer).map_err(|e| {
+                stage_error(
+                    if matches!(input, InputKind::Texture(_)) {
+                        "AddBuffer-input-gpu"
+                    } else {
+                        "AddBuffer-input"
+                    },
+                    &e,
+                )
+            })?;
             // Timestamp/duração pelo relógio real, não por índice:
             // alimentando só quando a tela muda, índice presumia
             // 30 fps contínuos e o rate control orçava bits por
@@ -2142,7 +2728,7 @@ impl MftH264Encoder {
         }
     }
 
-    fn feed(&mut self, nv12: &[u8]) -> Result<FeedResult, String> {
+    fn feed(&mut self, sample: &IMFSample, gpu_input: bool) -> Result<FeedResult, String> {
         if self.events.is_some() {
             if self.need_input_credits == 0 {
                 return Err(
@@ -2151,11 +2737,7 @@ impl MftH264Encoder {
             }
             self.need_input_credits -= 1;
         }
-        let sample = self.make_input_sample(nv12)?;
-        match unsafe {
-            self.transform
-                .ProcessInput(self.input_stream_id, &sample, 0)
-        } {
+        match unsafe { self.transform.ProcessInput(self.input_stream_id, sample, 0) } {
             Ok(()) => {
                 if self.first_submitted_at.is_none() {
                     self.first_submitted_at = Some(std::time::Instant::now());
@@ -2167,10 +2749,21 @@ impl MftH264Encoder {
             }
             Err(e) if e.code() == MF_E_NOTACCEPTING => Ok(FeedResult::NotAccepting),
             Err(e) => Err(format!(
-                "{} (stream={}, amostra NV12={} bytes, timestamp={})",
-                stage_error("ProcessInput", &e),
+                "{} (stream={}, entrada={}, timestamp={})",
+                stage_error(
+                    if gpu_input {
+                        "ProcessInput-gpu"
+                    } else {
+                        "ProcessInput"
+                    },
+                    &e,
+                ),
                 self.input_stream_id,
-                self.input_buffer_size.max(nv12.len() as u32),
+                if gpu_input {
+                    "textura NV12 GPU"
+                } else {
+                    "NV12 memória"
+                },
                 self.frame_index * self.frame_duration
             )),
         }

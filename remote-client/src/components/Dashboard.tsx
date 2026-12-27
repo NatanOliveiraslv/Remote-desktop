@@ -268,6 +268,7 @@ export function Dashboard() {
           remoteScreenWidth={session.remoteScreenWidth}
           remoteScreenHeight={session.remoteScreenHeight}
           fps={session.fps}
+          screenStatic={session.screenStatic}
           latencyMs={session.latencyMs}
           transport={session.transport}
           filesChannel={session.filesChannel}

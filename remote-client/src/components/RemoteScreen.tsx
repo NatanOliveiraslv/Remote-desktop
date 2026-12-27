@@ -48,6 +48,7 @@ interface RemoteScreenProps {
   remoteScreenWidth: number | null;
   remoteScreenHeight: number | null;
   fps: number;
+  screenStatic: boolean;
   latencyMs: number | null;
   transport: Transport;
   filesChannel: RTCDataChannel | null;
@@ -128,6 +129,7 @@ export function RemoteScreen({
   remoteScreenWidth,
   remoteScreenHeight,
   fps,
+  screenStatic,
   latencyMs,
   transport,
   filesChannel,
@@ -784,15 +786,28 @@ export function RemoteScreen({
                 </button>
               </div>
 
-              <div className="sidebar-meta" title="Quadros por segundo e latência de ponta a ponta">
+              <div
+                className="sidebar-meta"
+                title={
+                  screenStatic && videoActive
+                    ? "Tela parada: o agent economiza e só manda frame de manutenção; o FPS sobe na hora que algo se move"
+                    : "Quadros por segundo e latência de ponta a ponta"
+                }
+              >
                 <span>Desempenho</span>
                 <span className="sidebar-perf">
-                  {fps} FPS · {latencyMs ?? "–"} ms ·{" "}
-                  {videoActive
-                    ? "WebRTC · H.264"
-                    : transport === "webrtc"
-                      ? "WebRTC"
-                      : "WS"}
+                  {screenStatic && videoActive ? (
+                    <>tela parada · WebRTC · H.264</>
+                  ) : (
+                    <>
+                      {fps} FPS · {latencyMs ?? "–"} ms ·{" "}
+                      {videoActive
+                        ? "WebRTC · H.264"
+                        : transport === "webrtc"
+                          ? "WebRTC"
+                          : "WS"}
+                    </>
+                  )}
                 </span>
               </div>
 

@@ -39,7 +39,8 @@ atual:
   de encoders direta via IMFTransform (sem sink writer — as duas
   versões de bench com sink quebraram no notebook, 0x80070002 e
   0x80070057; o código que mede agora é o que entrega), entrada
-  NV12 convertida em CPU, saída Annex-B com SPS/PPS, CBR por
+  NV12 convertida na GPU (video processor D3D11, textura direto
+  pro MFT; conversão CPU de fallback), saída Annex-B com SPS/PPS, CBR por
   preset (Baixa 2,5 / Média 5 / Alta 8 Mbps), sem B-frames,
   keyframe sob demanda (PLI/FIR via interceptor RTCP, reconexão,
   descarte). MFT assíncrono é dirigido por créditos:
@@ -144,14 +145,38 @@ Conversão na GPU (video processor D3D11) fica pra próxima rodada
 se a conversão em CPU continuar acima de ~5 ms/frame após isto:
 o gargalo medido era alimentação, não conversão.
 
+Reteste (2026-12-27, `a40a61d`): alimentação corrigida — vídeo
+alimentados/entregues 23–26/s nos bons momentos, 6–7 Mbps — mas
+caindo pra ~15–20 quando a **conversão NV12 em CPU disparava pra
+17–71 ms/frame** sob carga (agent+servidor+client+YouTube no mesmo
+notebook), com transform a ~6 ms e espera 0. Conversão movida pra
+GPU nesta etapa: a captura copia cada frame GPU→GPU pra textura
+BGRA própria, o video processor D3D11 converte/escala pra NV12
+(BT.601 faixa limitada, mesma cor da conversão CPU, pool de 4
+texturas em rodízio pro MFT assíncrono nunca ler textura sendo
+reescrita) e a textura vai direto pro MFT como superfície DXGI
+(`MFCreateDXGISurfaceBuffer`), sem voltar pra CPU — só na tentativa
+com device manager, única que aceita superfície. Qualquer falha
+(criação do conversor, blit, superfície recusada no ProcessInput)
+desliga a conversão GPU pelo resto da sessão com o motivo no log e
+o mesmo frame segue pela conversão CPU, sem aposentar o encoder;
+a cadeia de tentativas e o fallback tiles seguem intactos. Log
+`[video]` rotula `conversão GPU|CPU|GPU+CPU`. Tela parada a 1–2 fps
+é desenho (pulados-estática 28–29, manutenção de 1/s, resposta ao
+primeiro movimento na mesma volta da captura): o client agora
+mostra "tela parada · WebRTC · H.264" nesse estado — heartbeat de
+tiles prova a captura viva — em vez de um FPS baixo com cara de
+travamento, sem inventar número. Aguardando reteste ao vivo
+(esperado: conversão ~1–2 ms/frame de submissão, vídeo sustentado
+perto de 30 mesmo sob carga).
+
 ## O que falta pra virar padrão
 
 1. Números do notebook dele (sondagem + logs) decidindo:
    - duplicação abre? captura bruta cai dos 25–42 ms do GDI?
    - existe encoder H.264 de hardware? ms/frame e bitrate viáveis?
-2. Track de vídeo H.264 implementada atrás da flag (acima);
-   falta validar ao vivo e, se a conversão NV12 em CPU pesar,
-   mover BGRA→NV12 pra GPU (a textura já nasce lá).
+2. Track de vídeo H.264 + conversão BGRA→NV12 na GPU
+   implementadas atrás da flag (acima); falta validar ao vivo.
 3. Remover as flags: DXGI/encode de hardware como padrão sondado,
    GDI+JPEG como fallback automático.
 4. Cursor: o Desktop Duplication não desenha o cursor no frame —
