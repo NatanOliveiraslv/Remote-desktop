@@ -1507,7 +1507,7 @@ fn capture_loop(
         match dxgi::HwEncodeBench::new(width, height, 4_000_000) {
             Ok(bench) => {
                 log_line(&format!(
-                    "[dxgi] bench de encode H.264 ativo ({width}x{height}, 4 Mbps alvo)"
+                    "[dxgi] bench de encode H.264 ativo ({width}x{height}, 4 Mbps alvo, 30 fps nominais, sink em memória)"
                 ));
                 hw_bench = Some(bench);
             }
@@ -1518,6 +1518,10 @@ fn capture_loop(
         }
     }
     let (mut st_hw_ms, mut st_hw_frames, mut st_hw_bytes) = (0f64, 0u64, 0u64);
+    // Bytes acumulados no sink em memória do bench desde a criação:
+    // ao passar do teto, o bench é recriado pra memória não crescer
+    // sem limite numa sessão longa (4 Mbps ≈ 0,5 MB/s).
+    let mut hw_sink_bytes: u64 = 0;
     let mut raw_frame: Vec<u8> = Vec::new();
     // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
     // xcap entrega RGBA. A extração RGB das tiles respeita isto.
@@ -1876,13 +1880,14 @@ fn capture_loop(
                 format!("{via} (dxgi desligado)")
             };
             let line = format!(
-                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{hw_part}",
+                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | alvo {}/s | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{hw_part}",
                 st_captures as f64 / secs,
                 per_capture(st_capture_ms),
                 per_capture(st_raw_ms),
                 per_capture(st_resize_ms),
                 per_capture(st_diff_ms),
                 via_label,
+                if via == "DXGI" { 30 } else { 20 },
                 st_sent as f64 / secs,
                 st_heartbeats as f64 / secs,
                 if st_sent > 0 { (st_encode_ms / st_sent as f64).round() as i64 } else { 0 },
@@ -1922,6 +1927,7 @@ fn capture_loop(
                         st_hw_ms += ms;
                         st_hw_frames += 1;
                         st_hw_bytes += bytes;
+                        hw_sink_bytes += bytes;
                     }
                     Err(e) => {
                         log_line(&format!(
@@ -1932,13 +1938,43 @@ fn capture_loop(
                     }
                 }
             }
+            // Sink em memória cheio: recria o bench (encoder novo,
+            // sink vazio) e a medição continua, sem crescer a RAM
+            // da sessão inteira.
+            if hw_bench.is_some() && hw_sink_bytes >= 24 * 1024 * 1024 {
+                hw_bench = None;
+                hw_sink_bytes = 0;
+                match dxgi::HwEncodeBench::new(width, height, 4_000_000) {
+                    Ok(bench) => {
+                        log_line("[dxgi] bench de encode reiniciado (sink em memória cheio)");
+                        hw_bench = Some(bench);
+                    }
+                    Err(e) => {
+                        log_line(&format!(
+                            "[dxgi] bench de encode não reiniciou ({e}); desligando o bench"
+                        ));
+                        hw_reason = Some(format!("falhou: {e}"));
+                    }
+                }
+            }
         }
 
-        // Pacing simples e comprovado: completa o período de 50 ms
-        // com sleep; frame pesado não espera nada (sem deadline, sem
-        // giro, sem espera extra em voltas alternadas).
+        // Pacing simples e comprovado: completa o período com
+        // sleep; frame pesado não espera nada (sem deadline, sem
+        // giro, sem espera extra em voltas alternadas — nada do
+        // pacing por deadline revertido em 2026-12-22).
+        // Medido no notebook (2026-12-27): captura DXGI bruta
+        // 2–17 ms contra 35–61 ms do GDI, mas o teto de 50 ms
+        // segurava tudo em 14–19/s. Com DXGI ativo o alvo sobe
+        // pra 30/s (33 ms) — um variável por vez, não 60 de uma
+        // vez; em vídeo o encode JPEG (23–35 ms) vira o teto e é
+        // esse o sinal pra track H.264. GDI/xcap seguem em 20/s.
         let elapsed = started.elapsed();
-        let target = std::time::Duration::from_millis(50); // até ~20 FPS
+        let target = if via == "DXGI" {
+            std::time::Duration::from_millis(33) // até ~30 FPS
+        } else {
+            std::time::Duration::from_millis(50) // até ~20 FPS
+        };
         if elapsed < target {
             std::thread::sleep(target - elapsed);
         }

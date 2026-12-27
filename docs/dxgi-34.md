@@ -35,14 +35,31 @@ atual:
   anterior é reaproveitado (custo ~0, heartbeat segue).
 - `ORBITA_DXGI_ENCODE=1` — bench de encode H.264 via Media
   Foundation (sink writer com transforms de hardware, entrada NV12
-  convertida em CPU, saída descartada): mede ms/frame e KB/s no log
-  `[fps]` (`hw-enc ... | hw ... KB/s`). Os tiles JPEG continuam
-  sendo o que o client recebe; o bench soma custo de CPU, então o
-  FPS da sessão com o bench ligado não é o FPS final.
+  convertida em CPU, saída MP4 em memória descartada — a primeira
+  versão usava arquivo temporário e quebrou com 0x80070002): mede
+  ms/frame e KB/s no log `[fps]` (`hw-enc ... | hw ... KB/s`), a
+  30 fps nominais e 4 Mbps alvo. Os tiles JPEG continuam sendo o
+  que o client recebe; o bench soma custo de CPU, então o FPS da
+  sessão com o bench ligado não é o FPS final.
 
 Métricas comparáveis nos mesmos cenários de sempre (tela parada,
-uso normal, vídeo): linha `[fps]` com `via DXGI|GDI|xcap`, ms por
-etapa e, com o bench, o custo do encode de hardware.
+uso normal, vídeo): linha `[fps]` com `via DXGI|GDI|xcap`, alvo de
+ritmo vigente, ms por etapa e, com o bench, o custo do encode de
+hardware.
+
+## Medido no notebook (2026-12-27)
+
+Intel HD Graphics 5500, saída 1920×1080, duplicação OK, encoder
+H.264 de hardware presente (Intel Quick Sync Video H.264 Encoder
+MFT), sem HEVC. Captura DXGI bruta **2–17 ms** contra 35–61 ms do
+GDI — mas o teto de ritmo de 50 ms segurava a captura em 14–19/s,
+e em vídeo o gargalo migrou pro encode JPEG (23–35 ms, ~20
+tiles/frame, até 2,5 MB/s). Ajustes desta etapa: bench consertado
+(sink em memória) pra medir o Quick Sync de verdade e alvo de
+captura de **30/s só quando a captura é DXGI** (GDI segue 20/s),
+sem pacing por deadline nem resolução adaptativa. Se em vídeo o
+encode JPEG virar o teto mesmo com captura barata, é o sinal pra
+track de vídeo H.264 (etapa seguinte).
 
 ## O que falta pra virar padrão
 

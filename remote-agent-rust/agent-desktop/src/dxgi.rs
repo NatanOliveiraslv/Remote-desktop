@@ -340,16 +340,19 @@ impl DxgiCapture {
 // Media Foundation: sondagem de encoders + bench de encode H.264.
 // ---------------------------------------------------------------------
 
+use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFSinkWriter, MFCreateAttributes, MFCreateFile, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Video, MFShutdown,
-    MFStartup, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    IMFActivate, IMFByteStream, IMFSinkWriter, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateMFByteStreamOnStream, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Video, MFStartup, MFTranscodeContainerType_MPEG4,
+    MFTEnumEx, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_NV12, MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_REGISTER_TYPE_INFO, MF_ACCESSMODE_WRITE, MF_FILEFLAGS_NONE, MF_MT_AVG_BITRATE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_OPENMODE_RESET_IF_EXIST, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+    MFT_REGISTER_TYPE_INFO, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_TRANSCODE_CONTAINERTYPE, MF_VERSION,
 };
+use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 
 fn mf_startup() -> Result<(), String> {
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -437,15 +440,19 @@ fn probe_encoders() -> Vec<String> {
 /// Bench de encode H.264 via Media Foundation (sink writer com
 /// transforms de hardware habilitados): converte o frame BGRA do
 /// preset pra NV12 em CPU, escreve a amostra e mede tempo/bytes.
-/// A saída é descartada (arquivo temporário): o spike prova custo e
+/// A saída vai pra um sink MP4 **em memória** (IStream sobre
+/// HGLOBAL, sem arquivo) e é descartada: o spike prova custo e
 /// bitrate; entregar como track WebRTC é a etapa seguinte.
+/// (A primeira versão usava arquivo temporário via MFCreateFile e
+/// quebrou no notebook com 0x80070002; memória elimina a classe
+/// inteira de falha de caminho/permissão.)
 pub struct HwEncodeBench {
     writer: IMFSinkWriter,
+    byte_stream: IMFByteStream,
     stream: u32,
     width: u32,
     height: u32,
     frame_index: i64,
-    path: std::path::PathBuf,
     last_bytes: u64,
     nv12: Vec<u8>,
 }
@@ -461,25 +468,21 @@ impl HwEncodeBench {
         mf_startup()?;
         unsafe {
             let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1)
+            MFCreateAttributes(&mut attributes, 2)
                 .map_err(|e| format!("MFCreateAttributes: {e}"))?;
             let attributes = attributes.ok_or("atributos ausentes")?;
             attributes
                 .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
                 .map_err(|e| format!("habilitar hardware transforms: {e}"))?;
-            let path = std::env::temp_dir().join("orbita-h264-bench.mp4");
-            let path_wide: Vec<u16> = path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let byte_stream = MFCreateFile(
-                MF_ACCESSMODE_WRITE,
-                MF_OPENMODE_RESET_IF_EXIST,
-                MF_FILEFLAGS_NONE,
-                windows::core::PCWSTR(path_wide.as_ptr()),
-            )
-            .map_err(|e| format!("MFCreateFile bench: {e}"))?;
+            // Sem URL/arquivo, o container precisa ser dito
+            // explicitamente: MP4 em memória.
+            attributes
+                .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
+                .map_err(|e| format!("container MP4 do bench: {e}"))?;
+            let mem_stream = CreateStreamOnHGlobal(HGLOBAL(std::ptr::null_mut()), true)
+                .map_err(|e| format!("CreateStreamOnHGlobal bench: {e}"))?;
+            let byte_stream = MFCreateMFByteStreamOnStream(&mem_stream)
+                .map_err(|e| format!("MFCreateMFByteStreamOnStream bench: {e}"))?;
             let writer = MFCreateSinkWriterFromURL(None, &byte_stream, &attributes)
                 .map_err(|e| format!("MFCreateSinkWriterFromURL: {e}"))?;
 
@@ -497,7 +500,7 @@ impl HwEncodeBench {
                 .SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)
                 .map_err(|e| e.to_string())?;
             output
-                .SetUINT64(&MF_MT_FRAME_RATE, (20u64 << 32) | 1)
+                .SetUINT64(&MF_MT_FRAME_RATE, (30u64 << 32) | 1)
                 .map_err(|e| e.to_string())?;
             output
                 .SetUINT32(&MF_MT_INTERLACE_MODE, 2) // progressivo
@@ -517,7 +520,7 @@ impl HwEncodeBench {
                 .SetUINT64(&MF_MT_FRAME_SIZE, ((width as u64) << 32) | height as u64)
                 .map_err(|e| e.to_string())?;
             input
-                .SetUINT64(&MF_MT_FRAME_RATE, (20u64 << 32) | 1)
+                .SetUINT64(&MF_MT_FRAME_RATE, (30u64 << 32) | 1)
                 .map_err(|e| e.to_string())?;
             input
                 .SetUINT32(&MF_MT_INTERLACE_MODE, 2)
@@ -528,21 +531,24 @@ impl HwEncodeBench {
             writer
                 .BeginWriting()
                 .map_err(|e| format!("BeginWriting: {e}"))?;
+            // O cabeçalho MP4 já escrito não conta como bitrate.
+            let last_bytes = byte_stream.GetLength().unwrap_or(0);
             Ok(Self {
                 writer,
+                byte_stream,
                 stream,
                 width,
                 height,
                 frame_index: 0,
-                path,
-                last_bytes: 0,
+                last_bytes,
                 nv12: Vec::new(),
             })
         }
     }
 
     /// Encoda um frame BGRA/RGBA (stride = largura do preset × 4).
-    /// Devolve (ms gastos, bytes novos no arquivo de saída).
+    /// Devolve (ms gastos na conversão NV12 + entrega ao encoder,
+    /// bytes novos no sink em memória).
     pub fn encode(
         &mut self,
         frame: &[u8],
@@ -572,19 +578,19 @@ impl HwEncodeBench {
                 .map_err(|e| e.to_string())?;
             let sample = MFCreateSample().map_err(|e| e.to_string())?;
             sample.AddBuffer(&buffer).map_err(|e| e.to_string())?;
-            // 20 fps nominais: duração/tempo em unidades de 100 ns.
+            // 30 fps nominais: duração/tempo em unidades de 100 ns.
             sample
-                .SetSampleDuration(500_000)
+                .SetSampleDuration(333_333)
                 .map_err(|e| e.to_string())?;
             sample
-                .SetSampleTime(self.frame_index * 500_000)
+                .SetSampleTime(self.frame_index * 333_333)
                 .map_err(|e| e.to_string())?;
             self.writer
                 .WriteSample(self.stream, &sample)
                 .map_err(|e| format!("WriteSample: {e}"))?;
         }
         self.frame_index += 1;
-        let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let bytes = unsafe { self.byte_stream.GetLength() }.unwrap_or(self.last_bytes);
         let delta = bytes.saturating_sub(self.last_bytes);
         self.last_bytes = bytes;
         Ok((started.elapsed().as_secs_f64() * 1000.0, delta))
@@ -593,11 +599,11 @@ impl HwEncodeBench {
 
 impl Drop for HwEncodeBench {
     fn drop(&mut self) {
+        // Sem MFShutdown: o MF é do processo (sondagem e bench
+        // recriado compartilham) e o mf_startup só roda uma vez.
         unsafe {
             let _ = self.writer.Finalize();
-            let _ = MFShutdown();
         }
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
