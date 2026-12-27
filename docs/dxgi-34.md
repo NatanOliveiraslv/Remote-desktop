@@ -33,19 +33,28 @@ atual:
   captura DXGI preferida com fallback GDI. Tela parada: o
   `AcquireNextFrame` com timeout devolve "sem mudança" e o frame
   anterior é reaproveitado (custo ~0, heartbeat segue).
-- `ORBITA_DXGI_ENCODE=1` — bench de encode H.264 via Media
-  Foundation (sink writer com transforms de hardware, entrada NV12
-  convertida em CPU, saída MP4 em memória descartada — a primeira
-  versão usava arquivo temporário e quebrou com 0x80070002): mede
-  ms/frame e KB/s no log `[fps]` (`hw-enc ... | hw ... KB/s`), a
-  30 fps nominais e 4 Mbps alvo. Os tiles JPEG continuam sendo o
-  que o client recebe; o bench soma custo de CPU, então o FPS da
-  sessão com o bench ligado não é o FPS final.
+- `ORBITA_DXGI=1` também tenta a **track de vídeo H.264**: encoder
+  de hardware direto via IMFTransform (sem sink writer — as duas
+  versões de bench com sink quebraram no notebook, 0x80070002 e
+  0x80070057; o código que mede agora é o que entrega), entrada
+  NV12 convertida em CPU, saída Annex-B com SPS/PPS, CBR por
+  preset (Baixa 1,5 / Média 2,5 / Alta 4 Mbps), sem B-frames,
+  keyframe sob demanda (PLI/FIR via interceptor RTCP, reconexão,
+  descarte). O client oferece transceiver recvonly com preferência
+  H.264 e mostra `<video>` sob o canvas (canvas transparente por
+  cima segue como superfície de input/zoom). Encoder ou track
+  falhando em qualquer ponto: tiles JPEG seguem, sem derrubar a
+  sessão nem pedir PIN; client antigo sem m-line de vídeo nem
+  recebe a track.
+- `ORBITA_DXGI_ENCODE=1` sozinho — o mesmo encoder em modo bench
+  (mede ms/frame e KB/s no `[fps]`, descarta a saída, tiles
+  entregues).
 
 Métricas comparáveis nos mesmos cenários de sempre (tela parada,
-uso normal, vídeo): linha `[fps]` com `via DXGI|GDI|xcap`, alvo de
-ritmo vigente, ms por etapa e, com o bench, o custo do encode de
-hardware.
+uso normal, vídeo): linha `[fps]` com `via DXGI|GDI|xcap`, caminho
+vigente (`H.264 hw` ou `tiles`), alvo de ritmo, ms por etapa,
+`hw-enc ms/frame` e `hw KB/s`; no client, indicador
+`WebRTC · H.264` e FPS dos frames apresentados pelo decoder.
 
 ## Medido no notebook (2026-12-27)
 
@@ -61,14 +70,21 @@ sem pacing por deadline nem resolução adaptativa. Se em vídeo o
 encode JPEG virar o teto mesmo com captura barata, é o sinal pra
 track de vídeo H.264 (etapa seguinte).
 
+Reteste com alvo 30/s (2026-12-27): captura chegou a 30/s parado
+(bruta 0–4 ms), mas em vídeo caiu pra 14–27/s — encode JPEG
+18–42 ms com ~18 tiles/frame e 1,7–3 MB/s, captura bruta subindo
+pra 11–25 ms sob carga (agent+servidor+client no mesmo notebook).
+O teto é o JPEG: implementada a track H.264 descrita acima,
+aguardando validação ao vivo.
+
 ## O que falta pra virar padrão
 
 1. Números do notebook dele (sondagem + logs) decidindo:
    - duplicação abre? captura bruta cai dos 25–42 ms do GDI?
    - existe encoder H.264 de hardware? ms/frame e bitrate viáveis?
-2. Se sim: track de vídeo WebRTC no client (decode H.264 do
-   navegador), conversão BGRA→NV12 na GPU (a textura já nasce lá),
-   keyframe sob pedido (PLI), bitrate por preset.
+2. Track de vídeo H.264 implementada atrás da flag (acima);
+   falta validar ao vivo e, se a conversão NV12 em CPU pesar,
+   mover BGRA→NV12 pra GPU (a textura já nasce lá).
 3. Remover as flags: DXGI/encode de hardware como padrão sondado,
    GDI+JPEG como fallback automático.
 4. Cursor: o Desktop Duplication não desenha o cursor no frame —

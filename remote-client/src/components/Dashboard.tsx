@@ -262,6 +262,8 @@ export function Dashboard() {
           statusMessage={session.statusMessage}
           hasFrame={session.hasFrame}
           canvasRef={session.canvasRef}
+          videoRef={session.videoRef}
+          videoActive={session.videoActive}
           remoteSessionId={session.remoteSessionId}
           remoteScreenWidth={session.remoteScreenWidth}
           remoteScreenHeight={session.remoteScreenHeight}

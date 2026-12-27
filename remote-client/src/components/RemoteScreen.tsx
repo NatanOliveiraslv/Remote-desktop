@@ -39,6 +39,11 @@ interface RemoteScreenProps {
   statusMessage: string;
   hasFrame: boolean;
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  // Track de vídeo H.264 (#34): quando ativa, o <video> mostra a
+  // tela e o canvas (transparente, por cima) segue como superfície
+  // de input/zoom — overlay e controles não mudam.
+  videoRef: RefObject<HTMLVideoElement | null>;
+  videoActive: boolean;
   remoteSessionId: string | null;
   remoteScreenWidth: number | null;
   remoteScreenHeight: number | null;
@@ -117,6 +122,8 @@ export function RemoteScreen({
   statusMessage,
   hasFrame,
   canvasRef,
+  videoRef,
+  videoActive,
   remoteSessionId,
   remoteScreenWidth,
   remoteScreenHeight,
@@ -666,13 +673,35 @@ export function RemoteScreen({
       aria-label={`Sessão remota com ${computerName}`}
       onContextMenu={(event) => event.preventDefault()}
     >
+      {/* Track de vídeo H.264 (#34) sob o canvas: mesma geometria
+          (object-fit contain + zoom), sem capturar input. */}
+      <video
+        ref={videoRef}
+        className="session-image session-video"
+        style={{
+          // opacity, não display:none: elemento escondido pode não
+          // apresentar frames (requestVideoFrameCallback nunca
+          // dispara e o vídeo nunca ativa). O canvas opaco por
+          // cima cobre até a ativação.
+          display: hasFrame ? "block" : "none",
+          opacity: videoActive ? 1 : 0,
+          transform: `translate(${zoom.view.x}px, ${zoom.view.y}px) scale(${zoom.view.scale})`,
+        }}
+        autoPlay
+        muted
+        playsInline
+        aria-label={`Tela de ${computerName} (vídeo)`}
+      />
       {/* Mantém o canvas montado desde o início da sessão para que o primeiro
-          keyframe já possa ser pintado assim que chegar pelo WebSocket. */}
+          keyframe já possa ser pintado assim que chegar pelo WebSocket.
+          Com o vídeo ativo ele fica transparente por cima, só como
+          superfície de input/zoom. */}
       <canvas
         ref={canvasRef}
         className={`session-image ${zoom.panActive ? "session-image-pan" : ""}`}
         style={{
           display: hasFrame ? "block" : "none",
+          opacity: videoActive ? 0 : 1,
           transform: `translate(${zoom.view.x}px, ${zoom.view.y}px) scale(${zoom.view.scale})`,
         }}
         aria-label={`Tela de ${computerName}`}
@@ -758,7 +787,12 @@ export function RemoteScreen({
               <div className="sidebar-meta" title="Quadros por segundo e latência de ponta a ponta">
                 <span>Desempenho</span>
                 <span className="sidebar-perf">
-                  {fps} FPS · {latencyMs ?? "–"} ms · {transport === "webrtc" ? "WebRTC" : "WS"}
+                  {fps} FPS · {latencyMs ?? "–"} ms ·{" "}
+                  {videoActive
+                    ? "WebRTC · H.264"
+                    : transport === "webrtc"
+                      ? "WebRTC"
+                      : "WS"}
                 </span>
               </div>
 

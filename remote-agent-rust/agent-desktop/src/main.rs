@@ -1418,8 +1418,10 @@ fn capture_loop(
     let log_path = std::env::temp_dir().join("orbita-fps.log");
     let _ = std::fs::write(&log_path, "[fps] início da sessão\n");
     let mut stats_since = std::time::Instant::now();
-    let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) = (0u64, 0u64, 0u64, 0u64);
-    let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) = (0f64, 0f64, 0u64, 0u64);
+    let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) =
+        (0u64, 0u64, 0u64, 0u64);
+    let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) =
+        (0f64, 0f64, 0u64, 0u64);
     // Tempos por etapa pra provar onde o tempo vai: captura bruta,
     // resize (só fallback xcap) e diff/hash.
     let (mut st_raw_ms, mut st_resize_ms, mut st_diff_ms) = (0f64, 0f64, 0f64);
@@ -1499,29 +1501,46 @@ fn capture_loop(
             }
         }
     }
-    // Bench de encode H.264 de hardware (ORBITA_DXGI_ENCODE=1): mede
-    // custo/bitrate sem entregar; os tiles JPEG seguem pro client.
-    let mut hw_bench: Option<dxgi::HwEncodeBench> = None;
+    // Encoder H.264 de hardware direto via IMFTransform (#34).
+    // ORBITA_DXGI=1: entrega pela track de vídeo WebRTC quando ela
+    // negociar/conectar (tiles JPEG até lá e em qualquer falha).
+    // ORBITA_DXGI_ENCODE=1 sozinho: mesmo encoder em modo bench
+    // (mede e descarta, tiles entregues) — o código que mede é o
+    // que entrega, sem sink writer no caminho.
+    let video_bitrate = match quality {
+        QualityPreset::Low => 1_500_000,
+        QualityPreset::Medium => 2_500_000,
+        QualityPreset::High => 4_000_000,
+    };
+    let mut hw_encoder: Option<dxgi::HwH264Encoder> = None;
     let mut hw_reason: Option<String> = None;
-    if encode_enabled {
-        match dxgi::HwEncodeBench::new(width, height, 4_000_000) {
-            Ok(bench) => {
+    if dxgi_enabled || encode_enabled {
+        match dxgi::HwH264Encoder::new(width, height, video_bitrate, 30) {
+            Ok(encoder) => {
                 log_line(&format!(
-                    "[dxgi] bench de encode H.264 ativo ({width}x{height}, 4 Mbps alvo, 30 fps nominais, sink em memória)"
+                    "[dxgi] encoder H.264 de hardware ativo: {} ({width}x{height}, {} Mbps alvo, 30 fps, IMFTransform direto{})",
+                    encoder.name(),
+                    video_bitrate / 1_000_000,
+                    if dxgi_enabled { "" } else { ", modo bench" }
                 ));
-                hw_bench = Some(bench);
+                hw_encoder = Some(encoder);
             }
             Err(e) => {
-                log_line(&format!("[dxgi] bench de encode indisponível: {e}"));
+                log_line(&format!(
+                    "[dxgi] encoder H.264 de hardware indisponível: {e}; seguindo nos tiles JPEG"
+                ));
                 hw_reason = Some(format!("indisponível: {e}"));
+                if let Some(session) = &webrtc {
+                    session.disable_video(&e);
+                }
             }
         }
     }
     let (mut st_hw_ms, mut st_hw_frames, mut st_hw_bytes) = (0f64, 0u64, 0u64);
-    // Bytes acumulados no sink em memória do bench desde a criação:
-    // ao passar do teto, o bench é recriado pra memória não crescer
-    // sem limite numa sessão longa (4 Mbps ≈ 0,5 MB/s).
-    let mut hw_sink_bytes: u64 = 0;
+    let mut st_video_sent: u64 = 0;
+    let mut last_video_keyframe = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let mut last_video_sent_at: Option<std::time::Instant> = None;
+    let mut video_none_streak: u32 = 0;
     let mut raw_frame: Vec<u8> = Vec::new();
     // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
     // xcap entrega RGBA. A extração RGB das tiles respeita isto.
@@ -1580,8 +1599,7 @@ fn capture_loop(
                     ));
                     dxgi_reason = reason;
                     dxgi_capture = None;
-                    dxgi_retry_at =
-                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    dxgi_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 }
             }
         }
@@ -1700,148 +1718,241 @@ fn capture_loop(
             // velho. (descartados=0 no log do colapso: não era isto.)
             st_dropped += 1;
         } else {
-            let encode_started = std::time::Instant::now();
-            // Encode JPEG das tiles sujas em paralelo. Log de
-            // 2026-12-23 (1366×768, vídeo): encode 60–131 ms com
-            // 10–18 tiles era o gargalo que derrubava a captura pra
-            // 5,8–9,9/s, porque captura e encode são seriais na
-            // volta. Melhorias, medidas contra o encoder antigo:
-            // - crate `jpeg-encoder` com SIMD: ~3x mais rápido e
-            //   arquivos 17–28% menores na mesma qualidade;
-            // - extração RGB direta do frame BGRA/RGBA (sem tile
-            //   RGBA intermediária nem conversão RGBA→RGB do encoder);
-            // - 4:2:0 em cena pesada (dirty > 40%): menos ~17% de
-            //   tempo e ~14% de banda; cena leve segue 4:2:2, igual
-            //   a antes, pra texto não borrar;
-            // - balanceamento dinâmico entre threads (índice atômico):
-            //   os chunks fixos de antes deixavam uma thread com
-            //   5 tiles e outra com 2 em frame de 17.
-            let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
-            // Keyframe é a imagem de referência: sempre qualidade
-            // cheia e 4:2:2, mesmo com dirty = 100% (antes ele caía
-            // no fator degradado de cena pesada).
-            let quality_factor = if keyframe || dirty_ratio <= 0.4 {
-                1.0
-            } else if dirty_ratio > 0.7 {
-                0.55
-            } else {
-                0.75
-            };
-            if quality_factor < 1.0 {
-                refresh_pending = true;
-                last_heavy = Some(std::time::Instant::now());
-            }
-            let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
-            let sampling = if !keyframe && dirty_ratio > 0.4 {
-                jpeg_encoder::SamplingFactor::R_4_2_0
-            } else {
-                jpeg_encoder::SamplingFactor::R_4_2_2
-            };
-            let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
-                let x = col * tile_size;
-                let y = row * tile_size;
-                let w = tile_size.min(width - x);
-                let h = tile_size.min(height - y);
-                // Extrai a tile já em RGB (3 bytes/pixel), trocando
-                // B↔R só aqui quando o frame é BGRA (GDI).
-                let mut tile_rgb = Vec::with_capacity((w * h * 3) as usize);
-                for ty in 0..h {
-                    let start = (((y + ty) * width + x) * 4) as usize;
-                    let line = &raw_frame[start..start + (w * 4) as usize];
-                    if frame_bgra {
-                        for px in line.chunks_exact(4) {
-                            tile_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+            // Track de vídeo H.264 (#34): encoder aberto e track
+            // negociada/conectada → entrega H.264 e pula o JPEG
+            // (o teto medido em vídeo: 18–42 ms, 1,7–3 MB/s).
+            // Falha do encoder desliga o vídeo nesta sessão e este
+            // mesmo frame segue pros tiles, sem derrubar nada.
+            let mut handled_by_video = false;
+            let video_active = dxgi_enabled
+                && hw_encoder.is_some()
+                && webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false);
+            if video_active {
+                let force =
+                    keyframe || last_video_keyframe.elapsed() >= std::time::Duration::from_secs(15);
+                let result = hw_encoder
+                    .as_mut()
+                    .unwrap()
+                    .encode(&raw_frame, width, frame_bgra, force);
+                match result {
+                    Ok(Some(encoded)) => {
+                        video_none_streak = 0;
+                        st_hw_ms += encoded.ms;
+                        st_hw_frames += 1;
+                        st_hw_bytes += encoded.data.len() as u64;
+                        st_encode_ms += encoded.ms;
+                        st_dirty += dirty_coords.len() as u64;
+                        let payload_len = encoded.data.len() as u64;
+                        // Duração real desde o frame anterior: o
+                        // timestamp RTP acompanha o relógio, não um
+                        // 30 fps presumido (tela parada → movimento
+                        // não pode acelerar o decoder).
+                        let duration = last_video_sent_at
+                            .map(|t| t.elapsed())
+                            .unwrap_or(std::time::Duration::from_millis(33))
+                            .clamp(
+                                std::time::Duration::from_millis(1),
+                                std::time::Duration::from_millis(1000),
+                            );
+                        let sent = webrtc
+                            .as_ref()
+                            .map(|s| s.try_send_video(encoded.data, duration))
+                            .unwrap_or(false);
+                        if sent {
+                            last_video_sent_at = Some(std::time::Instant::now());
+                            st_sent += 1;
+                            st_video_sent += 1;
+                            st_bytes += payload_len;
+                            previous_hashes.clone_from(&hashes);
+                            if encoded.keyframe {
+                                last_video_keyframe = std::time::Instant::now();
+                                last_keyframe = std::time::Instant::now();
+                                force_keyframe.store(false, Relaxed);
+                                refresh_pending = false;
+                            }
+                        } else {
+                            st_dropped += 1;
+                            // Frame H.264 descartado quebra a cadeia
+                            // de predição: próximo é keyframe.
+                            force_keyframe.store(true, Relaxed);
                         }
-                    } else {
-                        for px in line.chunks_exact(4) {
-                            tile_rgb.extend_from_slice(&px[..3]);
+                        handled_by_video = true;
+                    }
+                    // Encoder segurando um frame (buffering inicial):
+                    // nada entregue nesta volta, próximo destrava.
+                    // Segurando demais (~1 s) é encoder travado:
+                    // desliga o vídeo e os tiles voltam.
+                    Ok(None) => {
+                        video_none_streak += 1;
+                        if video_none_streak >= 30 {
+                            log_line(
+                                "[dxgi] encoder H.264 sem entregar frame há ~1 s; desligando o vídeo e voltando pros tiles",
+                            );
+                            hw_reason = Some("sem entregar frame".into());
+                            hw_encoder = None;
+                            if let Some(session) = &webrtc {
+                                session.disable_video("encoder sem entregar frame");
+                            }
+                        } else {
+                            handled_by_video = true;
+                        }
+                    }
+                    Err(e) => {
+                        log_line(&format!(
+                            "[dxgi] encoder H.264 falhou ({e}); desligando o vídeo e voltando pros tiles"
+                        ));
+                        hw_reason = Some(format!("falhou: {e}"));
+                        hw_encoder = None;
+                        if let Some(session) = &webrtc {
+                            session.disable_video(&e);
                         }
                     }
                 }
-                let mut jpeg = Vec::with_capacity((w * h / 8) as usize);
-                let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, jpeg_quality);
-                encoder.set_sampling_factor(sampling);
-                match encoder.encode(
-                    &tile_rgb,
-                    w as u16,
-                    h as u16,
-                    jpeg_encoder::ColorType::Rgb,
-                ) {
-                    Ok(()) => Some((col, row, jpeg)),
-                    Err(_) => None,
+            }
+            if !handled_by_video {
+                let encode_started = std::time::Instant::now();
+                // Encode JPEG das tiles sujas em paralelo. Log de
+                // 2026-12-23 (1366×768, vídeo): encode 60–131 ms com
+                // 10–18 tiles era o gargalo que derrubava a captura pra
+                // 5,8–9,9/s, porque captura e encode são seriais na
+                // volta. Melhorias, medidas contra o encoder antigo:
+                // - crate `jpeg-encoder` com SIMD: ~3x mais rápido e
+                //   arquivos 17–28% menores na mesma qualidade;
+                // - extração RGB direta do frame BGRA/RGBA (sem tile
+                //   RGBA intermediária nem conversão RGBA→RGB do encoder);
+                // - 4:2:0 em cena pesada (dirty > 40%): menos ~17% de
+                //   tempo e ~14% de banda; cena leve segue 4:2:2, igual
+                //   a antes, pra texto não borrar;
+                // - balanceamento dinâmico entre threads (índice atômico):
+                //   os chunks fixos de antes deixavam uma thread com
+                //   5 tiles e outra com 2 em frame de 17.
+                let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
+                // Keyframe é a imagem de referência: sempre qualidade
+                // cheia e 4:2:2, mesmo com dirty = 100% (antes ele caía
+                // no fator degradado de cena pesada).
+                let quality_factor = if keyframe || dirty_ratio <= 0.4 {
+                    1.0
+                } else if dirty_ratio > 0.7 {
+                    0.55
+                } else {
+                    0.75
+                };
+                if quality_factor < 1.0 {
+                    refresh_pending = true;
+                    last_heavy = Some(std::time::Instant::now());
                 }
-            };
-            let dirty: Vec<(u32, u32, Vec<u8>)> = if dirty_coords.len() <= 2 {
-                // Poucas tiles: sequencial, sem custo de spawn.
-                dirty_coords
-                    .iter()
-                    .filter_map(|(col, row)| encode_tile(*col, *row))
-                    .collect()
-            } else {
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(dirty_coords.len());
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (0..threads)
-                        .map(|_| {
-                            scope.spawn(|| {
-                                let mut local = Vec::new();
-                                loop {
-                                    let index = next.fetch_add(1, Relaxed);
-                                    let Some((col, row)) = dirty_coords.get(index) else {
-                                        break;
-                                    };
-                                    if let Some(tile) = encode_tile(*col, *row) {
-                                        local.push(tile);
-                                    }
-                                }
-                                local
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().unwrap_or_default())
+                let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+                let sampling = if !keyframe && dirty_ratio > 0.4 {
+                    jpeg_encoder::SamplingFactor::R_4_2_0
+                } else {
+                    jpeg_encoder::SamplingFactor::R_4_2_2
+                };
+                let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
+                    let x = col * tile_size;
+                    let y = row * tile_size;
+                    let w = tile_size.min(width - x);
+                    let h = tile_size.min(height - y);
+                    // Extrai a tile já em RGB (3 bytes/pixel), trocando
+                    // B↔R só aqui quando o frame é BGRA (GDI).
+                    let mut tile_rgb = Vec::with_capacity((w * h * 3) as usize);
+                    for ty in 0..h {
+                        let start = (((y + ty) * width + x) * 4) as usize;
+                        let line = &raw_frame[start..start + (w * 4) as usize];
+                        if frame_bgra {
+                            for px in line.chunks_exact(4) {
+                                tile_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                            }
+                        } else {
+                            for px in line.chunks_exact(4) {
+                                tile_rgb.extend_from_slice(&px[..3]);
+                            }
+                        }
+                    }
+                    let mut jpeg = Vec::with_capacity((w * h / 8) as usize);
+                    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, jpeg_quality);
+                    encoder.set_sampling_factor(sampling);
+                    match encoder.encode(
+                        &tile_rgb,
+                        w as u16,
+                        h as u16,
+                        jpeg_encoder::ColorType::Rgb,
+                    ) {
+                        Ok(()) => Some((col, row, jpeg)),
+                        Err(_) => None,
+                    }
+                };
+                let dirty: Vec<(u32, u32, Vec<u8>)> = if dirty_coords.len() <= 2 {
+                    // Poucas tiles: sequencial, sem custo de spawn.
+                    dirty_coords
+                        .iter()
+                        .filter_map(|(col, row)| encode_tile(*col, *row))
                         .collect()
-                })
-            };
-            st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
-            st_dirty += dirty.len() as u64;
+                } else {
+                    let threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(dirty_coords.len());
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                scope.spawn(|| {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let index = next.fetch_add(1, Relaxed);
+                                        let Some((col, row)) = dirty_coords.get(index) else {
+                                            break;
+                                        };
+                                        if let Some(tile) = encode_tile(*col, *row) {
+                                            local.push(tile);
+                                        }
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap_or_default())
+                            .collect()
+                    })
+                };
+                st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
+                st_dirty += dirty.len() as u64;
 
-            let mut payload = header(keyframe, dirty.len());
-            for (col, row, jpeg) in &dirty {
-                let w = tile_size.min(width - col * tile_size);
-                let h = tile_size.min(height - row * tile_size);
-                payload.push(*col as u8);
-                payload.push(*row as u8);
-                payload.extend_from_slice(&(w as u16).to_be_bytes());
-                payload.extend_from_slice(&(h as u16).to_be_bytes());
-                payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
-                payload.extend_from_slice(jpeg);
-            }
-            let payload_len = payload.len() as u64;
-            match route_frame(&commands, &webrtc, payload) {
-                Ok(()) => {
-                    st_sent += 1;
-                    st_bytes += payload_len;
-                    // Só confirma os hashes com o frame aceito e
-                    // completo; senão a próxima captura reenvia.
-                    if dirty.len() == dirty_coords.len() {
-                        previous_hashes.clone_from(&hashes);
-                    }
-                    if keyframe {
-                        last_keyframe = std::time::Instant::now();
-                        force_keyframe.store(false, Relaxed);
-                        // Keyframe enviado (qualidade cheia) recompõe
-                        // a imagem; se o frame cair por backpressure,
-                        // o refresh segue pendente pra próxima volta.
-                        refresh_pending = false;
-                    }
+                let mut payload = header(keyframe, dirty.len());
+                for (col, row, jpeg) in &dirty {
+                    let w = tile_size.min(width - col * tile_size);
+                    let h = tile_size.min(height - row * tile_size);
+                    payload.push(*col as u8);
+                    payload.push(*row as u8);
+                    payload.extend_from_slice(&(w as u16).to_be_bytes());
+                    payload.extend_from_slice(&(h as u16).to_be_bytes());
+                    payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+                    payload.extend_from_slice(jpeg);
                 }
-                Err(true) => break,
-                Err(false) => st_dropped += 1,
+                let payload_len = payload.len() as u64;
+                match route_frame(&commands, &webrtc, payload) {
+                    Ok(()) => {
+                        st_sent += 1;
+                        st_bytes += payload_len;
+                        // Só confirma os hashes com o frame aceito e
+                        // completo; senão a próxima captura reenvia.
+                        if dirty.len() == dirty_coords.len() {
+                            previous_hashes.clone_from(&hashes);
+                        }
+                        if keyframe {
+                            last_keyframe = std::time::Instant::now();
+                            force_keyframe.store(false, Relaxed);
+                            // Keyframe enviado (qualidade cheia) recompõe
+                            // a imagem; se o frame cair por backpressure,
+                            // o refresh segue pendente pra próxima volta.
+                            refresh_pending = false;
+                        }
+                    }
+                    Err(true) => break,
+                    Err(false) => st_dropped += 1,
+                }
             }
         }
 
@@ -1854,20 +1965,29 @@ fn capture_loop(
                     0
                 }
             };
+            // Caminho vigente da tela nesta janela: H.264 de
+            // hardware pela track, ou tiles JPEG.
+            let caminho = if st_video_sent > 0 {
+                "H.264 hw"
+            } else {
+                "tiles"
+            };
             let hw_part = if st_hw_frames > 0 {
                 format!(
                     " | hw-enc {:.0} ms/frame | hw {:.0} KB/s",
                     st_hw_ms / st_hw_frames as f64,
                     st_hw_bytes as f64 / secs / 1024.0
                 )
-            } else if encode_enabled {
+            } else if dxgi_enabled || encode_enabled {
                 // Flag ligada sem hw-enc: o motivo aparece na própria
                 // linha, não só num log que pode passar batido.
                 format!(
                     " | hw-enc: {}",
-                    hw_reason
-                        .as_deref()
-                        .unwrap_or("sem frame com mudança ainda")
+                    hw_reason.as_deref().unwrap_or(if dxgi_enabled {
+                        "aguardando track de vídeo conectar"
+                    } else {
+                        "sem frame com mudança ainda"
+                    })
                 )
             } else {
                 String::new()
@@ -1880,13 +2000,14 @@ fn capture_loop(
                 format!("{via} (dxgi desligado)")
             };
             let line = format!(
-                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | alvo {}/s | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{hw_part}",
+                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | caminho {} | alvo {}/s | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{hw_part}",
                 st_captures as f64 / secs,
                 per_capture(st_capture_ms),
                 per_capture(st_raw_ms),
                 per_capture(st_resize_ms),
                 per_capture(st_diff_ms),
                 via_label,
+                caminho,
                 if via == "DXGI" { 30 } else { 20 },
                 st_sent as f64 / secs,
                 st_heartbeats as f64 / secs,
@@ -1915,45 +2036,29 @@ fn capture_loop(
             st_hw_ms = 0.0;
             st_hw_frames = 0;
             st_hw_bytes = 0;
+            st_video_sent = 0;
         }
 
-        // Bench de encode de hardware: só em frame com mudança, sem
-        // entregar a saída. Erro desliga o bench (log uma vez), a
-        // sessão segue nos tiles JPEG.
-        if !dirty_coords.is_empty() {
-            if let Some(bench) = hw_bench.as_mut() {
-                match bench.encode(&raw_frame, width, frame_bgra) {
-                    Ok((ms, bytes)) => {
-                        st_hw_ms += ms;
+        // Bench puro (ORBITA_DXGI_ENCODE=1 sem ORBITA_DXGI): o
+        // mesmo encoder direto, medindo e descartando em frame com
+        // mudança; tiles JPEG entregues. Com ORBITA_DXGI=1 quem
+        // encoda é o branch de vídeo acima (ou ninguém, até a track
+        // conectar — sem custo extra escondido).
+        if encode_enabled && !dxgi_enabled && !dirty_coords.is_empty() {
+            if let Some(encoder) = hw_encoder.as_mut() {
+                match encoder.encode(&raw_frame, width, frame_bgra, false) {
+                    Ok(Some(encoded)) => {
+                        st_hw_ms += encoded.ms;
                         st_hw_frames += 1;
-                        st_hw_bytes += bytes;
-                        hw_sink_bytes += bytes;
+                        st_hw_bytes += encoded.data.len() as u64;
                     }
+                    Ok(None) => {}
                     Err(e) => {
                         log_line(&format!(
                             "[dxgi] bench de encode falhou ({e}); desligando o bench"
                         ));
                         hw_reason = Some(format!("falhou: {e}"));
-                        hw_bench = None;
-                    }
-                }
-            }
-            // Sink em memória cheio: recria o bench (encoder novo,
-            // sink vazio) e a medição continua, sem crescer a RAM
-            // da sessão inteira.
-            if hw_bench.is_some() && hw_sink_bytes >= 24 * 1024 * 1024 {
-                hw_bench = None;
-                hw_sink_bytes = 0;
-                match dxgi::HwEncodeBench::new(width, height, 4_000_000) {
-                    Ok(bench) => {
-                        log_line("[dxgi] bench de encode reiniciado (sink em memória cheio)");
-                        hw_bench = Some(bench);
-                    }
-                    Err(e) => {
-                        log_line(&format!(
-                            "[dxgi] bench de encode não reiniciou ({e}); desligando o bench"
-                        ));
-                        hw_reason = Some(format!("falhou: {e}"));
+                        hw_encoder = None;
                     }
                 }
             }

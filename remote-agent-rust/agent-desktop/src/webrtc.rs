@@ -21,13 +21,25 @@ use std::sync::{Arc, Mutex};
 use agent_core::protocol::{parse_server_message, AgentMessage, ServerMessage};
 use agent_core::ws::AgentCommand;
 use bytes::BytesMut;
+use rtc::interceptor::{Attribute, Interceptor, Packet, Slot, StreamInfo, TaggedPacket};
+use rtc::media::Sample;
+use rtc::media_stream::MediaStreamTrack;
+use rtc::rtcp::payload_feedbacks::full_intra_request::FullIntraRequest;
+use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+};
+use rtc::sansio::Protocol;
 use tokio::sync::mpsc;
 use webrtc::data_channel::{DataChannel, DataChannelEvent, RTCDataChannelState};
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
 use webrtc::peer_connection::{
     register_default_interceptors, MediaEngine, PeerConnection, PeerConnectionBuilder,
     PeerConnectionEventHandler, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState,
     RTCIceServer, RTCPeerConnectionState, RTCSessionDescription, Registry,
 };
+use webrtc::rtp_transceiver::RtpSender;
 
 /// STUN público. Fora da LAN, uma parcela das redes vai precisar de
 /// TURN próprio com credenciais temporárias do servidor (etapa do
@@ -154,6 +166,18 @@ pub fn enabled() -> bool {
     )
 }
 
+/// Track de vídeo H.264 (#34): tentada quando o spike DXGI está
+/// ligado (`ORBITA_DXGI=1` — a flag é do spike; o destino é o
+/// caminho nativo sempre ativo, sondado, com fallback pros tiles).
+/// A captura só entrega H.264 se o encoder de hardware abrir E a
+/// track negociar; qualquer falha volta pros tiles JPEG sem
+/// derrubar a sessão nem pedir PIN.
+pub fn video_enabled() -> bool {
+    std::env::var("ORBITA_DXGI")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
 enum SignalMsg {
     Signal(serde_json::Value),
     Close,
@@ -207,6 +231,22 @@ struct Shared {
     /// nesta sessão (sem loop de fallback/restart).
     tiles_broken: AtomicBool,
     files_broken: AtomicBool,
+    /// Track de vídeo H.264 (#34): tentada nesta sessão.
+    video_enabled: bool,
+    /// Track negociada e peer conectado: captura pode entregar
+    /// H.264 em vez de tiles.
+    video_open: AtomicBool,
+    /// Encoder/track falhou: vídeo não reabre nesta sessão (tiles
+    /// seguem, sem loop).
+    video_broken: AtomicBool,
+    video_track: Mutex<Option<Arc<TrackLocalStaticSample>>>,
+    video_sender: Mutex<Option<Arc<dyn RtpSender>>>,
+    video_ssrc: AtomicU64,
+    /// Payload type negociado (0 = ainda não resolvido).
+    video_payload_type: AtomicU64,
+    video_frames_sent: AtomicU64,
+    video_bytes_sent: AtomicU64,
+    video_frames_dropped: AtomicU64,
 }
 
 impl Shared {
@@ -263,6 +303,62 @@ impl Shared {
         if self.files_open.swap(false, Ordering::Relaxed) {
             eprintln!("[webrtc] canal de arquivos caiu; arquivos voltam ao WebSocket");
             (self.on_file)(FileChannelEvent::Closed);
+        }
+    }
+
+    /// Track de vídeo caiu (peer desconectado/falhou): captura
+    /// volta pros tiles e força keyframe pra recompor o canvas.
+    fn video_down(&self) {
+        if self.video_open.swap(false, Ordering::Relaxed) {
+            eprintln!("[webrtc] track de vídeo caiu; tela volta pros tiles JPEG");
+            self.force_keyframe.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Falha definitiva da track (envio/negociação): vídeo não
+    /// reabre nesta sessão, tiles seguem sem loop.
+    fn video_broken_down(&self, reason: &str) {
+        if !self.video_broken.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "[webrtc] track de vídeo desligada nesta sessão ({reason}); tiles JPEG seguem"
+            );
+        }
+        self.video_down();
+    }
+
+    /// Resolve o payload type negociado do sender e, com o peer
+    /// conectado, abre o caminho de vídeo pra captura. Resolver o
+    /// PT pode acontecer já na answer; abrir só com ICE conectado
+    /// (senão o primeiro write_sample falha e mata a track).
+    async fn refresh_video_open(&self, connected: bool) {
+        if !self.video_enabled || self.video_broken.load(Ordering::Relaxed) {
+            return;
+        }
+        let sender = self.video_sender.lock().unwrap().clone();
+        let Some(sender) = sender else { return };
+        if self.video_payload_type.load(Ordering::Relaxed) == 0 {
+            if let Ok(params) = sender.get_parameters().await {
+                if let Some(codec) = params
+                    .rtp_parameters
+                    .codecs
+                    .iter()
+                    .find(|c| c.rtp_codec.mime_type.eq_ignore_ascii_case("video/H264"))
+                {
+                    self.video_payload_type
+                        .store(codec.payload_type as u64, Ordering::Relaxed);
+                    eprintln!(
+                        "[webrtc] track de vídeo negociada (H.264, payload type {}, {})",
+                        codec.payload_type, codec.rtp_codec.sdp_fmtp_line
+                    );
+                }
+            }
+        }
+        if connected
+            && self.video_payload_type.load(Ordering::Relaxed) != 0
+            && !self.video_open.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("[webrtc] track de vídeo ativa — tela em H.264 de hardware");
+            self.force_keyframe.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -324,6 +420,10 @@ impl PeerConnectionEventHandler for SessionHandler {
                             shared.files_open.store(true, Ordering::Relaxed);
                         }
                     }
+                    // Track de vídeo: resolve o payload type e
+                    // reabre o caminho H.264 (inclusive pós ICE
+                    // restart, com keyframe forçado).
+                    shared.refresh_video_open(true).await;
                 });
             }
             RTCPeerConnectionState::Disconnected => {
@@ -332,10 +432,12 @@ impl PeerConnectionEventHandler for SessionHandler {
                 // arquivos só é dado como caído no Failed/Closed —
                 // o ICE restart do client pode retomar o mesmo peer.
                 self.shared.tiles_down();
+                self.shared.video_down();
             }
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
                 self.shared.tiles_down();
                 self.shared.files_down();
+                self.shared.video_down();
             }
             _ => {}
         }
@@ -432,6 +534,7 @@ pub struct WebRtcSession {
     signal_tx: mpsc::Sender<SignalMsg>,
     frame_tx: mpsc::Sender<Vec<u8>>,
     file_tx: mpsc::Sender<FileOut>,
+    video_tx: mpsc::Sender<(Vec<u8>, std::time::Duration)>,
 }
 
 impl WebRtcSession {
@@ -460,6 +563,16 @@ impl WebRtcSession {
             next_frag_id: AtomicU64::new(1),
             tiles_broken: AtomicBool::new(false),
             files_broken: AtomicBool::new(false),
+            video_enabled: video_enabled(),
+            video_open: AtomicBool::new(false),
+            video_broken: AtomicBool::new(false),
+            video_track: Mutex::new(None),
+            video_sender: Mutex::new(None),
+            video_ssrc: AtomicU64::new(0),
+            video_payload_type: AtomicU64::new(0),
+            video_frames_sent: AtomicU64::new(0),
+            video_bytes_sent: AtomicU64::new(0),
+            video_frames_dropped: AtomicU64::new(0),
         });
         let (signal_tx, signal_rx) = mpsc::channel::<SignalMsg>(64);
         // Fila curta de frames: rede atrás do ritmo descarta frame
@@ -473,9 +586,13 @@ impl WebRtcSession {
         // backpressure; o stream de saída espera vaga em vez de
         // acumular o arquivo.
         let (file_tx, file_rx) = mpsc::channel::<FileOut>(16);
+        // Fila curta de vídeo H.264: frame velho não vale latência;
+        // rede atrás descarta (PLI/keyframe recompõe).
+        let (video_tx, video_rx) = mpsc::channel::<(Vec<u8>, std::time::Duration)>(2);
         tokio::spawn(run_signaling(shared.clone(), signal_rx));
         tokio::spawn(run_frame_sender(shared.clone(), frame_rx));
         tokio::spawn(run_file_sender(shared.clone(), file_rx));
+        tokio::spawn(run_video_sender(shared.clone(), video_rx));
         tokio::spawn(run_metrics(shared.clone()));
         eprintln!("[webrtc] armado para a sessão (aguardando offer)");
         Arc::new(Self {
@@ -483,6 +600,7 @@ impl WebRtcSession {
             signal_tx,
             frame_tx,
             file_tx,
+            video_tx,
         })
     }
 
@@ -564,9 +682,40 @@ impl WebRtcSession {
         self.file_tx.try_send(FileOut::Binary(payload)).is_ok()
     }
 
+    /// Track de vídeo negociada e peer conectado: a captura pode
+    /// entregar H.264 em vez de tiles.
+    pub fn video_open(&self) -> bool {
+        self.shared.video_open.load(Ordering::Relaxed)
+    }
+
+    /// Entrega um frame H.264 Annex-B pra track. `false` = fila
+    /// cheia/track fechada: a captura descarta (o próximo keyframe
+    /// ou PLI recompõe; nunca enfileira vídeo velho).
+    pub fn try_send_video(&self, payload: Vec<u8>, duration: std::time::Duration) -> bool {
+        if !self.video_open() {
+            return false;
+        }
+        match self.video_tx.try_send((payload, duration)) {
+            Ok(()) => true,
+            Err(_) => {
+                self.shared
+                    .video_frames_dropped
+                    .fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    /// Encoder de hardware indisponível/falhou: vídeo não é tentado
+    /// de novo nesta sessão; tiles seguem como sempre.
+    pub fn disable_video(&self, reason: &str) {
+        self.shared.video_broken_down(reason);
+    }
+
     pub fn shutdown(&self) {
         self.shared.tiles_open.store(false, Ordering::Relaxed);
         self.shared.files_open.store(false, Ordering::Relaxed);
+        self.shared.video_open.store(false, Ordering::Relaxed);
         let _ = self.signal_tx.try_send(SignalMsg::Close);
     }
 }
@@ -619,11 +768,20 @@ async fn run_signaling(shared: Arc<Shared>, mut signal_rx: mpsc::Receiver<Signal
                                 eprintln!("[webrtc] offer nova: fechando peer anterior");
                                 shared.tiles_down();
                                 shared.files_down();
+                                shared.video_down();
                                 *shared.tiles_channel.lock().unwrap() = None;
                                 *shared.files_channel.lock().unwrap() = None;
+                                *shared.video_track.lock().unwrap() = None;
+                                *shared.video_sender.lock().unwrap() = None;
+                                shared.video_payload_type.store(0, Ordering::Relaxed);
                                 let _ = old.close().await;
                             }
-                            match build_peer(&shared).await {
+                            // Client antigo sem transceiver de
+                            // vídeo: não adiciona a track (m-line
+                            // extra na answer quebraria a
+                            // negociação inteira; tiles seguem).
+                            let offer_has_video = offer.sdp.contains("\nm=video");
+                            match build_peer(&shared, offer_has_video).await {
                                 Ok(pc) => Arc::new(pc) as Arc<dyn PeerConnection>,
                                 Err(error) => {
                                     eprintln!("[webrtc] não foi possível criar o peer: {error}");
@@ -655,9 +813,24 @@ async fn run_signaling(shared: Arc<Shared>, mut signal_rx: mpsc::Receiver<Signal
                                     shared.send_signal(serde_json::json!({
                                         "kind": "answer",
                                         "frag": true,
+                                        // Agent tenta a track de
+                                        // vídeo H.264 (#34); o client
+                                        // só mostra <video> quando
+                                        // frame chegar de verdade.
+                                        "video": shared.video_enabled
+                                            && !shared.video_broken.load(Ordering::Relaxed),
                                         "description": value,
                                     }));
                                     eprintln!("[webrtc] answer enviada");
+                                }
+                                // Payload type pode já resolver aqui;
+                                // a abertura de fato espera o peer
+                                // Connected (handler).
+                                if shared.video_payload_type.load(Ordering::Relaxed) == 0 {
+                                    let shared = shared.clone();
+                                    tokio::spawn(async move {
+                                        shared.refresh_video_open(false).await;
+                                    });
                                 }
                                 peer = Some(pc);
                             }
@@ -701,12 +874,79 @@ async fn run_signaling(shared: Arc<Shared>, mut signal_rx: mpsc::Receiver<Signal
     eprintln!("[webrtc] encerrado");
 }
 
+/// Interceptor que entrega PLI/FIR (pedido de keyframe do
+/// navegador) pra aplicação: sem a marca DeliverToApplication, o
+/// RTCP de entrada para no fim da cadeia e a track nunca fica
+/// sabendo. Último da cadeia, pra os demais interceptores já terem
+/// visto o RTCP inteiro (NACK/reports/feedback).
+struct KeyframeRequestInterceptor {
+    read_queue: std::collections::VecDeque<TaggedPacket>,
+    write_queue: std::collections::VecDeque<TaggedPacket>,
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequestInterceptor {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = rtc::shared::error::Error;
+    type Time = std::time::Instant;
+
+    fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
+        if let Packet::Rtcp(packets) = &msg.message.packet {
+            let requests: Vec<Box<dyn rtc::rtcp::Packet>> = packets
+                .iter()
+                .filter(|packet| {
+                    let payload = packet.as_any();
+                    payload.is::<PictureLossIndication>() || payload.is::<FullIntraRequest>()
+                })
+                .cloned()
+                .collect();
+            if requests.is_empty() {
+                return Ok(());
+            }
+            msg.message.packet = Packet::Rtcp(requests);
+            msg.message.add(Attribute::DeliverToApplication);
+        }
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_queue.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for KeyframeRequestInterceptor {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
 async fn build_peer(
     shared: &Arc<Shared>,
+    offer_has_video: bool,
 ) -> Result<impl PeerConnection, Box<dyn std::error::Error + Send + Sync>> {
     let mut media_engine = MediaEngine::default();
     media_engine.register_default_codecs()?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)?;
+    // PLI/FIR do navegador chegando na track (keyframe sob demanda).
+    let registry = registry.with(
+        Slot::from(14_000),
+        KeyframeRequestInterceptor {
+            read_queue: std::collections::VecDeque::new(),
+            write_queue: std::collections::VecDeque::new(),
+        },
+    );
     let config = RTCConfigurationBuilder::new()
         .with_ice_servers(vec![RTCIceServer {
             urls: vec![STUN_URL.to_string()],
@@ -729,7 +969,118 @@ async fn build_peer(
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .build()
         .await?;
+    // Track de vídeo H.264 (#34): adicionada antes da answer pra
+    // negociar no mesmo SDP. O client oferece recvonly; se ele for
+    // antigo (sem transceiver de vídeo), a m-line volta rejeitada
+    // e os tiles seguem — sem erro pra sessão.
+    if shared.video_enabled
+        && offer_has_video
+        && !shared.video_broken.load(Ordering::Relaxed)
+    {
+        // SSRC qualquer, estável na sessão.
+        let ssrc = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u32)
+            .unwrap_or(0x4f524249))
+            | 1;
+        let codec = RTCRtpCodec {
+            mime_type: "video/H264".to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            // Constrained Baseline, packetization-mode 1: casa com
+            // um dos codecs padrão registrados e com o perfil que
+            // o encoder de hardware é configurado pra gerar.
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                .to_owned(),
+            rtcp_feedback: vec![],
+        };
+        match TrackLocalStaticSample::new(
+            std::time::Instant::now(),
+            MediaStreamTrack::new(
+                "orbita-stream".to_owned(),
+                "orbita-video".to_owned(),
+                "orbita-video".to_owned(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(ssrc),
+                        ..Default::default()
+                    },
+                    codec,
+                    ..Default::default()
+                }],
+            ),
+        ) {
+            Ok(track) => {
+                let track = Arc::new(track);
+                match peer
+                    .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+                    .await
+                {
+                    Ok(sender) => {
+                        shared.video_ssrc.store(ssrc as u64, Ordering::Relaxed);
+                        *shared.video_track.lock().unwrap() = Some(track.clone());
+                        *shared.video_sender.lock().unwrap() = Some(sender);
+                        eprintln!("[webrtc] track de vídeo H.264 adicionada ao peer");
+                        // PLI/FIR → keyframe forçado na captura.
+                        let shared = shared.clone();
+                        tokio::spawn(async move {
+                            while let Some(event) = track.poll().await {
+                                if let TrackLocalEvent::OnRtcpPacket(_) = event {
+                                    eprintln!("[webrtc] PLI/FIR recebido; forçando keyframe H.264");
+                                    shared.force_keyframe.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        });
+                    }
+                    Err(error) => {
+                        shared.video_broken_down(&format!("add_track falhou: {error}"));
+                    }
+                }
+            }
+            Err(error) => {
+                shared.video_broken_down(&format!("criar track falhou: {error}"));
+            }
+        }
+    }
     Ok(peer)
+}
+
+/// Envia os frames H.264 da fila pela track, em ordem. Falha de
+/// envio desliga o vídeo nesta sessão (tiles seguem, sem loop).
+async fn run_video_sender(
+    shared: Arc<Shared>,
+    mut video_rx: mpsc::Receiver<(Vec<u8>, std::time::Duration)>,
+) {
+    while let Some((payload, duration)) = video_rx.recv().await {
+        let track = shared.video_track.lock().unwrap().clone();
+        let ssrc = shared.video_ssrc.load(Ordering::Relaxed) as u32;
+        let payload_type = shared.video_payload_type.load(Ordering::Relaxed) as u8;
+        let (Some(track), true) = (track, payload_type != 0) else {
+            shared.video_frames_dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
+        let len = payload.len() as u64;
+        let sample = Sample {
+            data: bytes::Bytes::from(payload),
+            duration,
+            ..Sample::new(std::time::Instant::now())
+        };
+        match track
+            .sample_writer(ssrc, payload_type)
+            .write_sample(&sample)
+            .await
+        {
+            Ok(()) => {
+                shared.video_frames_sent.fetch_add(1, Ordering::Relaxed);
+                shared.video_bytes_sent.fetch_add(len, Ordering::Relaxed);
+            }
+            Err(error) => {
+                shared.video_broken_down(&format!("envio de vídeo falhou: {error}"));
+                shared.video_frames_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// Envia uma mensagem (possivelmente fragmentada) por um canal.
@@ -826,8 +1177,26 @@ async fn run_metrics(shared: Arc<Shared>) {
     let mut last_frames = 0u64;
     let mut last_bytes = 0u64;
     let mut last_dropped = 0u64;
+    let mut last_video_frames = 0u64;
+    let mut last_video_bytes = 0u64;
+    let mut last_video_dropped = 0u64;
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        if shared.video_open.load(Ordering::Relaxed) {
+            let frames = shared.video_frames_sent.load(Ordering::Relaxed);
+            let bytes = shared.video_bytes_sent.load(Ordering::Relaxed);
+            let dropped = shared.video_frames_dropped.load(Ordering::Relaxed);
+            eprintln!(
+                "[webrtc] vídeo H.264 {:.1} frames/s | {} KB/s | descartados {} (total {} frames)",
+                (frames - last_video_frames) as f64 / 5.0,
+                ((bytes - last_video_bytes) as f64 / 5.0 / 1024.0).round() as i64,
+                dropped - last_video_dropped,
+                frames,
+            );
+            last_video_frames = frames;
+            last_video_bytes = bytes;
+            last_video_dropped = dropped;
+        }
         if !shared.tiles_open.load(Ordering::Relaxed) {
             continue;
         }

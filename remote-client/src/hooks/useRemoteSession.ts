@@ -64,6 +64,9 @@ type ServerMessage = {
     kind?: string;
     // Agent anuncia remontagem de fragmentos (dcFragment).
     frag?: boolean;
+    // Agent tenta a track de vídeo H.264 (#34); o <video> só
+    // aparece quando frame chegar de verdade (ontrack/playing).
+    video?: boolean;
     description?: RTCSessionDescriptionInit;
     candidate?: RTCIceCandidateInit | null;
   };
@@ -96,6 +99,10 @@ export interface RemoteSessionState {
   remoteSessionId: string | null;
   hasFrame: boolean;
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  // Track de vídeo H.264 (#34): elemento <video> e se ele é quem
+  // está mostrando a tela agora (false = canvas de tiles).
+  videoRef: RefObject<HTMLVideoElement | null>;
+  videoActive: boolean;
   remoteScreenWidth: number | null;
   remoteScreenHeight: number | null;
   // Quadros recebidos no último segundo e latência do último quadro
@@ -138,9 +145,14 @@ export function useRemoteSession(): RemoteSessionState {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [transport, setTransport] = useState<Transport>("websocket");
   const [filesChannel, setFilesChannel] = useState<RTCDataChannel | null>(null);
+  const [videoActive, setVideoActive] = useState(false);
   const [filesFragmentation, setFilesFragmentation] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoActiveRef = useRef(false);
+  const lastVideoFrameAtRef = useRef(0);
+  const lastTileAtRef = useRef(0);
   // Pintura de frames limitada: no máximo um frame pintando e um
   // pendente (o mais recente). Antes era uma fila sem limite: ao
   // retomar de uma suspensão no celular, os frames acumulados
@@ -213,6 +225,9 @@ export function useRemoteSession(): RemoteSessionState {
     tilesChannelRef.current = null;
     inputChannelRef.current = null;
     filesChannelRef.current = null;
+    videoActiveRef.current = false;
+    setVideoActive(false);
+    if (videoRef.current) videoRef.current.srcObject = null;
     setFilesChannel(null);
     agentFragRef.current = false;
     setFilesFragmentation(false);
@@ -314,6 +329,116 @@ export function useRemoteSession(): RemoteSessionState {
     }, delayMs);
   }
 
+  // Track de vídeo H.264 (#34): o agent manda a tela como vídeo
+  // quando o encoder de hardware abre; até o primeiro frame
+  // decodificado — e se a track falhar/cair — o canvas de tiles
+  // continua mostrando a tela, sem novo PIN.
+  function setVideoShowing(showing: boolean, reason: string) {
+    if (videoActiveRef.current === showing) return;
+    videoActiveRef.current = showing;
+    setVideoActive(showing);
+    console.info(
+      showing
+        ? "[webrtc] vídeo H.264 mostrando a tela"
+        : `[webrtc] vídeo H.264 fora (${reason}); tela nos tiles`
+    );
+    if (showing) {
+      hasFrameRef.current = true;
+      setHasFrame(true);
+      setTransport("webrtc");
+      // Latência de captura não existe na track (sem timestamp
+      // nosso): indicador honesto mostra "–" em vez de inventar.
+      setLatencyMs(null);
+      frameTimestampsRef.current = [];
+    } else {
+      lastKeyframeRequestAtRef.current = 0;
+      requestKeyframe();
+    }
+  }
+
+  function handleVideoTrack(peer: RTCPeerConnection, event: RTCTrackEvent) {
+    if (event.track.kind !== "video") return;
+    console.info("[webrtc] track de vídeo recebida:", event.track.id);
+    const stream = event.streams[0] ?? new MediaStream([event.track]);
+    event.track.onmute = () => {
+      if (peerRef.current === peer) setVideoShowing(false, "track muda");
+    };
+    event.track.onended = () => {
+      if (peerRef.current === peer) setVideoShowing(false, "track encerrada");
+    };
+    const attach = (): HTMLVideoElement | null => {
+      const video = videoRef.current;
+      if (!video) return null;
+      if (video.srcObject !== stream) video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      void video.play().catch(() => {
+        // Autoplay pode esperar gesto em alguns navegadores; o
+        // canvas segue mostrando até o vídeo tocar.
+      });
+      return video;
+    };
+    const attached = attach();
+    if (!attached) {
+      // <video> ainda não montado (sessão abrindo): tenta de novo
+      // em seguida; os tiles cobrem o intervalo.
+      window.setTimeout(() => {
+        if (peerRef.current === peer) {
+          const video = attach();
+          if (video) setupVideoFrames(peer, event, video);
+        }
+      }, 300);
+      return;
+    }
+    setupVideoFrames(peer, event, attached);
+  }
+
+  // FPS honesto da track: frames apresentados pelo decoder.
+  function setupVideoFrames(
+    peer: RTCPeerConnection,
+    event: RTCTrackEvent,
+    video: HTMLVideoElement
+  ) {
+    type VideoFrameCallback = (
+      now: number,
+      metadata: { presentedFrames?: number }
+    ) => void;
+    const rvfc = (
+      video as unknown as {
+        requestVideoFrameCallback?: (cb: VideoFrameCallback) => number;
+      }
+    ).requestVideoFrameCallback?.bind(video);
+    if (rvfc) {
+      const onFrame: VideoFrameCallback = () => {
+        if (peerRef.current !== peer || event.track.readyState !== "live") return;
+        lastVideoFrameAtRef.current = Date.now();
+        lastMessageAtRef.current = Date.now();
+        if (!videoActiveRef.current) setVideoShowing(true, "primeiro frame");
+        const now = Date.now();
+        const timestamps = frameTimestampsRef.current;
+        timestamps.push(now);
+        const cutoff = now - FPS_WINDOW_MS;
+        while (timestamps.length > 0 && timestamps[0] < cutoff) {
+          timestamps.shift();
+        }
+        if (now - lastStatsAtRef.current >= 500) {
+          lastStatsAtRef.current = now;
+          setFps(timestamps.length);
+        }
+        rvfc(onFrame);
+      };
+      rvfc(onFrame);
+    } else {
+      // Sem requestVideoFrameCallback: o evento playing marca a
+      // ativação e o FPS vem das stats da track (timer de 5 s).
+      video.onplaying = () => {
+        if (peerRef.current !== peer) return;
+        lastVideoFrameAtRef.current = Date.now();
+        setVideoShowing(true, "playing");
+      };
+    }
+  }
+
   // WebRTC (#23): cria o peer e os canais, manda a offer pela
   // sinalização do servidor e espera answer/ICE. Se o canal de
   // tiles não abrir no timeout, tenta ICE restart e segue no
@@ -360,6 +485,31 @@ export function useRemoteSession(): RemoteSessionState {
     inputChannelRef.current = input;
     filesChannelRef.current = files;
 
+    // Track de vídeo H.264 (#34), recvonly: o agent adiciona a
+    // track dele na answer. Preferência por H.264 (é o que o
+    // encoder de hardware gera); sem suporte no navegador, a
+    // m-line volta rejeitada e os tiles seguem.
+    try {
+      const transceiver = peer.addTransceiver("video", {
+        direction: "recvonly",
+      });
+      const capabilities = RTCRtpReceiver.getCapabilities?.("video");
+      if (capabilities && transceiver.setCodecPreferences) {
+        const h264 = capabilities.codecs.filter(
+          (codec) => codec.mimeType.toLowerCase() === "video/h264"
+        );
+        const rest = capabilities.codecs.filter(
+          (codec) => codec.mimeType.toLowerCase() !== "video/h264"
+        );
+        if (h264.length > 0) {
+          transceiver.setCodecPreferences([...h264, ...rest]);
+        }
+      }
+    } catch (error) {
+      console.warn("[webrtc] transceiver de vídeo indisponível; tiles seguem", error);
+    }
+    peer.ontrack = (event) => handleVideoTrack(peer, event);
+
     const sendSignal = (signal: Record<string, unknown>) => {
       const socket = socketRef.current;
       if (socket && socket.readyState === WebSocket.OPEN) {
@@ -389,11 +539,13 @@ export function useRemoteSession(): RemoteSessionState {
       } else if (peer.connectionState === "disconnected") {
         // Suspensão/troca de rede: tela volta ao WebSocket já e o
         // ICE restart tenta retomar o mesmo peer em seguida.
+        setVideoShowing(false, "peer desconectado");
         setTransport("websocket");
         lastKeyframeRequestAtRef.current = 0;
         requestKeyframe();
         scheduleWebRtcRecovery(remoteSessionId, 3_000);
       } else if (peer.connectionState === "failed") {
+        setVideoShowing(false, "peer falhou");
         setTransport("websocket");
         lastKeyframeRequestAtRef.current = 0;
         requestKeyframe();
@@ -472,6 +624,15 @@ export function useRemoteSession(): RemoteSessionState {
     let lastBytes = 0;
     webrtcStatsTimerRef.current = window.setInterval(() => {
       if (peerRef.current !== peer) return;
+      // Watchdog da track: vídeo mostrando mas sem frame novo e
+      // tiles chegando = volta pro canvas (agent em fallback).
+      if (
+        videoActiveRef.current &&
+        Date.now() - lastVideoFrameAtRef.current > 3_000 &&
+        Date.now() - lastTileAtRef.current < 3_000
+      ) {
+        setVideoShowing(false, "sem frame de vídeo, tiles vivos");
+      }
       void peer.getStats().then((report) => {
         report.forEach((stat) => {
           if (stat.type === "candidate-pair" && stat.state === "succeeded") {
@@ -487,6 +648,19 @@ export function useRemoteSession(): RemoteSessionState {
               stat.remoteCandidateId
             );
             lastBytes = bytes;
+          }
+          if (stat.type === "inbound-rtp" && stat.kind === "video") {
+            console.info(
+              "[webrtc] vídeo inbound: frames decodificados",
+              stat.framesDecoded,
+              "| perdidos",
+              stat.framesDropped ?? 0,
+              "| bytes",
+              stat.bytesReceived
+            );
+            if (videoActiveRef.current && (stat.framesDecoded ?? 0) > 0) {
+              lastVideoFrameAtRef.current = Date.now();
+            }
           }
           if (stat.type === "data-channel" && stat.label === "tiles") {
             console.info(
@@ -509,6 +683,10 @@ export function useRemoteSession(): RemoteSessionState {
       if (signal.kind === "answer" && signal.description) {
         agentFragRef.current = signal.frag === true;
         setFilesFragmentation(agentFragRef.current);
+        console.info(
+          "[webrtc] vídeo H.264 do agent:",
+          signal.video ? "anunciado" : "não anunciado (tiles)"
+        );
         console.info(
           "[webrtc] fragmentação do agent:",
           agentFragRef.current ? "anunciada (fragmentos de até 16 KB)" : "não anunciada"
@@ -579,6 +757,15 @@ export function useRemoteSession(): RemoteSessionState {
   function processTileBuffer(buffer: ArrayBuffer, isCurrent: () => boolean) {
     const frame = parseTileFrame(buffer);
     if (!frame) return;
+    lastTileAtRef.current = Date.now();
+    if (videoActiveRef.current) {
+      // Vídeo H.264 mostrando a tela: heartbeat de tiles é só
+      // sinal de vida. Tile com conteúdo + vídeo parado há mais
+      // de 1,5 s = agent caiu pros tiles: volta pro canvas.
+      const videoStale = Date.now() - lastVideoFrameAtRef.current > 1_500;
+      if (frame.tiles.length === 0 || !videoStale) return;
+      setVideoShowing(false, "agent voltou pros tiles");
+    }
 
     // Canvas em branco (reload/reconexão) recebendo só tiles
     // sujos = partes pretas: pede um keyframe completo.
@@ -1159,6 +1346,8 @@ export function useRemoteSession(): RemoteSessionState {
     remoteSessionId,
     hasFrame,
     canvasRef,
+    videoRef,
+    videoActive,
     remoteScreenWidth,
     remoteScreenHeight,
     fps,
