@@ -256,6 +256,31 @@ pub struct GpuFrame {
     texture: ID3D11Texture2D,
     pub width: u32,
     pub height: u32,
+    /// Slot do pool em uso pela thread do encoder (caixa de correio
+    /// ou encode em andamento): a captura não sobrescreve um slot
+    /// ocupado enquanto houver outro livre. Quem consome o frame
+    /// (worker do encoder) libera ao terminar/descartar.
+    busy: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+// As interfaces COM do crate `windows` não são Send, mas a textura
+// é um objeto D3D11 livre de apartamento (device
+// multithread-protected) e só é lida pela thread do encoder depois
+// de depositada na caixa; a captura escreve em outro slot do pool.
+unsafe impl Send for GpuFrame {}
+
+impl GpuFrame {
+    pub fn mark_busy(&self) {
+        if let Some(busy) = &self.busy {
+            busy.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn release(&self) {
+        if let Some(busy) = &self.busy {
+            busy.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 /// Captura Desktop Duplication já reduzida pro tamanho do preset.
@@ -270,14 +295,30 @@ pub struct GpuFrame {
 /// duplicação em si não pode ser retida (precisa do ReleaseFrame),
 /// daí a cópia GPU→GPU; é dela que o `readback_gpu` lê se o vídeo
 /// cair e os tiles precisarem do frame na mesma volta.
+struct GpuSlot {
+    texture: ID3D11Texture2D,
+    busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 pub struct DxgiCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: Option<ID3D11Texture2D>,
     staging_size: (u32, u32),
-    gpu_texture: Option<ID3D11Texture2D>,
+    /// Pool de texturas BGRA retidas em rodízio: o encoder roda em
+    /// thread própria e pode estar lendo o frame anterior enquanto
+    /// a captura já copia o próximo — uma textura só seria
+    /// sobrescrita no meio da conversão. 4 slots: 1 encodando +
+    /// 1 na caixa de correio + 1 sendo escrito + folga.
+    gpu_pool: Vec<GpuSlot>,
+    gpu_latest: Option<usize>,
+    gpu_next: usize,
     gpu_size: (u32, u32),
+    /// Capturas que sobrescreveram um slot ainda ocupado (encoder
+    /// atrasado além do pool): o frame em encode pode misturar
+    /// conteúdo; o próximo keyframe/refinamento recompõe.
+    pub gpu_overwrites: u64,
     /// Último erro da cópia GPU (a captura CPU segue; quem chama
     /// loga uma vez e o encoder cai pra conversão CPU).
     pub gpu_copy_error: Option<String>,
@@ -334,8 +375,11 @@ impl DxgiCapture {
                                 duplication,
                                 staging: None,
                                 staging_size: (0, 0),
-                                gpu_texture: None,
+                                gpu_pool: Vec::new(),
+                                gpu_latest: None,
+                                gpu_next: 0,
                                 gpu_size: (0, 0),
+                                gpu_overwrites: 0,
                                 gpu_copy_error: None,
                                 dst_w,
                                 dst_h,
@@ -360,15 +404,17 @@ impl DxgiCapture {
     /// Último frame novo residente na GPU (em tela parada, o frame
     /// anterior — é o que o frame de manutenção reapresenta).
     pub fn gpu_frame(&self) -> Option<GpuFrame> {
-        self.gpu_texture.as_ref().map(|texture| GpuFrame {
-            texture: texture.clone(),
+        let slot = self.gpu_pool.get(self.gpu_latest?)?;
+        Some(GpuFrame {
+            texture: slot.texture.clone(),
             width: self.gpu_size.0,
             height: self.gpu_size.1,
+            busy: Some(slot.busy.clone()),
         })
     }
 
-    fn ensure_gpu_texture(&mut self, width: u32, height: u32) -> Result<(), String> {
-        if self.gpu_texture.is_some() && self.gpu_size == (width, height) {
+    fn ensure_gpu_pool(&mut self, width: u32, height: u32) -> Result<(), String> {
+        if !self.gpu_pool.is_empty() && self.gpu_size == (width, height) {
             return Ok(());
         }
         unsafe {
@@ -390,11 +436,20 @@ impl DxgiCapture {
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
-            let mut texture: Option<ID3D11Texture2D> = None;
-            self.device
-                .CreateTexture2D(&desc, None, Some(&mut texture))
-                .map_err(|e| stage_error("CreateTexture2D-gpu-frame", &e))?;
-            self.gpu_texture = texture;
+            let mut pool = Vec::with_capacity(4);
+            for _ in 0..4 {
+                let mut texture: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&desc, None, Some(&mut texture))
+                    .map_err(|e| stage_error("CreateTexture2D-gpu-frame", &e))?;
+                pool.push(GpuSlot {
+                    texture: texture.ok_or("CreateTexture2D-gpu-frame sem textura")?,
+                    busy: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                });
+            }
+            self.gpu_pool = pool;
+            self.gpu_latest = None;
+            self.gpu_next = 0;
             self.gpu_size = (width, height);
             Ok(())
         }
@@ -481,8 +536,9 @@ impl DxgiCapture {
     /// captura. Custa o readback uma vez, não por frame.
     pub fn readback_gpu(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
         let texture = self
-            .gpu_texture
-            .clone()
+            .gpu_latest
+            .and_then(|index| self.gpu_pool.get(index))
+            .map(|slot| slot.texture.clone())
             .ok_or("sem frame retido na GPU pra readback")?;
         let (w, h) = self.gpu_size;
         self.copy_texture_to_cpu(&texture, w, h, out)
@@ -525,8 +581,7 @@ impl DxgiCapture {
                 self.source_size = (desc.Width, desc.Height);
                 // Só ponteiro moveu e já temos o frame retido: nem a
                 // cópia GPU→GPU precisa rodar, a imagem é a mesma.
-                if !content_changed && self.gpu_texture.is_some() && (!copy_cpu || !out.is_empty())
-                {
+                if !content_changed && self.gpu_latest.is_some() && (!copy_cpu || !out.is_empty()) {
                     return Ok(());
                 }
                 // Cópia GPU→GPU pra textura própria: a da duplicação
@@ -535,15 +590,36 @@ impl DxgiCapture {
                 // Falha aqui não derruba a captura — só desliga o
                 // caminho GPU (encoder volta pra conversão CPU, e
                 // quem chama volta a pedir a cópia CPU).
-                match self.ensure_gpu_texture(desc.Width, desc.Height) {
+                match self.ensure_gpu_pool(desc.Width, desc.Height) {
                     Ok(()) => {
-                        if let Some(gpu) = self.gpu_texture.as_ref() {
-                            self.context.CopyResource(gpu, &texture);
+                        // Próximo slot livre a partir do rodízio; se
+                        // todos estão com o encoder (atraso além do
+                        // pool), sobrescreve o do rodízio e conta —
+                        // capturar não espera o encoder nunca.
+                        let len = self.gpu_pool.len();
+                        let mut slot_index = self.gpu_next % len;
+                        for offset in 0..len {
+                            let candidate = (self.gpu_next + offset) % len;
+                            if !self.gpu_pool[candidate]
+                                .busy
+                                .load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                slot_index = candidate;
+                                break;
+                            }
+                            if offset == len - 1 {
+                                self.gpu_overwrites += 1;
+                            }
                         }
+                        self.context
+                            .CopyResource(&self.gpu_pool[slot_index].texture, &texture);
+                        self.gpu_latest = Some(slot_index);
+                        self.gpu_next = (slot_index + 1) % len;
                         self.gpu_copy_error = None;
                     }
                     Err(e) => {
-                        self.gpu_texture = None;
+                        self.gpu_pool.clear();
+                        self.gpu_latest = None;
                         self.gpu_size = (0, 0);
                         self.gpu_copy_error = Some(e);
                     }
@@ -707,6 +783,10 @@ pub struct EncoderStats {
     pub fed: u64,
     pub delivered: u64,
     pub dropped_no_credit: u64,
+    /// Frames descartados na caixa de correio do worker porque o
+    /// encoder atrasou e um frame mais novo tomou o lugar
+    /// (latest-frame-wins): a captura nunca espera o transform.
+    pub dropped_encoder_lag: u64,
     pub conversion_ms: f64,
     /// Frames convertidos na GPU vs CPU: é o que diz no log [video]
     /// qual caminho produziu o ms/frame de conversão.
@@ -1049,6 +1129,11 @@ impl GpuNv12Converter {
 /// falhando numa tentativa avança para a próxima e reapresenta o
 /// mesmo frame; só devolve `Err` quando todas falham, caso em que o
 /// chamador segue nos tiles JPEG sem derrubar a sessão.
+// Idem: a cadeia inteira (transform MFT, device manager, conversor
+// GPU) muda pra thread do encoder e só é tocada lá; o worker entra
+// em apartamento COM multithread antes de usá-la.
+unsafe impl Send for H264EncoderChain {}
+
 pub struct H264EncoderChain {
     width: u32,
     height: u32,
@@ -1293,7 +1378,11 @@ impl H264EncoderChain {
         let needed = stride
             .saturating_mul(self.height.saturating_sub(1) as usize)
             .saturating_add(self.width as usize * 4);
-        if frame_width < self.width || frame.len() < needed {
+        // Job só-GPU (worker do encoder com a cópia CPU pulada) não
+        // carrega frame em CPU: a validação só vale quando a
+        // conversão CPU pode ser o caminho.
+        let gpu_only = gpu_frame.is_some() && self.uses_gpu_input(true);
+        if !gpu_only && (frame_width < self.width || frame.len() < needed) {
             return Err(format!(
                 "etapa=validar-frame frame {}x{} com {} bytes, esperado pelo menos {needed}",
                 frame_width,
@@ -1463,6 +1552,20 @@ impl H264EncoderChain {
                             frames.extend(outcome.frames);
                         }
                         None => {
+                            if frame.len() < needed {
+                                // Conversão GPU caiu neste job e não
+                                // há frame CPU pra reapresentar:
+                                // descarta este frame (contado como
+                                // sem-crédito) com keyframe forçado;
+                                // a próxima captura já copia pra CPU
+                                // porque uses_gpu_input volta falso.
+                                encoder.note_dropped_no_credit();
+                                return Ok(EncodeOutcome {
+                                    frames,
+                                    fed: false,
+                                    dropped_no_credit: true,
+                                });
+                            }
                             if !converted {
                                 let conversion_started = std::time::Instant::now();
                                 bgra_to_nv12(
@@ -1499,6 +1602,10 @@ impl H264EncoderChain {
                     let mut outcome = outcome;
                     if outcome.fed {
                         self.force_next_keyframe = false;
+                    } else if gpu_only {
+                        // Frame só-GPU descartado (conversão GPU caiu
+                        // sem frame CPU): próximo frame é keyframe.
+                        self.force_next_keyframe = true;
                     }
                     for encoded in outcome.frames.iter_mut() {
                         encoded.ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1529,12 +1636,6 @@ impl H264EncoderChain {
         }
     }
 
-    pub fn has_pending_output(&self) -> bool {
-        self.current
-            .as_ref()
-            .map(|encoder| encoder.submitted_frames > encoder.delivered_frames)
-            .unwrap_or(false)
-    }
 
     /// Coleta saída já submetida sem alimentar frame novo e sem
     /// esperar: usado quando a tela para, pra última mudança não
@@ -1577,6 +1678,228 @@ impl H264EncoderChain {
                 }
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Worker do encoder: thread própria com caixa de correio de 1 frame.
+//
+// Medido no notebook (2026-12-28, consolidação nativa): regime
+// estável 27–30 entregues/s com captura bruta 0–1 ms, mas sob carga
+// (decode do YouTube + encode Quick Sync + decode do client na mesma
+// GPU integrada) o transform estourava pra 50–170 ms/frame e as
+// capturas caíam pra 3–9/s — o ProcessInput/ProcessOutput síncrono
+// rodava dentro da volta de captura, então a espera do encoder
+// segurava a captura inteira. Agora quem espera é esta thread: a
+// captura deposita o frame mais novo na caixa (latest-frame-wins,
+// fila de no máximo 1 esperando + 1 encodando) e segue; frame
+// substituído na caixa é descartado e contado
+// (`descartados-atraso-encoder` no log [video]). O protocolo de
+// créditos NeedInput/HaveOutput e o fallback pra tiles não mudam —
+// só mudam de thread.
+
+struct EncoderJob {
+    /// Frame BGRA/RGBA em CPU; vazio em job só-GPU (cópia CPU
+    /// pulada, textura alimenta a conversão na GPU).
+    frame: Vec<u8>,
+    frame_width: u32,
+    bgra: bool,
+    gpu_frame: Option<GpuFrame>,
+    force_keyframe: bool,
+    /// Só coletar saída pendente (tela parada), sem alimentar.
+    poll_only: bool,
+}
+
+#[derive(Default)]
+struct EncoderMailbox {
+    job: Option<EncoderJob>,
+    busy: bool,
+    shutdown: bool,
+    dropped_lag: u64,
+}
+
+#[derive(Default)]
+struct EncoderShared {
+    stats: EncoderStats,
+    diagnostics: Vec<String>,
+    uses_gpu: bool,
+}
+
+pub struct H264EncoderWorker {
+    mailbox: std::sync::Arc<(std::sync::Mutex<EncoderMailbox>, std::sync::Condvar)>,
+    shared: std::sync::Arc<std::sync::Mutex<EncoderShared>>,
+    results: std::sync::mpsc::Receiver<Result<EncodeOutcome, String>>,
+}
+
+impl H264EncoderWorker {
+    /// Move a cadeia (já sondada) pra thread do encoder. A thread
+    /// entra em apartamento COM multithread: o MFT e o device D3D11
+    /// (multithread-protected) são usados fora da thread de captura.
+    pub fn spawn(mut chain: H264EncoderChain) -> Self {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(EncoderShared {
+            stats: chain.stats(),
+            diagnostics: chain.take_diagnostics(),
+            uses_gpu: chain.uses_gpu_input(true),
+        }));
+        let mailbox = std::sync::Arc::new((
+            std::sync::Mutex::new(EncoderMailbox::default()),
+            std::sync::Condvar::new(),
+        ));
+        let (results_tx, results_rx) = std::sync::mpsc::channel();
+        let worker_mailbox = mailbox.clone();
+        let worker_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("orbita-h264-encoder".into())
+            .spawn(move || {
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                loop {
+                    let job = {
+                        let (lock, condvar) = &*worker_mailbox;
+                        let mut mailbox = lock.lock().unwrap();
+                        loop {
+                            if mailbox.shutdown {
+                                unsafe { CoUninitialize() };
+                                return;
+                            }
+                            if let Some(job) = mailbox.job.take() {
+                                mailbox.busy = true;
+                                break job;
+                            }
+                            mailbox = condvar.wait(mailbox).unwrap();
+                        }
+                    };
+                    let result = if job.poll_only {
+                        chain.poll_output()
+                    } else {
+                        chain.encode(
+                            &job.frame,
+                            job.frame_width,
+                            job.bgra,
+                            job.gpu_frame.as_ref(),
+                            job.force_keyframe,
+                        )
+                    };
+                    if let Some(gpu) = &job.gpu_frame {
+                        gpu.release();
+                    }
+                    let failed = result.is_err();
+                    {
+                        let (lock, _) = &*worker_mailbox;
+                        let mut mailbox = lock.lock().unwrap();
+                        mailbox.busy = false;
+                        let dropped_lag = mailbox.dropped_lag;
+                        let mut shared = worker_shared.lock().unwrap();
+                        shared.stats = chain.stats();
+                        shared.stats.dropped_encoder_lag = dropped_lag;
+                        shared.diagnostics.extend(chain.take_diagnostics());
+                        shared.uses_gpu = chain.uses_gpu_input(true);
+                    }
+                    if results_tx.send(result).is_err() || failed {
+                        unsafe { CoUninitialize() };
+                        return;
+                    }
+                }
+            })
+            .expect("thread do encoder H.264");
+        Self {
+            mailbox,
+            shared,
+            results: results_rx,
+        }
+    }
+
+    pub fn uses_gpu_input(&self, gpu_frame_available: bool) -> bool {
+        gpu_frame_available && self.shared.lock().unwrap().uses_gpu
+    }
+
+    pub fn take_diagnostics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().unwrap().diagnostics)
+    }
+
+    pub fn stats(&self) -> EncoderStats {
+        self.shared.lock().unwrap().stats
+    }
+
+    /// Deposita o frame mais novo sem esperar: se já havia um
+    /// esperando na caixa, ele é descartado (contado) — encodar
+    /// frame velho atrás do atraso só adiciona latência.
+    pub fn submit(
+        &self,
+        frame: Vec<u8>,
+        frame_width: u32,
+        bgra: bool,
+        gpu_frame: Option<GpuFrame>,
+        force_keyframe: bool,
+    ) {
+        if let Some(gpu) = &gpu_frame {
+            gpu.mark_busy();
+        }
+        let (lock, condvar) = &*self.mailbox;
+        let mut mailbox = lock.lock().unwrap();
+        if let Some(replaced) = mailbox.job.replace(EncoderJob {
+            frame,
+            frame_width,
+            bgra,
+            gpu_frame,
+            force_keyframe,
+            poll_only: false,
+        }) {
+            if !replaced.poll_only {
+                mailbox.dropped_lag += 1;
+            }
+            if let Some(gpu) = &replaced.gpu_frame {
+                gpu.release();
+            }
+        }
+        condvar.notify_one();
+    }
+
+    /// Coleta de saída pendente (tela parada): só entra se a caixa
+    /// está vazia e o encoder ocioso — nunca substitui um frame.
+    pub fn submit_poll(&self) {
+        let (lock, condvar) = &*self.mailbox;
+        let mut mailbox = lock.lock().unwrap();
+        if mailbox.job.is_none() && !mailbox.busy {
+            mailbox.job = Some(EncoderJob {
+                frame: Vec::new(),
+                frame_width: 0,
+                bgra: true,
+                gpu_frame: None,
+                force_keyframe: false,
+                poll_only: true,
+            });
+            condvar.notify_one();
+        }
+    }
+
+    /// Resultados já prontos, sem esperar nenhum.
+    pub fn drain_results(&self) -> Vec<Result<EncodeOutcome, String>> {
+        let mut results = Vec::new();
+        while let Ok(result) = self.results.try_recv() {
+            results.push(result);
+        }
+        results
+    }
+}
+
+impl Drop for H264EncoderWorker {
+    fn drop(&mut self) {
+        // Não junta a thread: se o transform estiver num mergulho de
+        // 100+ ms, encerrar a sessão não pode esperar por ele. A
+        // thread sai sozinha ao ver o shutdown (ou ao falhar o envio
+        // do resultado, com o receptor já descartado).
+        let (lock, condvar) = &*self.mailbox;
+        if let Ok(mut mailbox) = lock.lock() {
+            mailbox.shutdown = true;
+            if let Some(job) = mailbox.job.take() {
+                if let Some(gpu) = &job.gpu_frame {
+                    gpu.release();
+                }
+            }
+        }
+        condvar.notify_one();
     }
 }
 
@@ -2440,6 +2763,7 @@ impl MftH264Encoder {
             fed: self.submitted_frames,
             delivered: self.delivered_frames,
             dropped_no_credit: self.dropped_no_credit,
+            dropped_encoder_lag: 0,
             conversion_ms: self.conversion_ms,
             gpu_conversions: self.gpu_conversions,
             cpu_conversions: self.cpu_conversions,

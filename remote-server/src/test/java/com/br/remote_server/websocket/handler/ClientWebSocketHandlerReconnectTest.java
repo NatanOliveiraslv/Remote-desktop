@@ -64,6 +64,22 @@ class ClientWebSocketHandlerReconnectTest {
     }
 
     @Test
+    void reconnectOfUnknownSessionIsRefusedWithTypedCode() throws Exception {
+        // Sessão que o servidor não conhece (ex.: reiniciou e o
+        // registro em memória esvaziou): a recusa precisa do code
+        // tipado para o client descartar a sessão guardada e abrir
+        // conexão nova, em vez de repetir o RECONNECT em loop.
+        handler.handleTextMessage(clientSession,
+                new TextMessage("{\"type\":\"RECONNECT\",\"remoteSessionId\":\""
+                        + UUID.randomUUID() + "\"}"));
+
+        verify(clientSession).sendMessage(argThat(message ->
+                message instanceof TextMessage text
+                        && text.getPayload().contains("\"code\":\"RECONNECT_REFUSED\"")
+                        && text.getPayload().contains("Invalid or inactive remote session")));
+    }
+
+    @Test
     void explicitDisconnectEndsSessionImmediatelyAndNotifiesAgent() throws Exception {
         handler.handleTextMessage(clientSession,
                 new TextMessage("{\"type\":\"DISCONNECT\",\"remoteSessionId\":\""

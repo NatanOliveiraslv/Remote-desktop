@@ -119,6 +119,11 @@ pub enum AgentMessage {
         remote_session_id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// Código tipado da recusa (ex.: "PIN_INCORRECT"), para o
+        /// client distinguir PIN errado de recusa/tempo esgotado sem
+        /// depender do texto do `reason`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
     },
     #[serde(rename = "REMOTE_SESSION_CLOSED")]
     RemoteSessionClosed {

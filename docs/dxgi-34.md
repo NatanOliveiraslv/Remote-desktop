@@ -204,6 +204,22 @@ volta. Esperado no reteste: `bruta` caindo pra poucos ms, `diff
 0`, `sem cópia CPU ~30/s` e capturas sustentadas perto de 30
 mesmo sob carga.
 
+Reteste da consolidação nativa (2026-12-28): bruta **0–1 ms**,
+`sem cópia CPU 30/s`, regime estável **27–30 entregues/s** — mas
+média ~20 fps, porque sob carga o **transform mergulhava pra
+50–170 ms/frame** (GPU integrada disputando decode do YouTube +
+encode Quick Sync + decode do client) e, com o encode dentro da
+volta de captura, as capturas caíam pra **3–9/s** nesses trechos.
+Correção: o encoder roda em **thread própria com caixa de correio
+de 1 frame (latest-frame-wins)** — a captura deposita o frame mais
+novo e segue; frame substituído na caixa é descartado e contado
+(`descartados-atraso-encoder` no log `[video]`). Pool de 4
+texturas BGRA retidas pra captura não sobrescrever o frame em
+encode. Protocolo de créditos e fallback pra tiles intactos; sem
+resolução adaptativa nem pacing por deadline. Esperado: capturas
+sustentadas perto de 30 mesmo nos mergulhos, com os descartes
+aparecendo no contador em vez de segurar a captura.
+
 ## O que falta validar antes do PR
 
 1. Reteste ao vivo da consolidação nativa **sem nenhuma variável

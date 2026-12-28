@@ -54,6 +54,9 @@ export type ConnectionStatus =
 
 type ServerMessage = {
   type?: string;
+  // Código tipado de erro (ex.: RECONNECT_REFUSED): distingue uma
+  // recusa definitiva de um ERROR transitório sem depender do texto.
+  code?: string;
   message?: string;
   remoteSessionId?: string;
   computerId?: string;
@@ -96,6 +99,9 @@ function translateServerError(message?: string): string {
 export interface RemoteSessionState {
   status: ConnectionStatus;
   statusMessage: string;
+  // Código tipado do último erro terminal (ex.: PIN_INCORRECT),
+  // para a tela reagir (reabrir o modal de PIN) sem ler o texto.
+  errorCode: string | null;
   remoteSessionId: string | null;
   hasFrame: boolean;
   canvasRef: RefObject<HTMLCanvasElement | null>;
@@ -139,6 +145,7 @@ export interface RemoteSessionState {
 export function useRemoteSession(): RemoteSessionState {
   const [status, setStatus] = useState<ConnectionStatus>("disconnected");
   const [statusMessage, setStatusMessage] = useState("");
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [remoteSessionId, setRemoteSessionId] = useState<string | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [remoteScreenWidth, setRemoteScreenWidth] = useState<number | null>(
@@ -865,12 +872,17 @@ export function useRemoteSession(): RemoteSessionState {
     frameTimestampsRef.current = [];
   }
 
-  async function connect(computerId: string, pin?: string, computerName?: string) {
+  async function connect(
+    computerId: string,
+    pin?: string,
+    computerName?: string,
+    restartedAfterRefusal = false
+  ) {
     // Conexão nova invalida qualquer recuperação salva de uma
     // sessão anterior.
     clearRecoverableSession();
     computerNameRef.current = computerName ?? "";
-    await startConnection(computerId, pin, null, 0);
+    await startConnection(computerId, pin, null, 0, restartedAfterRefusal);
   }
 
   async function resumeSession(saved: RecoverableSession) {
@@ -897,8 +909,15 @@ export function useRemoteSession(): RemoteSessionState {
     computerId: string,
     pin: string | undefined,
     resumeSessionId: string | null,
-    resumeDeadline: number
+    resumeDeadline: number,
+    restartedAfterRefusal = false
   ) {
+    // Sessão retomada já foi aceita antes (graça); sessão nova só
+    // vira "aceita" no CONNECTION_ACCEPTED. ERROR antes do aceite
+    // (ex.: agent recusou) é terminal, não transitório: a graça do
+    // servidor só segura sessão ativa, então RECONNECT de sessão
+    // pendente seria recusado e viraria loop de prompts no agent.
+    let sessionAccepted = resumeSessionId != null;
     const id = computerId.trim();
     const trimmedPin = pin?.trim();
 
@@ -919,6 +938,7 @@ export function useRemoteSession(): RemoteSessionState {
       screenSizeRef.current = null;
     }
 
+    setErrorCode(null);
     setStatus("connecting");
     setStatusMessage(resumeSessionId ? "Retomando sessão…" : "Conectando…");
 
@@ -1064,6 +1084,7 @@ export function useRemoteSession(): RemoteSessionState {
 
           case "CONNECTION_ACCEPTED":
             reconnectAnswered = true;
+            sessionAccepted = true;
             setStatus("connected");
             setStatusMessage("Conectado ao computador remoto.");
 
@@ -1104,6 +1125,53 @@ export function useRemoteSession(): RemoteSessionState {
             break;
 
           case "ERROR": {
+            // PIN incorreto: erro claro e para. Nunca reconectar —
+            // a sessão nunca foi aceita, então não há o que retomar
+            // (era o "Conexão interrompida. Reconectando..." com
+            // RECONNECT recusado no servidor). O fallback pelo texto
+            // cobre agent/servidor antigos sem o code tipado.
+            if (data.code === "PIN_INCORRECT" || data.message === "PIN incorreto") {
+              sessionRef.current = null;
+              clearRecoverableSession();
+              closeSocket("Incorrect PIN");
+              resetSession();
+              setErrorCode("PIN_INCORRECT");
+              setStatus("error");
+              setStatusMessage("PIN incorreto. Tente novamente.");
+              return;
+            }
+            // Recusa definitiva do RECONNECT: a sessão guardada não
+            // existe mais no servidor (reinício dele esvazia o
+            // registro, graça expirou, Agent caiu). Repetir o
+            // RECONNECT nunca vai funcionar — era o loop de
+            // "Conexão interrompida. Reconectando...". Descarta a
+            // sessão salva e inicia uma conexão nova no mesmo
+            // computador (PIN desta tentativa, se houver; senão o
+            // fluxo de aprovação normal). O fallback pela message
+            // cobre servidor antigo, que não manda o code: só vale
+            // enquanto o RECONNECT ainda aguarda resposta, para não
+            // confundir com o mesmo texto vindo de um comando.
+            const reconnectRefused =
+              data.code === "RECONNECT_REFUSED" ||
+              (!!reconnectSessionId &&
+                !reconnectAnswered &&
+                data.message === "Invalid or inactive remote session");
+            if (reconnectRefused && !userDisconnectedRef.current) {
+              sessionRef.current = null;
+              clearRecoverableSession();
+              closeSocket("Reconnect refused, starting fresh connection");
+              if (restartedAfterRefusal) {
+                // Já reiniciamos uma vez após recusa e caiu de novo:
+                // não insistir em loop; volta pro dashboard com erro.
+                resetSession();
+                setStatus("error");
+                setStatusMessage(translateServerError(data.message));
+                return;
+              }
+              console.warn("[sessão] RECONNECT recusado, iniciando conexão nova");
+              void connect(id, trimmedPin, computerNameRef.current || undefined, true);
+              return;
+            }
             if (data.message?.startsWith("Unsupported message type")) {
               // Servidor antigo sem suporte a algum comando novo
               // (ex.: REQUEST_KEYFRAME): ignora, sessão segue normal.
@@ -1119,6 +1187,7 @@ export function useRemoteSession(): RemoteSessionState {
             const activeSessionId = reconnectSessionId ?? sessionRef.current?.remoteSessionId;
             const deadline = reconnectDeadline || Date.now() + RECONNECT_WINDOW_MS;
             if (
+              sessionAccepted &&
               activeSessionId &&
               reconnectErrors < 5 &&
               Date.now() < deadline &&
@@ -1134,6 +1203,7 @@ export function useRemoteSession(): RemoteSessionState {
             clearRecoverableSession();
             closeSocket("Server error");
             resetSession();
+            setErrorCode(data.code ?? null);
             setStatus("error");
             setStatusMessage(translateServerError(data.message));
             break;
@@ -1155,7 +1225,7 @@ export function useRemoteSession(): RemoteSessionState {
           void requestWsTicket()
             .then((freshTicket) => {
               if (attempt !== attemptRef.current) return;
-              openSocket(freshTicket, 1, reconnectSessionId, reconnectDeadline);
+              openSocket(freshTicket, 1, reconnectSessionId, reconnectDeadline, reconnectErrors);
             })
             .catch(() => {
               if (attempt !== attemptRef.current) return;
@@ -1370,6 +1440,7 @@ export function useRemoteSession(): RemoteSessionState {
   return {
     status,
     statusMessage,
+    errorCode,
     remoteSessionId,
     hasFrame,
     canvasRef,

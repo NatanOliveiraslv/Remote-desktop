@@ -789,6 +789,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                     AgentMessage::ConnectionRejected {
                         remote_session_id,
                         reason: Some("PIN incorreto".to_string()),
+                        code: Some("PIN_INCORRECT".to_string()),
                     },
                 ),
                 ConsentDecision::AskUser => {
@@ -834,6 +835,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                                 AgentMessage::ConnectionRejected {
                                     remote_session_id,
                                     reason: Some("Tempo esgotado".to_string()),
+                                    code: None,
                                 },
                             );
                         }
@@ -1120,6 +1122,7 @@ async fn consent_response(
                 AgentMessage::ConnectionRejected {
                     remote_session_id: session_id,
                     reason: Some("Recusado pelo usuário".to_string()),
+                    code: None,
                 },
             );
         }
@@ -1584,7 +1587,7 @@ fn capture_loop(
         QualityPreset::Medium => 5_000_000,
         QualityPreset::High => 8_000_000,
     };
-    let mut hw_encoder: Option<dxgi::H264EncoderChain> = None;
+    let mut hw_encoder: Option<dxgi::H264EncoderWorker> = None;
     let mut hw_reason: Option<String> = None;
     // Encoder só é sondado se há pra onde entregar (track WebRTC)
     // ou bench pedido; o log [fps] usa isto pra não anunciar
@@ -1613,7 +1616,10 @@ fn capture_loop(
                 video_bitrate as f64 / 1_000_000.0,
                 if dxgi_enabled && webrtc.is_some() { "" } else { ", modo bench" }
             ));
-            hw_encoder = Some(encoder);
+            // Thread própria com caixa de correio latest-frame-wins:
+            // o transform pode mergulhar pra 50–170 ms sob carga e
+            // isso não pode segurar o loop de captura (2026-12-28).
+            hw_encoder = Some(dxgi::H264EncoderWorker::spawn(encoder));
         } else {
             let reason = encoder.failure_summary();
             log_line(&format!(
@@ -1931,140 +1937,144 @@ fn capture_loop(
                     }
                 }
             }
-            let result = if materialize_failed {
-                None
-            } else if feed {
-                Some(
-                    hw_encoder.as_mut().unwrap().encode(
-                        &raw_frame,
-                        width,
-                        frame_bgra,
-                        gpu_frame.as_ref(),
-                        force_key,
-                    ),
-                )
-            } else {
-                st_video_skipped_static += 1;
-                Some(
-                    if hw_encoder
-                        .as_ref()
-                        .map(|encoder| encoder.has_pending_output())
-                        .unwrap_or(false)
-                    {
-                        hw_encoder.as_mut().unwrap().poll_output()
-                    } else {
-                        Ok(dxgi::EncodeOutcome {
-                            frames: Vec::new(),
-                            fed: false,
-                            dropped_no_credit: false,
-                        })
-                    },
-                )
-            };
+            // Resultados do worker (sem esperar): frames prontos vão
+            // pra track; falha de todas as tentativas desliga o
+            // vídeo e os tiles recompõem nesta volta.
             if let Some(encoder) = hw_encoder.as_mut() {
                 for line in encoder.take_diagnostics() {
                     log_line(&line);
                 }
             }
-            match result {
-                None => {
-                    // Sem frame materializável nesta volta: tiles
-                    // abaixo mandam heartbeat/keyframe e a próxima
-                    // captura volta a copiar pra CPU.
-                }
-                Some(Ok(outcome)) => {
-                    handled_by_video = true;
-                    if outcome.fed {
-                        last_video_fed_at = Some(std::time::Instant::now());
-                        if cpu_frame_current {
-                            previous_hashes.clone_from(&hashes);
-                        }
-                        st_dirty += dirty_coords.len() as u64;
-                        if content_new {
-                            video_refresh_needed = true;
-                        }
-                        if refine_due {
-                            video_refresh_needed = false;
-                        }
-                    } else if outcome.dropped_no_credit {
-                        st_dropped += 1;
-                    }
-                    let frame_count = outcome.frames.len();
-                    let mut sent_any = false;
-                    for encoded in outcome.frames {
-                        st_last_hardware = encoded.hardware;
-                        st_hw_ms += encoded.ms;
-                        st_hw_frames += 1;
-                        st_hw_bytes += encoded.data.len() as u64;
-                        st_encode_ms += encoded.ms;
-                        let payload_len = encoded.data.len() as u64;
-                        // Duração real desde o frame anterior; com
-                        // mais de um frame drenado na volta, cada um
-                        // vale o período nominal.
-                        let duration = if frame_count > 1 {
-                            std::time::Duration::from_millis(33)
-                        } else {
-                            last_video_sent_at
-                                .map(|t| t.elapsed())
-                                .unwrap_or(std::time::Duration::from_millis(33))
-                                .clamp(
-                                    std::time::Duration::from_millis(1),
-                                    std::time::Duration::from_millis(1000),
-                                )
-                        };
-                        let sent = webrtc
-                            .as_ref()
-                            .map(|s| s.try_send_video(encoded.data, duration))
-                            .unwrap_or(false);
-                        if sent {
-                            sent_any = true;
-                            // Track entregando: da próxima volta em
-                            // diante cópia CPU e diff saem do caminho.
-                            video_delivering = true;
-                            last_video_sent_at = Some(std::time::Instant::now());
-                            st_sent += 1;
-                            st_video_sent += 1;
-                            st_bytes += payload_len;
-                            if encoded.keyframe {
-                                last_video_keyframe = std::time::Instant::now();
-                                last_keyframe = std::time::Instant::now();
-                                force_keyframe.store(false, Relaxed);
-                                refresh_pending = false;
-                                video_refresh_needed = false;
-                            }
-                        } else {
+            let mut encoder_failed: Option<String> = None;
+            let mut sent_any = false;
+            for result in hw_encoder
+                .as_ref()
+                .map(|encoder| encoder.drain_results())
+                .unwrap_or_default()
+            {
+                match result {
+                    Ok(outcome) => {
+                        if outcome.dropped_no_credit {
                             st_dropped += 1;
-                            // Frame H.264 descartado quebra a cadeia
-                            // de predição: próximo é keyframe.
-                            force_keyframe.store(true, Relaxed);
+                        }
+                        let frame_count = outcome.frames.len();
+                        for encoded in outcome.frames {
+                            st_last_hardware = encoded.hardware;
+                            st_hw_ms += encoded.ms;
+                            st_hw_frames += 1;
+                            st_hw_bytes += encoded.data.len() as u64;
+                            st_encode_ms += encoded.ms;
+                            let payload_len = encoded.data.len() as u64;
+                            // Duração real desde o frame anterior; com
+                            // mais de um frame drenado na volta, cada um
+                            // vale o período nominal.
+                            let duration = if frame_count > 1 {
+                                std::time::Duration::from_millis(33)
+                            } else {
+                                last_video_sent_at
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or(std::time::Duration::from_millis(33))
+                                    .clamp(
+                                        std::time::Duration::from_millis(1),
+                                        std::time::Duration::from_millis(1000),
+                                    )
+                            };
+                            let sent = webrtc
+                                .as_ref()
+                                .map(|s| s.try_send_video(encoded.data, duration))
+                                .unwrap_or(false);
+                            if sent {
+                                sent_any = true;
+                                // Track entregando: da próxima volta em
+                                // diante cópia CPU e diff saem do caminho.
+                                video_delivering = true;
+                                last_video_sent_at = Some(std::time::Instant::now());
+                                st_sent += 1;
+                                st_video_sent += 1;
+                                st_bytes += payload_len;
+                                if encoded.keyframe {
+                                    last_video_keyframe = std::time::Instant::now();
+                                    last_keyframe = std::time::Instant::now();
+                                    force_keyframe.store(false, Relaxed);
+                                    refresh_pending = false;
+                                    video_refresh_needed = false;
+                                }
+                            } else {
+                                st_dropped += 1;
+                                // Frame H.264 descartado quebra a cadeia
+                                // de predição: próximo é keyframe.
+                                force_keyframe.store(true, Relaxed);
+                            }
                         }
                     }
-                    if !webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false) {
-                        // Track caiu durante esta volta: tiles
-                        // recompõem a tela com keyframe já nesta
-                        // volta (readback abaixo), sem esperar a
-                        // próxima captura.
-                        handled_by_video = false;
-                        video_delivering = false;
-                    } else if !sent_any && !content_new {
-                        // Tela estática: heartbeat pro FPS/latência
-                        // do client refletirem a captura.
-                        match route_frame(&commands, &webrtc, header(false, 0)) {
-                            Ok(()) => st_heartbeats += 1,
-                            Err(true) => break,
-                            Err(false) => {}
-                        }
-                    }
+                    Err(e) => encoder_failed = Some(e),
                 }
-                Some(Err(e)) => {
-                    log_line(&format!(
-                        "[dxgi] encoder H.264 falhou em todas as tentativas ({e}); desligando o vídeo e voltando pros tiles"
-                    ));
-                    hw_reason = Some(format!("falhou: {e}"));
-                    hw_encoder = None;
+            }
+            if let Some(e) = encoder_failed {
+                log_line(&format!(
+                    "[dxgi] encoder H.264 falhou em todas as tentativas ({e}); desligando o vídeo e voltando pros tiles"
+                ));
+                hw_reason = Some(format!("falhou: {e}"));
+                hw_encoder = None;
+                video_delivering = false;
+                if let Some(session) = &webrtc {
+                    session.disable_video(&e);
+                }
+            } else if materialize_failed {
+                // Sem frame materializável nesta volta: tiles
+                // abaixo mandam heartbeat/keyframe e a próxima
+                // captura volta a copiar pra CPU.
+            } else {
+                handled_by_video = true;
+                if feed {
+                    // Deposita e segue: se o encoder atrasou, o frame
+                    // anterior esperando na caixa é descartado
+                    // (latest-frame-wins, contado no log [video]).
+                    // Job só-GPU não clona o frame CPU.
+                    let gpu_only = hw_encoder
+                        .as_ref()
+                        .map(|encoder| encoder.uses_gpu_input(gpu_frame.is_some()))
+                        .unwrap_or(false);
+                    hw_encoder.as_ref().unwrap().submit(
+                        if gpu_only {
+                            Vec::new()
+                        } else {
+                            raw_frame.clone()
+                        },
+                        width,
+                        frame_bgra,
+                        gpu_frame.clone(),
+                        force_key,
+                    );
+                    last_video_fed_at = Some(std::time::Instant::now());
+                    if cpu_frame_current {
+                        previous_hashes.clone_from(&hashes);
+                    }
+                    st_dirty += dirty_coords.len() as u64;
+                    if content_new {
+                        video_refresh_needed = true;
+                    }
+                    if refine_due {
+                        video_refresh_needed = false;
+                    }
+                } else {
+                    st_video_skipped_static += 1;
+                    // Última mudança não fica presa no pipeline:
+                    // coleta saída pendente sem alimentar frame novo.
+                    hw_encoder.as_ref().unwrap().submit_poll();
+                }
+                if !webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false) {
+                    // Track caiu: tiles recompõem a tela com keyframe
+                    // já nesta volta (readback abaixo).
+                    handled_by_video = false;
                     video_delivering = false;
-                    if let Some(session) = &webrtc {
-                        session.disable_video(&e);
+                } else if !sent_any && !content_new {
+                    // Tela estática: heartbeat pro FPS/latência
+                    // do client refletirem a captura.
+                    match route_frame(&commands, &webrtc, header(false, 0)) {
+                        Ok(()) => st_heartbeats += 1,
+                        Err(true) => break,
+                        Err(false) => {}
                     }
                 }
             }
@@ -2288,7 +2298,14 @@ fn capture_loop(
                 let fed = stats.fed - prev_encoder_stats.fed;
                 let delivered = stats.delivered - prev_encoder_stats.delivered;
                 let dropped = stats.dropped_no_credit - prev_encoder_stats.dropped_no_credit;
-                if fed > 0 || delivered > 0 || dropped > 0 || st_video_skipped_static > 0 {
+                let dropped_lag =
+                    stats.dropped_encoder_lag - prev_encoder_stats.dropped_encoder_lag;
+                if fed > 0
+                    || delivered > 0
+                    || dropped > 0
+                    || dropped_lag > 0
+                    || st_video_skipped_static > 0
+                {
                     let conv_ms = stats.conversion_ms - prev_encoder_stats.conversion_ms;
                     let wait_ms = stats.wait_ms - prev_encoder_stats.wait_ms;
                     let process_ms = stats.process_ms - prev_encoder_stats.process_ms;
@@ -2312,11 +2329,12 @@ fn capture_loop(
                         "conversão GPU+CPU"
                     };
                     log_line(&format!(
-                        "[video] capturas {:.0}/s alimentados {:.0}/s entregues {:.0}/s descartados-sem-crédito {} pulados-estática {} | {conv_label} {:.1} ms/frame espera {:.1} ms transform {:.1} ms/frame | {:.2} Mbps (alvo {:.1}) | QP médio {}",
+                        "[video] capturas {:.0}/s alimentados {:.0}/s entregues {:.0}/s descartados-sem-crédito {} descartados-atraso-encoder {} pulados-estática {} | {conv_label} {:.1} ms/frame espera {:.1} ms transform {:.1} ms/frame | {:.2} Mbps (alvo {:.1}) | QP médio {}",
                         st_video_captures as f64 / secs,
                         fed as f64 / secs,
                         delivered as f64 / secs,
                         dropped,
+                        dropped_lag,
                         st_video_skipped_static,
                         if fed > 0 { conv_ms / fed as f64 } else { 0.0 },
                         wait_ms,
@@ -2443,25 +2461,28 @@ fn capture_loop(
         // até a track conectar — sem custo extra escondido).
         if encode_enabled && !dxgi_enabled && !dirty_coords.is_empty() {
             if let Some(encoder) = hw_encoder.as_mut() {
-                let result = encoder.encode(&raw_frame, width, frame_bgra, None, false);
+                encoder.submit(raw_frame.clone(), width, frame_bgra, None, false);
                 for line in encoder.take_diagnostics() {
                     log_line(&line);
                 }
-                match result {
-                    Ok(outcome) => {
-                        for encoded in outcome.frames {
-                            st_last_hardware = encoded.hardware;
-                            st_hw_ms += encoded.ms;
-                            st_hw_frames += 1;
-                            st_hw_bytes += encoded.data.len() as u64;
+                for result in encoder.drain_results() {
+                    match result {
+                        Ok(outcome) => {
+                            for encoded in outcome.frames {
+                                st_last_hardware = encoded.hardware;
+                                st_hw_ms += encoded.ms;
+                                st_hw_frames += 1;
+                                st_hw_bytes += encoded.data.len() as u64;
+                            }
                         }
-                    }
-                    Err(e) => {
-                        log_line(&format!(
-                            "[dxgi] bench de encode falhou em todas as tentativas ({e}); desligando o bench"
-                        ));
-                        hw_reason = Some(format!("falhou: {e}"));
-                        hw_encoder = None;
+                        Err(e) => {
+                            log_line(&format!(
+                                "[dxgi] bench de encode falhou em todas as tentativas ({e}); desligando o bench"
+                            ));
+                            hw_reason = Some(format!("falhou: {e}"));
+                            hw_encoder = None;
+                            break;
+                        }
                     }
                 }
             }
