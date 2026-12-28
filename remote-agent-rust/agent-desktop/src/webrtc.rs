@@ -166,16 +166,29 @@ pub fn enabled() -> bool {
     )
 }
 
-/// Track de vídeo H.264 (#34): tentada quando o spike DXGI está
-/// ligado (`ORBITA_DXGI=1` — a flag é do spike; o destino é o
-/// caminho nativo sempre ativo, sondado, com fallback pros tiles).
-/// A captura só entrega H.264 se o encoder de hardware abrir E a
+/// DXGI + encode de hardware (#34) é o caminho nativo, sempre
+/// ativo e sondado na inicialização da sessão — decisão do Natan
+/// (2026-12-26): não é um modo que se liga, é como o agent captura
+/// e encoda, com fallback em cadeia (GDI, H.264 software, tiles
+/// JPEG) quando o hardware não suporta. Opt-out de diagnóstico:
+/// `ORBITA_DXGI=0` (também `false`/`off`) volta pra GDI + tiles.
+pub fn dxgi_enabled() -> bool {
+    parse_dxgi_enabled(std::env::var("ORBITA_DXGI").ok().as_deref())
+}
+
+fn parse_dxgi_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0") | Some("false") | Some("off")
+    )
+}
+
+/// Track de vídeo H.264 (#34): tentada sempre que o caminho nativo
+/// está ativo. A captura só entrega H.264 se o encoder abrir E a
 /// track negociar; qualquer falha volta pros tiles JPEG sem
 /// derrubar a sessão nem pedir PIN.
 pub fn video_enabled() -> bool {
-    std::env::var("ORBITA_DXGI")
-        .map(|v| v.trim() == "1")
-        .unwrap_or(false)
+    dxgi_enabled()
 }
 
 enum SignalMsg {
@@ -1261,6 +1274,18 @@ mod frag_tests {
         let (data, is_text) = reassembler.push(b"hello", true).unwrap();
         assert_eq!(data, b"hello");
         assert!(is_text);
+    }
+
+    #[test]
+    fn dxgi_nativo_ligado_por_padrao_opt_out_explicito() {
+        // Sem variável: caminho nativo ligado (consolidação #34).
+        assert!(parse_dxgi_enabled(None));
+        assert!(parse_dxgi_enabled(Some("1")));
+        assert!(parse_dxgi_enabled(Some("")));
+        // Opt-out de diagnóstico, tolerante a caixa/espaço.
+        assert!(!parse_dxgi_enabled(Some("0")));
+        assert!(!parse_dxgi_enabled(Some(" false ")));
+        assert!(!parse_dxgi_enabled(Some("OFF")));
     }
 
     #[test]

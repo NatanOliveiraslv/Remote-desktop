@@ -8,14 +8,15 @@
 //! a ideia futura de modo game (otimizar o PC pro jogo + biblioteca de
 //! jogos no client) é outra feature, fora daqui.
 //!
-//! Neste spike, atrás de `ORBITA_DXGI=1`: captura Desktop
-//! Duplication preferida e cadeia de encoders H.264 direta via
-//! IMFTransform entregando Annex-B pra track de vídeo WebRTC
-//! (medido no notebook: captura bruta 2–17 ms, mas o encode JPEG
-//! de 18–42 ms virou o teto em vídeo). `ORBITA_DXGI_ENCODE=1`
-//! sozinho roda a mesma cadeia em modo bench (mede e descarta,
-//! tiles JPEG entregues). Qualquer falha aqui devolve o controle
-//! pro GDI/tiles na mesma volta, sem derrubar a sessão.
+//! Caminho nativo, sondado na inicialização da sessão e sempre
+//! ativo: captura Desktop Duplication preferida e cadeia de
+//! encoders H.264 direta via IMFTransform entregando Annex-B pra
+//! track de vídeo WebRTC. Opt-out de diagnóstico: `ORBITA_DXGI=0`
+//! (também `false`/`off`) volta pra GDI + tiles JPEG;
+//! `ORBITA_DXGI=0` com `ORBITA_DXGI_ENCODE=1` roda a cadeia de
+//! encoders em modo bench (mede e descarta, tiles entregues).
+//! Qualquer falha aqui devolve o controle pro GDI/tiles na mesma
+//! volta, sem derrubar a sessão.
 
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -231,8 +232,14 @@ fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceC
 }
 
 pub enum DxgiOutcome {
-    /// Frame novo copiado pra `out` (BGRA, tamanho do preset).
-    Frame,
+    /// Frame adquirido. `content_changed` vem dos metadados da
+    /// duplicação (`AccumulatedFrames`): falso = só o ponteiro se
+    /// moveu, a imagem é a mesma — é o sinal de tela estática sem
+    /// precisar de hash/diff em CPU. Com `copy_cpu` falso, `out`
+    /// não é tocado: o frame vive só na textura GPU retida
+    /// (`gpu_frame`), e `readback_gpu` materializa a cópia CPU sob
+    /// demanda (fallback pros tiles na mesma volta).
+    Frame { content_changed: bool },
     /// Nada mudou desde o último frame (timeout do AcquireNextFrame):
     /// o chamador reaproveita o frame anterior — tela parada custa ~0.
     NoChange,
@@ -252,11 +259,17 @@ pub struct GpuFrame {
 }
 
 /// Captura Desktop Duplication já reduzida pro tamanho do preset.
-/// A cópia pra CPU segue existindo pros tiles JPEG/diff (fallback);
-/// em paralelo, cada frame novo também é copiado GPU→GPU pra uma
-/// textura própria — é ela que alimenta a conversão NV12 na GPU
-/// quando a track H.264 está ativa. A textura da duplicação em si
-/// não pode ser retida (precisa do ReleaseFrame), daí a cópia.
+/// Cada frame novo é copiado GPU→GPU pra uma textura própria — é
+/// ela que alimenta a conversão NV12 na GPU quando a track H.264
+/// está ativa. A cópia pra CPU (staging + Map + downscale) só roda
+/// quando pedida (`copy_cpu`): com a track de vídeo entregando, ela
+/// e o diff de tiles saíam do caminho — medido no notebook
+/// (2026-12-28), a captura bruta subia pra 13–27 ms sob carga só
+/// com esse trabalho disputando CPU com servidor+client+YouTube,
+/// mesmo com conversão GPU a 0,1–0,4 ms/frame. A textura da
+/// duplicação em si não pode ser retida (precisa do ReleaseFrame),
+/// daí a cópia GPU→GPU; é dela que o `readback_gpu` lê se o vídeo
+/// cair e os tiles precisarem do frame na mesma volta.
 pub struct DxgiCapture {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -417,7 +430,70 @@ impl DxgiCapture {
         }
     }
 
-    pub fn capture(&mut self, out: &mut Vec<u8>) -> DxgiOutcome {
+    /// Copia uma textura BGRA (fonte) pra CPU já reduzida pro
+    /// tamanho do preset: staging + Map + downscale nearest
+    /// respeitando o RowPitch. É o trabalho que sai do caminho
+    /// quando a track H.264 está entregando.
+    fn copy_texture_to_cpu(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        src_w: u32,
+        src_h: u32,
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        unsafe {
+            self.ensure_staging(src_w, src_h)?;
+            let staging = self.staging.as_ref().ok_or("staging ausente")?;
+            self.context.CopyResource(staging, texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .map_err(|e| format!("Map staging: {e}"))?;
+            let pitch = mapped.RowPitch as usize;
+            let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * src_h as usize);
+            out.resize((self.dst_w * self.dst_h * 4) as usize, 0);
+            if src_w == self.dst_w && src_h == self.dst_h {
+                for y in 0..src_h as usize {
+                    let row = &src[y * pitch..y * pitch + (src_w * 4) as usize];
+                    out[y * (src_w * 4) as usize..(y + 1) * (src_w * 4) as usize]
+                        .copy_from_slice(row);
+                }
+            } else {
+                for dy in 0..self.dst_h {
+                    let sy = (dy as u64 * src_h as u64 / self.dst_h as u64) as usize;
+                    let src_row = &src[sy * pitch..];
+                    let dst_row = (dy * self.dst_w * 4) as usize;
+                    for dx in 0..self.dst_w {
+                        let sx = (dx as u64 * src_w as u64 / self.dst_w as u64) as usize;
+                        out[dst_row + (dx * 4) as usize..dst_row + (dx * 4) as usize + 4]
+                            .copy_from_slice(&src_row[sx * 4..sx * 4 + 4]);
+                    }
+                }
+            }
+            self.context.Unmap(staging, 0);
+            Ok(())
+        }
+    }
+
+    /// Materializa em CPU o último frame retido na GPU. Usado só
+    /// no fallback: a track caiu/encoder falhou nesta volta e os
+    /// tiles precisam do frame atual sem esperar a próxima
+    /// captura. Custa o readback uma vez, não por frame.
+    pub fn readback_gpu(&mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        let texture = self
+            .gpu_texture
+            .clone()
+            .ok_or("sem frame retido na GPU pra readback")?;
+        let (w, h) = self.gpu_size;
+        self.copy_texture_to_cpu(&texture, w, h, out)
+    }
+
+    /// Adquire o próximo frame da duplicação. Com `copy_cpu`
+    /// falso (track H.264 entregando), só a cópia GPU→GPU roda:
+    /// nada de staging/Map/downscale em CPU, e `out` fica intacto
+    /// (pode estar velho — quem chama não pode usá-lo sem antes
+    /// pedir `readback_gpu`).
+    pub fn capture(&mut self, out: &mut Vec<u8>, copy_cpu: bool) -> DxgiOutcome {
         unsafe {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -434,6 +510,11 @@ impl DxgiCapture {
                 }
                 Err(e) => return DxgiOutcome::Failed(format!("AcquireNextFrame: {e}")),
             }
+            // Metadados da duplicação: AccumulatedFrames conta
+            // frames de imagem acumulados; zero = só o ponteiro se
+            // moveu (LastMouseUpdateTime), a imagem é a mesma. É o
+            // sinal de conteúdo novo sem hash em CPU.
+            let content_changed = frame_info.AccumulatedFrames > 0;
             let result = (|| -> Result<(), String> {
                 let resource = resource.ok_or("frame sem recurso")?;
                 let texture: ID3D11Texture2D = resource
@@ -442,11 +523,18 @@ impl DxgiCapture {
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 texture.GetDesc(&mut desc);
                 self.source_size = (desc.Width, desc.Height);
+                // Só ponteiro moveu e já temos o frame retido: nem a
+                // cópia GPU→GPU precisa rodar, a imagem é a mesma.
+                if !content_changed && self.gpu_texture.is_some() && (!copy_cpu || !out.is_empty())
+                {
+                    return Ok(());
+                }
                 // Cópia GPU→GPU pra textura própria: a da duplicação
                 // morre no ReleaseFrame, e é esta que o video
                 // processor converte pra NV12 sem voltar pra CPU.
                 // Falha aqui não derruba a captura — só desliga o
-                // caminho GPU (encoder volta pra conversão CPU).
+                // caminho GPU (encoder volta pra conversão CPU, e
+                // quem chama volta a pedir a cópia CPU).
                 match self.ensure_gpu_texture(desc.Width, desc.Height) {
                     Ok(()) => {
                         if let Some(gpu) = self.gpu_texture.as_ref() {
@@ -460,44 +548,14 @@ impl DxgiCapture {
                         self.gpu_copy_error = Some(e);
                     }
                 }
-                self.ensure_staging(desc.Width, desc.Height)?;
-                let staging = self.staging.as_ref().ok_or("staging ausente")?;
-                self.context.CopyResource(staging, &texture);
-                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context
-                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .map_err(|e| format!("Map staging: {e}"))?;
-                // Downscale nearest BGRA pro tamanho do preset,
-                // respeitando o RowPitch da textura mapeada.
-                let (src_w, src_h) = (desc.Width, desc.Height);
-                let pitch = mapped.RowPitch as usize;
-                let src =
-                    std::slice::from_raw_parts(mapped.pData as *const u8, pitch * src_h as usize);
-                out.resize((self.dst_w * self.dst_h * 4) as usize, 0);
-                if src_w == self.dst_w && src_h == self.dst_h {
-                    for y in 0..src_h as usize {
-                        let row = &src[y * pitch..y * pitch + (src_w * 4) as usize];
-                        out[y * (src_w * 4) as usize..(y + 1) * (src_w * 4) as usize]
-                            .copy_from_slice(row);
-                    }
-                } else {
-                    for dy in 0..self.dst_h {
-                        let sy = (dy as u64 * src_h as u64 / self.dst_h as u64) as usize;
-                        let src_row = &src[sy * pitch..];
-                        let dst_row = (dy * self.dst_w * 4) as usize;
-                        for dx in 0..self.dst_w {
-                            let sx = (dx as u64 * src_w as u64 / self.dst_w as u64) as usize;
-                            out[dst_row + (dx * 4) as usize..dst_row + (dx * 4) as usize + 4]
-                                .copy_from_slice(&src_row[sx * 4..sx * 4 + 4]);
-                        }
-                    }
+                if copy_cpu {
+                    self.copy_texture_to_cpu(&texture, desc.Width, desc.Height, out)?;
                 }
-                self.context.Unmap(staging, 0);
                 Ok(())
             })();
             let _ = self.duplication.ReleaseFrame();
             match result {
-                Ok(()) => DxgiOutcome::Frame,
+                Ok(()) => DxgiOutcome::Frame { content_changed },
                 Err(e) => DxgiOutcome::Failed(e),
             }
         }
@@ -1065,6 +1123,27 @@ impl H264EncoderChain {
 
     pub fn is_available(&self) -> bool {
         self.current.is_some()
+    }
+
+    /// A próxima alimentação usaria a textura GPU direto (tentativa
+    /// com device manager, conversão GPU não desligada e textura
+    /// em mãos)? Só então quem chama pode pular a cópia CPU do
+    /// frame: nas tentativas sem manager e com a conversão GPU
+    /// desligada, o encoder lê o frame BGRA em CPU. Se a conversão
+    /// GPU falhar no meio de um encode, aquele frame sai da cópia
+    /// CPU anterior (keyframe forçado) e da volta seguinte em
+    /// diante isto volta falso e a cópia CPU retoma.
+    pub fn uses_gpu_input(&self, gpu_frame_available: bool) -> bool {
+        if !gpu_frame_available || self.gpu_disabled_reason.is_some() {
+            return false;
+        }
+        match self.current.as_ref() {
+            Some(encoder) => encoder.spec.use_d3d_manager,
+            None => ENCODER_ATTEMPTS
+                .get(self.attempt_index)
+                .map(|spec| spec.use_d3d_manager)
+                .unwrap_or(false),
+        }
     }
 
     pub fn description(&self) -> Option<String> {

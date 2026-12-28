@@ -25,42 +25,63 @@ Desenho alvo, com fallback em cadeia sondado na inicialização:
    caminho; data channels seguem pra input/arquivos e o fallback
    WebSocket permanece.
 
-## Spike atual (branch `spike/dxgi`)
+## Estado atual (branch `spike/dxgi`, consolidação nativa)
 
-Atrás de flags, só pra medir no notebook dele sem quebrar o caminho
-atual:
+Sem flag pra ligar: DXGI + H.264 são sondados na inicialização de
+cada sessão e são o caminho padrão. Opt-outs de diagnóstico:
+`ORBITA_DXGI=0` (também `false`/`off`) volta pra GDI + tiles JPEG;
+`ORBITA_DXGI=0` com `ORBITA_DXGI_ENCODE=1` roda a cadeia de
+encoders em modo bench (mede e descarta, tiles entregues).
+`ORBITA_WEBRTC=0` segue desligando o WebRTC inteiro — sem track,
+o encoder nem é criado, mas a captura DXGI continua valendo pros
+tiles.
 
-- `ORBITA_DXGI=1` — sondagem completa no log (adaptadores, saídas,
-  duplicação disponível, encoders H.264/HEVC hardware/software) e
-  captura DXGI preferida com fallback GDI. Tela parada: o
-  `AcquireNextFrame` com timeout devolve "sem mudança" e o frame
-  anterior é reaproveitado (custo ~0, heartbeat segue).
-- `ORBITA_DXGI=1` também tenta a **track de vídeo H.264**: cadeia
-  de encoders direta via IMFTransform (sem sink writer — as duas
-  versões de bench com sink quebraram no notebook, 0x80070002 e
-  0x80070057; o código que mede agora é o que entrega), entrada
-  NV12 convertida na GPU (video processor D3D11, textura direto
-  pro MFT; conversão CPU de fallback), saída Annex-B com SPS/PPS, CBR por
-  preset (Baixa 2,5 / Média 5 / Alta 8 Mbps), sem B-frames,
-  keyframe sob demanda (PLI/FIR via interceptor RTCP, reconexão,
-  descarte). MFT assíncrono é dirigido por créditos:
-  `START_OF_STREAM`, `ProcessInput` só após `METransformNeedInput`
-  e `ProcessOutput` só após `METransformHaveOutput`. O client
-  oferece transceiver recvonly com preferência H.264 e mostra
-  `<video>` sob o canvas (canvas transparente por cima segue como
-  superfície de input/zoom). Encoder ou track falhando em qualquer
-  ponto: próxima tentativa da cadeia ou tiles JPEG, sem derrubar a
+- **Sondagem no log** a cada sessão: adaptadores, saídas,
+  duplicação disponível, encoders H.264/HEVC hardware/software, e
+  a linha `[dxgi] caminho nativo (#34)` com o valor das variáveis
+  (ausente = padrão ligado) — opt-out, binário antigo e duplicação
+  falhando nunca mais geram o mesmo log silencioso em GDI.
+- **Captura DXGI preferida** com fallback GDI na mesma volta.
+  Tela parada: o `AcquireNextFrame` com timeout devolve "sem
+  mudança"; frame só-de-ponteiro é detectado pelos metadados da
+  duplicação (`AccumulatedFrames = 0`), sem hash em CPU.
+- **Track de vídeo H.264**: cadeia de encoders direta via
+  IMFTransform (sem sink writer — as duas versões de bench com
+  sink quebraram no notebook, 0x80070002 e 0x80070057; o código
+  que mede é o que entrega), entrada NV12 convertida na GPU
+  (video processor D3D11, textura direto pro MFT; conversão CPU
+  de fallback), saída Annex-B com SPS/PPS, CBR por preset (Baixa
+  2,5 / Média 5 / Alta 8 Mbps), sem B-frames, keyframe sob
+  demanda (PLI/FIR via interceptor RTCP, reconexão, descarte).
+  MFT assíncrono dirigido por créditos: `START_OF_STREAM`,
+  `ProcessInput` só após `METransformNeedInput` e `ProcessOutput`
+  só após `METransformHaveOutput`. O client oferece transceiver
+  recvonly com preferência H.264 e mostra `<video>` sob o canvas
+  (canvas transparente por cima segue como superfície de
+  input/zoom). Encoder ou track falhando em qualquer ponto:
+  próxima tentativa da cadeia ou tiles JPEG, sem derrubar a
   sessão nem pedir PIN; client antigo sem m-line de vídeo nem
   recebe a track.
-- `ORBITA_DXGI_ENCODE=1` sozinho — a mesma cadeia em modo bench
-  (mede ms/frame e KB/s no `[fps]`, descarta a saída, tiles
-  entregues).
+- **Sem cópia CPU com a track entregando**: depois que o primeiro
+  frame H.264 é entregue, a cópia GPU→CPU (staging + Map +
+  downscale) e o diff/hash de tiles saem do caminho — o frame
+  vive na textura GPU retida e a estática vem dos metadados.
+  Heartbeat segue em tela parada. Se a track cair ou o encoder
+  falhar, o readback da textura retida recompõe os tiles com
+  keyframe **na mesma volta** e a cópia CPU retoma da volta
+  seguinte; se a conversão GPU desligar ou a tentativa vigente
+  não aceitar textura, o readback materializa o frame pra
+  conversão CPU uma vez e a cópia por frame retoma. A linha
+  `[fps]` mostra `sem cópia CPU N/s` e `diff 0` nesses trechos.
 
 Métricas comparáveis nos mesmos cenários de sempre (tela parada,
 uso normal, vídeo): linha `[fps]` com `via DXGI|GDI|xcap`, caminho
 vigente (`H.264 hw`, `H.264 sw` ou `tiles`), alvo de ritmo, ms por
-etapa, `hw-enc`/`sw-enc ms/frame` e KB/s; no client, indicador
-`WebRTC · H.264` e FPS dos frames apresentados pelo decoder.
+etapa, `hw-enc`/`sw-enc ms/frame` e KB/s; log `[video]` por
+segundo com capturas/alimentados/entregues/pulados-estática e ms
+de conversão/espera/transform; no client, indicador
+`WebRTC · H.264` (ou `tela parada · WebRTC · H.264`) e FPS dos
+frames apresentados pelo decoder.
 
 ## Medido no notebook (2026-12-27)
 
@@ -166,21 +187,42 @@ a cadeia de tentativas e o fallback tiles seguem intactos. Log
 primeiro movimento na mesma volta da captura): o client agora
 mostra "tela parada · WebRTC · H.264" nesse estado — heartbeat de
 tiles prova a captura viva — em vez de um FPS baixo com cara de
-travamento, sem inventar número. Aguardando reteste ao vivo
-(esperado: conversão ~1–2 ms/frame de submissão, vídeo sustentado
-perto de 30 mesmo sob carga).
+travamento, sem inventar número.
 
-## O que falta pra virar padrão
+Reteste (2026-12-28, `890068e`): conversão GPU a **0,1–0,4
+ms/frame**, alimentados/entregues **27–30/s** nos bons trechos,
+client decodificando ~28 fps com só 4 frames perdidos na sessão
+inteira e RTT de 1–4 ms — melhorou de fato, mas ainda não
+sustentava 30: a **captura bruta subia pra 13–27 ms sob carga**
+porque a cópia GPU→CPU e o diff de tiles continuavam rodando todo
+frame mesmo com a track entregando, disputando CPU com
+servidor+client+YouTube no mesmo notebook. Correção nesta etapa
+(consolidação nativa, acima): com a track ativa e entregando,
+cópia CPU e diff saem do caminho, estática vem dos metadados da
+duplicação e o fallback pros tiles é readback + keyframe na mesma
+volta. Esperado no reteste: `bruta` caindo pra poucos ms, `diff
+0`, `sem cópia CPU ~30/s` e capturas sustentadas perto de 30
+mesmo sob carga.
 
-1. Números do notebook dele (sondagem + logs) decidindo:
-   - duplicação abre? captura bruta cai dos 25–42 ms do GDI?
-   - existe encoder H.264 de hardware? ms/frame e bitrate viáveis?
-2. Track de vídeo H.264 + conversão BGRA→NV12 na GPU
-   implementadas atrás da flag (acima); falta validar ao vivo.
-3. Remover as flags: DXGI/encode de hardware como padrão sondado,
-   GDI+JPEG como fallback automático.
-4. Cursor: o Desktop Duplication não desenha o cursor no frame —
-   tratar via metadados de ponteiro ou cursor local no client (#36).
+## O que falta validar antes do PR
+
+1. Reteste ao vivo da consolidação nativa **sem nenhuma variável
+   de ambiente**: log `[dxgi] caminho nativo` com
+   `ORBITA_DXGI=ausente (padrão ligado)`, track H.264 entregando,
+   `sem cópia CPU ~30/s`, `diff 0`, bruta em poucos ms e capturas
+   perto de 30 sob carga (YouTube + servidor + client juntos).
+2. Queda do vídeo no meio da sessão (fechar o client/derrubar a
+   rede): tiles recompõem com keyframe sem novo PIN, e a cópia
+   CPU retoma — sem tela travada além de uma volta.
+3. Opt-outs: `ORBITA_DXGI=0` volta pra GDI + tiles a 20/s;
+   `ORBITA_DXGI=0` + `ORBITA_DXGI_ENCODE=1` roda o bench;
+   `ORBITA_WEBRTC=0` segue WebSocket com captura DXGI pros tiles.
+4. Client antigo sem m-line de vídeo e hardware sem encoder
+   (cadeia até tiles) seguem sem regressão — só o notebook dele
+   prova o Quick Sync; os fallbacks são defensivos por desenho.
+5. Cursor: o Desktop Duplication não desenha o cursor no frame —
+   tratar via metadados de ponteiro ou cursor local no client
+   (#36). Não bloqueia o PR do caminho nativo.
 
 ## Fora de escopo
 
