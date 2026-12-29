@@ -54,6 +54,9 @@ export type ConnectionStatus =
 
 type ServerMessage = {
   type?: string;
+  // Código tipado de erro (ex.: RECONNECT_REFUSED): distingue uma
+  // recusa definitiva de um ERROR transitório sem depender do texto.
+  code?: string;
   message?: string;
   remoteSessionId?: string;
   computerId?: string;
@@ -64,6 +67,9 @@ type ServerMessage = {
     kind?: string;
     // Agent anuncia remontagem de fragmentos (dcFragment).
     frag?: boolean;
+    // Agent tenta a track de vídeo H.264 (#34); o <video> só
+    // aparece quando frame chegar de verdade (ontrack/playing).
+    video?: boolean;
     description?: RTCSessionDescriptionInit;
     candidate?: RTCIceCandidateInit | null;
   };
@@ -93,14 +99,26 @@ function translateServerError(message?: string): string {
 export interface RemoteSessionState {
   status: ConnectionStatus;
   statusMessage: string;
+  // Código tipado do último erro terminal (ex.: PIN_INCORRECT),
+  // para a tela reagir (reabrir o modal de PIN) sem ler o texto.
+  errorCode: string | null;
   remoteSessionId: string | null;
   hasFrame: boolean;
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  // Track de vídeo H.264 (#34): elemento <video> e se ele é quem
+  // está mostrando a tela agora (false = canvas de tiles).
+  videoRef: RefObject<HTMLVideoElement | null>;
+  videoActive: boolean;
   remoteScreenWidth: number | null;
   remoteScreenHeight: number | null;
-  // Quadros recebidos no último segundo e latência do último quadro
-  // (tempo entre a captura no Agent e a chegada aqui). `null` enquanto
-  // nenhum quadro com cabeçalho de timestamp chegou ainda.
+  // Quadros apresentados no último segundo (tiles pintados ou
+  // frames de vídeo apresentados pelo decoder) — inclusive com a
+  // tela parada, quando o agent só manda frame de manutenção e o
+  // número fica em 1–2 por desenho. Latência: nos tiles, tempo
+  // entre a captura no Agent e a chegada aqui (timestamp do
+  // quadro); no vídeo, RTT do par ICE selecionado (getStats),
+  // porque a track não carrega timestamp nosso. `null` enquanto
+  // nenhuma medição chegou ainda.
   fps: number;
   latencyMs: number | null;
   // Transporte carregando tiles/input agora: WebSocket (fallback)
@@ -126,6 +144,7 @@ export interface RemoteSessionState {
 export function useRemoteSession(): RemoteSessionState {
   const [status, setStatus] = useState<ConnectionStatus>("disconnected");
   const [statusMessage, setStatusMessage] = useState("");
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [remoteSessionId, setRemoteSessionId] = useState<string | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [remoteScreenWidth, setRemoteScreenWidth] = useState<number | null>(
@@ -138,9 +157,14 @@ export function useRemoteSession(): RemoteSessionState {
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [transport, setTransport] = useState<Transport>("websocket");
   const [filesChannel, setFilesChannel] = useState<RTCDataChannel | null>(null);
+  const [videoActive, setVideoActive] = useState(false);
   const [filesFragmentation, setFilesFragmentation] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoActiveRef = useRef(false);
+  const lastVideoFrameAtRef = useRef(0);
+  const lastTileAtRef = useRef(0);
   // Pintura de frames limitada: no máximo um frame pintando e um
   // pendente (o mais recente). Antes era uma fila sem limite: ao
   // retomar de uma suspensão no celular, os frames acumulados
@@ -195,6 +219,11 @@ export function useRemoteSession(): RemoteSessionState {
   const filesChannelRef = useRef<RTCDataChannel | null>(null);
   const webrtcSessionRef = useRef<string | null>(null);
   const webrtcStatsTimerRef = useRef<number | null>(null);
+  const webrtcStatsPeerRef = useRef<RTCPeerConnection | null>(null);
+  // requestVideoFrameCallback disponível: FPS do vídeo vem dos
+  // frames apresentados; sem ele, do delta de framesDecoded.
+  const videoFrameCallbackRef = useRef(false);
+  const lastDecodedFramesRef = useRef<{ count: number; at: number } | null>(null);
   const webrtcRestartTimerRef = useRef<number | null>(null);
   const webrtcRestartsRef = useRef(0);
   const webrtcSendSignalRef = useRef<((signal: Record<string, unknown>) => void) | null>(null);
@@ -206,6 +235,7 @@ export function useRemoteSession(): RemoteSessionState {
       window.clearInterval(webrtcStatsTimerRef.current);
       webrtcStatsTimerRef.current = null;
     }
+    webrtcStatsPeerRef.current = null;
     if (webrtcRestartTimerRef.current !== null) {
       window.clearTimeout(webrtcRestartTimerRef.current);
       webrtcRestartTimerRef.current = null;
@@ -213,6 +243,9 @@ export function useRemoteSession(): RemoteSessionState {
     tilesChannelRef.current = null;
     inputChannelRef.current = null;
     filesChannelRef.current = null;
+    videoActiveRef.current = false;
+    setVideoActive(false);
+    if (videoRef.current) videoRef.current.srcObject = null;
     setFilesChannel(null);
     agentFragRef.current = false;
     setFilesFragmentation(false);
@@ -314,6 +347,119 @@ export function useRemoteSession(): RemoteSessionState {
     }, delayMs);
   }
 
+  // Track de vídeo H.264 (#34): o agent manda a tela como vídeo
+  // quando o encoder de hardware abre; até o primeiro frame
+  // decodificado — e se a track falhar/cair — o canvas de tiles
+  // continua mostrando a tela, sem novo PIN.
+  function setVideoShowing(showing: boolean, reason: string) {
+    if (videoActiveRef.current === showing) return;
+    videoActiveRef.current = showing;
+    setVideoActive(showing);
+    console.info(
+      showing
+        ? "[webrtc] vídeo H.264 mostrando a tela"
+        : `[webrtc] vídeo H.264 fora (${reason}); tela nos tiles`
+    );
+    if (showing) {
+      hasFrameRef.current = true;
+      setHasFrame(true);
+      setTransport("webrtc");
+      // Latência de captura não existe na track (sem timestamp
+      // nosso): zera até o timer de stats trazer o RTT do par ICE
+      // (startWebRtcStats), em vez de mostrar o número dos tiles.
+      setLatencyMs(null);
+      frameTimestampsRef.current = [];
+      lastDecodedFramesRef.current = null;
+    } else {
+      lastKeyframeRequestAtRef.current = 0;
+      requestKeyframe();
+    }
+  }
+
+  function handleVideoTrack(peer: RTCPeerConnection, event: RTCTrackEvent) {
+    if (event.track.kind !== "video") return;
+    console.info("[webrtc] track de vídeo recebida:", event.track.id);
+    const stream = event.streams[0] ?? new MediaStream([event.track]);
+    event.track.onmute = () => {
+      if (peerRef.current === peer) setVideoShowing(false, "track muda");
+    };
+    event.track.onended = () => {
+      if (peerRef.current === peer) setVideoShowing(false, "track encerrada");
+    };
+    const attach = (): HTMLVideoElement | null => {
+      const video = videoRef.current;
+      if (!video) return null;
+      if (video.srcObject !== stream) video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      void video.play().catch(() => {
+        // Autoplay pode esperar gesto em alguns navegadores; o
+        // canvas segue mostrando até o vídeo tocar.
+      });
+      return video;
+    };
+    const attached = attach();
+    if (!attached) {
+      // <video> ainda não montado (sessão abrindo): tenta de novo
+      // em seguida; os tiles cobrem o intervalo.
+      window.setTimeout(() => {
+        if (peerRef.current === peer) {
+          const video = attach();
+          if (video) setupVideoFrames(peer, event, video);
+        }
+      }, 300);
+      return;
+    }
+    setupVideoFrames(peer, event, attached);
+  }
+
+  // FPS honesto da track: frames apresentados pelo decoder.
+  function setupVideoFrames(
+    peer: RTCPeerConnection,
+    event: RTCTrackEvent,
+    video: HTMLVideoElement
+  ) {
+    type VideoFrameCallback = (
+      now: number,
+      metadata: { presentedFrames?: number }
+    ) => void;
+    const rvfc = (
+      video as unknown as {
+        requestVideoFrameCallback?: (cb: VideoFrameCallback) => number;
+      }
+    ).requestVideoFrameCallback?.bind(video);
+    if (rvfc) {
+      videoFrameCallbackRef.current = true;
+      const onFrame: VideoFrameCallback = () => {
+        if (peerRef.current !== peer || event.track.readyState !== "live") return;
+        lastVideoFrameAtRef.current = Date.now();
+        lastMessageAtRef.current = Date.now();
+        if (!videoActiveRef.current) setVideoShowing(true, "primeiro frame");
+        const now = Date.now();
+        const timestamps = frameTimestampsRef.current;
+        timestamps.push(now);
+        const cutoff = now - FPS_WINDOW_MS;
+        while (timestamps.length > 0 && timestamps[0] < cutoff) {
+          timestamps.shift();
+        }
+        if (now - lastStatsAtRef.current >= 500) {
+          lastStatsAtRef.current = now;
+          setFps(timestamps.length);
+        }
+        rvfc(onFrame);
+      };
+      rvfc(onFrame);
+    } else {
+      // Sem requestVideoFrameCallback: o evento playing marca a
+      // ativação e o FPS vem das stats da track (timer de 5 s).
+      video.onplaying = () => {
+        if (peerRef.current !== peer) return;
+        lastVideoFrameAtRef.current = Date.now();
+        setVideoShowing(true, "playing");
+      };
+    }
+  }
+
   // WebRTC (#23): cria o peer e os canais, manda a offer pela
   // sinalização do servidor e espera answer/ICE. Se o canal de
   // tiles não abrir no timeout, tenta ICE restart e segue no
@@ -360,6 +506,31 @@ export function useRemoteSession(): RemoteSessionState {
     inputChannelRef.current = input;
     filesChannelRef.current = files;
 
+    // Track de vídeo H.264 (#34), recvonly: o agent adiciona a
+    // track dele na answer. Preferência por H.264 (é o que o
+    // encoder de hardware gera); sem suporte no navegador, a
+    // m-line volta rejeitada e os tiles seguem.
+    try {
+      const transceiver = peer.addTransceiver("video", {
+        direction: "recvonly",
+      });
+      const capabilities = RTCRtpReceiver.getCapabilities?.("video");
+      if (capabilities && transceiver.setCodecPreferences) {
+        const h264 = capabilities.codecs.filter(
+          (codec) => codec.mimeType.toLowerCase() === "video/h264"
+        );
+        const rest = capabilities.codecs.filter(
+          (codec) => codec.mimeType.toLowerCase() !== "video/h264"
+        );
+        if (h264.length > 0) {
+          transceiver.setCodecPreferences([...h264, ...rest]);
+        }
+      }
+    } catch (error) {
+      console.warn("[webrtc] transceiver de vídeo indisponível; tiles seguem", error);
+    }
+    peer.ontrack = (event) => handleVideoTrack(peer, event);
+
     const sendSignal = (signal: Record<string, unknown>) => {
       const socket = socketRef.current;
       if (socket && socket.readyState === WebSocket.OPEN) {
@@ -381,6 +552,7 @@ export function useRemoteSession(): RemoteSessionState {
       if (peerRef.current !== peer) return;
       if (peer.connectionState === "connected") {
         webrtcRestartsRef.current = 0;
+        startWebRtcStats(peer);
         if (tiles.readyState === "open") {
           setTransport("webrtc");
           lastKeyframeRequestAtRef.current = 0;
@@ -389,11 +561,13 @@ export function useRemoteSession(): RemoteSessionState {
       } else if (peer.connectionState === "disconnected") {
         // Suspensão/troca de rede: tela volta ao WebSocket já e o
         // ICE restart tenta retomar o mesmo peer em seguida.
+        setVideoShowing(false, "peer desconectado");
         setTransport("websocket");
         lastKeyframeRequestAtRef.current = 0;
         requestKeyframe();
         scheduleWebRtcRecovery(remoteSessionId, 3_000);
       } else if (peer.connectionState === "failed") {
+        setVideoShowing(false, "peer falhou");
         setTransport("websocket");
         lastKeyframeRequestAtRef.current = 0;
         requestKeyframe();
@@ -465,30 +639,125 @@ export function useRemoteSession(): RemoteSessionState {
     }
   }
 
+  // Stats do peer a cada 1 s: alimenta o indicador (RTT do par
+  // ICE selecionado como latência do vídeo; FPS decaindo com a
+  // tela parada) e loga o resumo a cada 5 s, como antes.
   function startWebRtcStats(peer: RTCPeerConnection) {
+    if (webrtcStatsPeerRef.current === peer && webrtcStatsTimerRef.current !== null) {
+      return;
+    }
     if (webrtcStatsTimerRef.current !== null) {
       window.clearInterval(webrtcStatsTimerRef.current);
     }
+    webrtcStatsPeerRef.current = peer;
     let lastBytes = 0;
+    let lastBytesAt = Date.now();
+    let tick = 0;
     webrtcStatsTimerRef.current = window.setInterval(() => {
       if (peerRef.current !== peer) return;
+      tick++;
+      const logNow = tick % 5 === 0;
+      // Watchdog da track: vídeo mostrando mas sem frame novo e
+      // tiles chegando = volta pro canvas (agent em fallback).
+      if (
+        videoActiveRef.current &&
+        Date.now() - lastVideoFrameAtRef.current > 3_000 &&
+        Date.now() - lastTileAtRef.current < 3_000
+      ) {
+        setVideoShowing(false, "sem frame de vídeo, tiles vivos");
+      }
+      // Tela parada: nenhum frame novo dispara o callback de
+      // apresentação, então o FPS precisa decair por aqui — o
+      // número exibido continua sendo o real da última janela.
+      if (videoActiveRef.current && videoFrameCallbackRef.current) {
+        const cutoff = Date.now() - FPS_WINDOW_MS;
+        const timestamps = frameTimestampsRef.current;
+        while (timestamps.length > 0 && timestamps[0] < cutoff) {
+          timestamps.shift();
+        }
+        setFps(timestamps.length);
+      }
       void peer.getStats().then((report) => {
+        if (peerRef.current !== peer) return;
+        let selectedPairId: string | undefined;
+        type CandidatePairStat = RTCStats & {
+          nominated?: boolean;
+          currentRoundTripTime?: number;
+          bytesReceived?: number;
+          localCandidateId?: string;
+          remoteCandidateId?: string;
+        };
+        const pairs: CandidatePairStat[] = [];
         report.forEach((stat) => {
-          if (stat.type === "candidate-pair" && stat.state === "succeeded") {
-            const bytes = stat.bytesReceived ?? 0;
+          if (stat.type === "transport") {
+            selectedPairId = stat.selectedCandidatePairId;
+          } else if (stat.type === "candidate-pair" && stat.state === "succeeded") {
+            pairs.push(stat as CandidatePairStat);
+          }
+        });
+        const pair =
+          pairs.find((candidate) => candidate.id === selectedPairId) ??
+          pairs.find((candidate) => candidate.nominated) ??
+          pairs[0];
+        if (pair) {
+          const rttMs = (pair.currentRoundTripTime ?? NaN) * 1000;
+          // Vídeo mostrando a tela: a latência exibida é o RTT do
+          // par ICE (a track não tem timestamp nosso). Nos tiles,
+          // quem manda é o timestamp do quadro — não sobrescrever.
+          if (videoActiveRef.current && Number.isFinite(rttMs)) {
+            setLatencyMs(Math.round(rttMs));
+          }
+          if (logNow) {
+            const bytes = pair.bytesReceived ?? 0;
+            const elapsedSec = Math.max(1, (Date.now() - lastBytesAt) / 1000);
             console.info(
               "[webrtc] stats: RTT",
-              Math.round((stat.currentRoundTripTime ?? 0) * 1000),
+              Math.round(rttMs),
               "ms | recebido",
-              Math.round((bytes - lastBytes) / 5 / 1024),
+              Math.round((bytes - lastBytes) / elapsedSec / 1024),
               "KB/s | par",
-              stat.localCandidateId,
+              pair.localCandidateId,
               "->",
-              stat.remoteCandidateId
+              pair.remoteCandidateId
             );
             lastBytes = bytes;
+            lastBytesAt = Date.now();
           }
-          if (stat.type === "data-channel" && stat.label === "tiles") {
+        }
+        report.forEach((stat) => {
+          if (stat.type === "inbound-rtp" && stat.kind === "video") {
+            if (logNow) {
+              console.info(
+                "[webrtc] vídeo inbound: frames decodificados",
+                stat.framesDecoded,
+                "| perdidos",
+                stat.framesDropped ?? 0,
+                "| bytes",
+                stat.bytesReceived
+              );
+            }
+            const decoded = stat.framesDecoded ?? 0;
+            const previous = lastDecodedFramesRef.current;
+            const now = Date.now();
+            if (videoActiveRef.current && decoded > 0 && (!previous || decoded > previous.count)) {
+              lastVideoFrameAtRef.current = now;
+            }
+            // Sem requestVideoFrameCallback, o FPS do vídeo é o
+            // delta de frames decodificados entre leituras.
+            if (
+              videoActiveRef.current &&
+              !videoFrameCallbackRef.current &&
+              previous &&
+              decoded >= previous.count &&
+              now > previous.at
+            ) {
+              setFps(
+                Math.round(((decoded - previous.count) * 1000) / (now - previous.at))
+              );
+            }
+            lastDecodedFramesRef.current = { count: decoded, at: now };
+          }
+          if (logNow && stat.type === "data-channel" && stat.label === "tiles") {
             console.info(
               "[webrtc] canal tiles: mensagens",
               stat.messagesReceived,
@@ -498,7 +767,7 @@ export function useRemoteSession(): RemoteSessionState {
           }
         });
       });
-    }, 5_000);
+    }, 1_000);
   }
 
   async function handleWebRtcSignal(data: ServerMessage) {
@@ -509,6 +778,10 @@ export function useRemoteSession(): RemoteSessionState {
       if (signal.kind === "answer" && signal.description) {
         agentFragRef.current = signal.frag === true;
         setFilesFragmentation(agentFragRef.current);
+        console.info(
+          "[webrtc] vídeo H.264 do agent:",
+          signal.video ? "anunciado" : "não anunciado (tiles)"
+        );
         console.info(
           "[webrtc] fragmentação do agent:",
           agentFragRef.current ? "anunciada (fragmentos de até 16 KB)" : "não anunciada"
@@ -579,6 +852,23 @@ export function useRemoteSession(): RemoteSessionState {
   function processTileBuffer(buffer: ArrayBuffer, isCurrent: () => boolean) {
     const frame = parseTileFrame(buffer);
     if (!frame) return;
+    lastTileAtRef.current = Date.now();
+    if (videoActiveRef.current) {
+      // Vídeo H.264 mostrando a tela: heartbeat de tiles é só
+      // sinal de vida. Tile com conteúdo + vídeo parado há mais
+      // de 1,5 s = agent caiu pros tiles: volta pro canvas.
+      const videoStale = Date.now() - lastVideoFrameAtRef.current > 1_500;
+      if (frame.tiles.length === 0) {
+        // Heartbeat no ritmo da captura: só sinal de vida. O FPS
+        // exibido é o dos frames de vídeo apresentados (1–2/s com
+        // a tela parada, por desenho) — número real, sem rótulo.
+        return;
+      }
+      if (!videoStale) {
+        return;
+      }
+      setVideoShowing(false, "agent voltou pros tiles");
+    }
 
     // Canvas em branco (reload/reconexão) recebendo só tiles
     // sujos = partes pretas: pede um keyframe completo.
@@ -651,12 +941,17 @@ export function useRemoteSession(): RemoteSessionState {
     frameTimestampsRef.current = [];
   }
 
-  async function connect(computerId: string, pin?: string, computerName?: string) {
+  async function connect(
+    computerId: string,
+    pin?: string,
+    computerName?: string,
+    restartedAfterRefusal = false
+  ) {
     // Conexão nova invalida qualquer recuperação salva de uma
     // sessão anterior.
     clearRecoverableSession();
     computerNameRef.current = computerName ?? "";
-    await startConnection(computerId, pin, null, 0);
+    await startConnection(computerId, pin, null, 0, restartedAfterRefusal);
   }
 
   async function resumeSession(saved: RecoverableSession) {
@@ -683,8 +978,15 @@ export function useRemoteSession(): RemoteSessionState {
     computerId: string,
     pin: string | undefined,
     resumeSessionId: string | null,
-    resumeDeadline: number
+    resumeDeadline: number,
+    restartedAfterRefusal = false
   ) {
+    // Sessão retomada já foi aceita antes (graça); sessão nova só
+    // vira "aceita" no CONNECTION_ACCEPTED. ERROR antes do aceite
+    // (ex.: agent recusou) é terminal, não transitório: a graça do
+    // servidor só segura sessão ativa, então RECONNECT de sessão
+    // pendente seria recusado e viraria loop de prompts no agent.
+    let sessionAccepted = resumeSessionId != null;
     const id = computerId.trim();
     const trimmedPin = pin?.trim();
 
@@ -705,6 +1007,7 @@ export function useRemoteSession(): RemoteSessionState {
       screenSizeRef.current = null;
     }
 
+    setErrorCode(null);
     setStatus("connecting");
     setStatusMessage(resumeSessionId ? "Retomando sessão…" : "Conectando…");
 
@@ -850,6 +1153,7 @@ export function useRemoteSession(): RemoteSessionState {
 
           case "CONNECTION_ACCEPTED":
             reconnectAnswered = true;
+            sessionAccepted = true;
             setStatus("connected");
             setStatusMessage("Conectado ao computador remoto.");
 
@@ -890,6 +1194,53 @@ export function useRemoteSession(): RemoteSessionState {
             break;
 
           case "ERROR": {
+            // PIN incorreto: erro claro e para. Nunca reconectar —
+            // a sessão nunca foi aceita, então não há o que retomar
+            // (era o "Conexão interrompida. Reconectando..." com
+            // RECONNECT recusado no servidor). O fallback pelo texto
+            // cobre agent/servidor antigos sem o code tipado.
+            if (data.code === "PIN_INCORRECT" || data.message === "PIN incorreto") {
+              sessionRef.current = null;
+              clearRecoverableSession();
+              closeSocket("Incorrect PIN");
+              resetSession();
+              setErrorCode("PIN_INCORRECT");
+              setStatus("error");
+              setStatusMessage("PIN incorreto. Tente novamente.");
+              return;
+            }
+            // Recusa definitiva do RECONNECT: a sessão guardada não
+            // existe mais no servidor (reinício dele esvazia o
+            // registro, graça expirou, Agent caiu). Repetir o
+            // RECONNECT nunca vai funcionar — era o loop de
+            // "Conexão interrompida. Reconectando...". Descarta a
+            // sessão salva e inicia uma conexão nova no mesmo
+            // computador (PIN desta tentativa, se houver; senão o
+            // fluxo de aprovação normal). O fallback pela message
+            // cobre servidor antigo, que não manda o code: só vale
+            // enquanto o RECONNECT ainda aguarda resposta, para não
+            // confundir com o mesmo texto vindo de um comando.
+            const reconnectRefused =
+              data.code === "RECONNECT_REFUSED" ||
+              (!!reconnectSessionId &&
+                !reconnectAnswered &&
+                data.message === "Invalid or inactive remote session");
+            if (reconnectRefused && !userDisconnectedRef.current) {
+              sessionRef.current = null;
+              clearRecoverableSession();
+              closeSocket("Reconnect refused, starting fresh connection");
+              if (restartedAfterRefusal) {
+                // Já reiniciamos uma vez após recusa e caiu de novo:
+                // não insistir em loop; volta pro dashboard com erro.
+                resetSession();
+                setStatus("error");
+                setStatusMessage(translateServerError(data.message));
+                return;
+              }
+              console.warn("[sessão] RECONNECT recusado, iniciando conexão nova");
+              void connect(id, trimmedPin, computerNameRef.current || undefined, true);
+              return;
+            }
             if (data.message?.startsWith("Unsupported message type")) {
               // Servidor antigo sem suporte a algum comando novo
               // (ex.: REQUEST_KEYFRAME): ignora, sessão segue normal.
@@ -905,6 +1256,7 @@ export function useRemoteSession(): RemoteSessionState {
             const activeSessionId = reconnectSessionId ?? sessionRef.current?.remoteSessionId;
             const deadline = reconnectDeadline || Date.now() + RECONNECT_WINDOW_MS;
             if (
+              sessionAccepted &&
               activeSessionId &&
               reconnectErrors < 5 &&
               Date.now() < deadline &&
@@ -920,6 +1272,7 @@ export function useRemoteSession(): RemoteSessionState {
             clearRecoverableSession();
             closeSocket("Server error");
             resetSession();
+            setErrorCode(data.code ?? null);
             setStatus("error");
             setStatusMessage(translateServerError(data.message));
             break;
@@ -941,7 +1294,7 @@ export function useRemoteSession(): RemoteSessionState {
           void requestWsTicket()
             .then((freshTicket) => {
               if (attempt !== attemptRef.current) return;
-              openSocket(freshTicket, 1, reconnectSessionId, reconnectDeadline);
+              openSocket(freshTicket, 1, reconnectSessionId, reconnectDeadline, reconnectErrors);
             })
             .catch(() => {
               if (attempt !== attemptRef.current) return;
@@ -1156,9 +1509,12 @@ export function useRemoteSession(): RemoteSessionState {
   return {
     status,
     statusMessage,
+    errorCode,
     remoteSessionId,
     hasFrame,
     canvasRef,
+    videoRef,
+    videoActive,
     remoteScreenWidth,
     remoteScreenHeight,
     fps,

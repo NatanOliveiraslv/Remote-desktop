@@ -54,6 +54,7 @@ dependencies = [
  "enigo",
  "jpeg-encoder",
  "rfd",
+ "rtc",
  "serde",
  "serde_json",
  "tauri",

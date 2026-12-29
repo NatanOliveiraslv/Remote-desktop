@@ -129,13 +129,27 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
                         if (remoteSession != null) {
                             remoteSessionService.markAsRejected(agentMessage.remoteSessionId());
 
-                            // Avisa o cliente que foi recusado
+                            // Avisa o cliente que foi recusado. O code
+                            // tipado (ex.: PIN_INCORRECT) atravessa para
+                            // o client mostrar o erro certo e parar, sem
+                            // tentar reconectar uma sessão que nunca foi
+                            // aceita. Agent antigo sem code: o reason
+                            // "PIN incorreto" vira o código aqui.
                             if (remoteSession.clientSession().isOpen()) {
+                                String reason = json.path("reason")
+                                        .asText("The agent rejected the connection.");
+                                String code = json.path("code").asText(null);
+                                if (code == null && reason.equals("PIN incorreto")) {
+                                    code = "PIN_INCORRECT";
+                                }
+                                var error = new java.util.HashMap<String, Object>();
+                                error.put("type", "ERROR");
+                                error.put("message", reason);
+                                if (code != null) {
+                                    error.put("code", code);
+                                }
                                 SessionSends.send(remoteSession.clientSession(), new TextMessage(
-                                        objectMapper.writeValueAsString(Map.of(
-                                                "type", "ERROR",
-                                                "message",
-                                                json.path("reason").asText("The agent rejected the connection.")))));
+                                        objectMapper.writeValueAsString(error)));
                             }
                             remoteSessionRegistry.remove(agentMessage.remoteSessionId());
                         }

@@ -17,13 +17,20 @@ tokio = { version = "1", features = ["full"] }
 # a crate é pré-1.0 e minor pode quebrar API. Isolada em
 # src/webrtc_spike.rs para poder trocar sem tocar no resto.
 webrtc = "=0.21.0"
+# Tipos da track de vídeo (Sample, RTCRtpCodec...) que a crate
+# `webrtc` não re-exporta; mesma versão que ela usa por dentro
+# (Cargo.lock), sem features extras. Uso isolado em src/webrtc.rs.
+rtc = { version = "=0.21.5", default-features = false }
 bytes = "1"
 async-trait = "0.1"
 rfd = "0.15"
 
 [target.'cfg(windows)'.dependencies]
 xcap = "0.2"
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+# GDI (captura atual) + DXGI/D3D11/Media Foundation (spike #34:
+# captura Desktop Duplication e encode de hardware, caminho nativo
+# futuro com fallback GDI+JPEG).
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
 # Encode JPEG das tiles. Medido em 2026-12-23 contra o encoder da
 # crate `image` (escalar, 4:2:2 fixo): ~3x mais rápido com SIMD
 # AVX2 (detecção em runtime, fallback escalar ~2x) e arquivos

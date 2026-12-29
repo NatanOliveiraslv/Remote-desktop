@@ -311,7 +311,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
         try {
             remoteSessionId = UUID.fromString(remoteSessionIdValue);
         } catch (Exception e) {
-            sendJson(clientSession, Map.of("type", "ERROR", "message", "Invalid or inactive remote session"));
+            sendReconnectRefused(clientSession);
             return;
         }
 
@@ -324,7 +324,7 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
                     + " existe=" + (remoteSession != null)
                     + " ativa=" + remoteSessionRegistry.isActive(remoteSessionId)
                     + " agentAberto=" + (remoteSession != null && remoteSession.agentSession().isOpen()));
-            sendJson(clientSession, Map.of("type", "ERROR", "message", "Invalid or inactive remote session"));
+            sendReconnectRefused(clientSession);
             return;
         }
 
@@ -344,6 +344,23 @@ public class ClientWebSocketHandler extends TextWebSocketHandler {
         }
         sendJson(clientSession, response);
         System.out.println("Client reconnected to remote session: " + remoteSessionId);
+    }
+
+    /**
+     * Recusa definitiva do RECONNECT (sessão inexistente, de outro
+     * usuário, inativa ou com Agent fechado — ex.: servidor reiniciou
+     * e o registro em memória esvaziou). O {@code code} tipado é o
+     * sinal para o client parar de repetir o RECONNECT, descartar a
+     * sessão guardada e iniciar uma conexão nova; sem ele, o ERROR
+     * genérico era tratado como transitório e o client ficava em
+     * loop de "Reconectando...". A {@code message} antiga é mantida
+     * para clients que ainda não conhecem o código.
+     */
+    private void sendReconnectRefused(WebSocketSession clientSession) throws IOException {
+        sendJson(clientSession, Map.of(
+                "type", "ERROR",
+                "code", "RECONNECT_REFUSED",
+                "message", "Invalid or inactive remote session"));
     }
 
     private void sendJson(WebSocketSession session, Map<String, Object> data) throws IOException {

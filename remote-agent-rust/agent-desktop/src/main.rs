@@ -22,6 +22,8 @@ use agent_core::ws::{
     run_connection, run_file_connection, AgentCommand, AgentEvent, FileCommand, FileEvent,
 };
 mod webrtc;
+#[cfg(windows)]
+mod dxgi;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -787,6 +789,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                     AgentMessage::ConnectionRejected {
                         remote_session_id,
                         reason: Some("PIN incorreto".to_string()),
+                        code: Some("PIN_INCORRECT".to_string()),
                     },
                 ),
                 ConsentDecision::AskUser => {
@@ -832,6 +835,7 @@ fn handle_server_message(app: &AppHandle, message: ServerMessage) {
                                 AgentMessage::ConnectionRejected {
                                     remote_session_id,
                                     reason: Some("Tempo esgotado".to_string()),
+                                    code: None,
                                 },
                             );
                         }
@@ -1118,6 +1122,7 @@ async fn consent_response(
                 AgentMessage::ConnectionRejected {
                     remote_session_id: session_id,
                     reason: Some("Recusado pelo usuário".to_string()),
+                    code: None,
                 },
             );
         }
@@ -1386,6 +1391,53 @@ fn route_frame(
     }
 }
 
+/// Diff de tiles por hash amostrado (FNV-1a, 1 a cada 16 bytes):
+/// preenche `hashes` e as coordenadas sujas contra
+/// `previous_hashes` (keyframe = tudo sujo). Extraído do loop pra
+/// poder rodar sob demanda no fallback: com a track H.264
+/// entregando, diff não roda por frame — só quando o vídeo cai e
+/// os tiles precisam do frame atual na mesma volta.
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn tile_diff(
+    raw: &[u8],
+    width: u32,
+    height: u32,
+    tile_size: u32,
+    previous_hashes: &[u64],
+    keyframe: bool,
+    hashes: &mut Vec<u64>,
+    dirty_coords: &mut Vec<(u32, u32)>,
+) {
+    let cols = width.div_ceil(tile_size);
+    let rows = height.div_ceil(tile_size);
+    let stride = (width * 4) as usize;
+    hashes.clear();
+    dirty_coords.clear();
+    for row in 0..rows {
+        for col in 0..cols {
+            // FNV-1a amostrado: lê 1 a cada 16 bytes da tile.
+            let mut hash: u64 = 0xcbf29ce484222325;
+            let x0 = (col * tile_size) as usize;
+            let y0 = (row * tile_size) as usize;
+            let w = tile_size.min(width - col * tile_size) as usize;
+            let h = tile_size.min(height - row * tile_size) as usize;
+            for y in (0..h).step_by(4) {
+                let line = &raw[(y0 + y) * stride + x0 * 4..(y0 + y) * stride + (x0 + w) * 4];
+                for byte in line.iter().step_by(16) {
+                    hash ^= *byte as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+            let index = (row * cols + col) as usize;
+            if keyframe || previous_hashes.get(index) != Some(&hash) {
+                dirty_coords.push((col, row));
+            }
+            hashes.push(hash);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn capture_loop(
     commands: mpsc::Sender<AgentCommand>,
@@ -1397,6 +1449,10 @@ fn capture_loop(
     use std::io::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
 
+    // A thread da sessão cria captura DXGI e o MFT H.264. Inicializar
+    // COM aqui (MTA) faz parte do contrato do encoder assíncrono; o
+    // guard vive até depois de todos os objetos COM da sessão.
+    let com_guard = dxgi::ComGuard::new();
     let monitors = match xcap::Monitor::all() {
         Ok(m) => m,
         Err(_) => return,
@@ -1416,8 +1472,10 @@ fn capture_loop(
     let log_path = std::env::temp_dir().join("orbita-fps.log");
     let _ = std::fs::write(&log_path, "[fps] início da sessão\n");
     let mut stats_since = std::time::Instant::now();
-    let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) = (0u64, 0u64, 0u64, 0u64);
-    let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) = (0f64, 0f64, 0u64, 0u64);
+    let (mut st_captures, mut st_sent, mut st_heartbeats, mut st_dropped) =
+        (0u64, 0u64, 0u64, 0u64);
+    let (mut st_capture_ms, mut st_encode_ms, mut st_dirty, mut st_bytes) =
+        (0f64, 0f64, 0u64, 0u64);
     // Tempos por etapa pra provar onde o tempo vai: captura bruta,
     // resize (só fallback xcap) e diff/hash.
     let (mut st_raw_ms, mut st_resize_ms, mut st_diff_ms) = (0f64, 0f64, 0f64);
@@ -1433,6 +1491,166 @@ fn capture_loop(
         src_h
     };
     let mut gdi = GdiCapture::new(width, height);
+    // DXGI + encode de hardware (#34) como caminho nativo, sempre
+    // ativo e sondado aqui na inicialização da sessão: captura
+    // Desktop Duplication preferida, GDI de fallback na mesma volta
+    // em qualquer falha. Sem toggle — opt-out de diagnóstico é
+    // ORBITA_DXGI=0 (volta pra GDI + tiles JPEG).
+    // Observabilidade: toda linha [dxgi] vai pro terminal E pro
+    // orbita-fps.log (release não tem console). Sem isto, opt-out,
+    // binário antigo e duplicação falhando geravam o mesmo log
+    // silencioso em GDI — foi o que aconteceu no primeiro teste no
+    // notebook (2026-12-27): nenhuma linha [dxgi], sem como saber
+    // o motivo.
+    let log_line = |line: &str| {
+        eprintln!("{line}");
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log_path) {
+            let _ = writeln!(file, "{line}");
+        }
+    };
+    let flag = |name: &str| -> (bool, String) {
+        match std::env::var(name) {
+            Ok(v) => (v.trim() == "1", format!("{v:?}")),
+            Err(_) => (false, "ausente".into()),
+        }
+    };
+    if let Some(diagnostic) = &com_guard.diagnostic {
+        log_line(diagnostic);
+    }
+    // Nativo por padrão: só ORBITA_DXGI=0/false/off desliga.
+    // ORBITA_DXGI_ENCODE=1 continua sendo o bench puro, e só faz
+    // sentido junto do opt-out (com o caminho nativo ligado, quem
+    // encoda é a track de vídeo).
+    let dxgi_enabled = webrtc::dxgi_enabled();
+    let dxgi_flag = match std::env::var("ORBITA_DXGI") {
+        Ok(v) => format!("{v:?}"),
+        Err(_) => "ausente (padrão ligado)".into(),
+    };
+    let (encode_enabled, encode_flag) = flag("ORBITA_DXGI_ENCODE");
+    log_line(&format!(
+        "[dxgi] caminho nativo (#34): ORBITA_DXGI={dxgi_flag} ORBITA_DXGI_ENCODE={encode_flag}{}",
+        if dxgi_enabled {
+            ""
+        } else if encode_enabled {
+            " — opt-out do caminho nativo; bench de encode com tiles entregues"
+        } else {
+            " — opt-out neste processo, captura segue em GDI + tiles"
+        }
+    ));
+    let mut dxgi_capture: Option<dxgi::DxgiCapture> = None;
+    let mut dxgi_retry_at = std::time::Instant::now();
+    let mut via = "GDI";
+    // Motivo atual de não estar em DXGI, mostrado na linha [fps].
+    let mut dxgi_reason = if dxgi_enabled {
+        "iniciando".to_string()
+    } else {
+        "opt-out".to_string()
+    };
+    if dxgi_enabled || encode_enabled {
+        for line in dxgi::probe() {
+            log_line(&line);
+        }
+    }
+    if dxgi_enabled {
+        match dxgi::DxgiCapture::new(width, height) {
+            Ok(capture) => {
+                log_line(&format!(
+                    "[dxgi] captura ativa: fonte {}x{} -> preset {}x{}",
+                    capture.source_size.0, capture.source_size.1, width, height
+                ));
+                dxgi_capture = Some(capture);
+                dxgi_reason = "ativo".into();
+            }
+            Err(e) => {
+                log_line(&format!(
+                    "[dxgi] captura indisponível ({e}); seguindo em GDI, nova tentativa a cada 5 s"
+                ));
+                dxgi_reason = format!("indisponível: {e}");
+            }
+        }
+    }
+    // Encoder H.264 direto via IMFTransform (#34), em cadeia:
+    // hardware com IMFDXGIDeviceManager sobre o device da
+    // duplicação -> hardware sem manager -> software -> tiles.
+    // Caminho nativo: entrega pela track de vídeo WebRTC quando
+    // ela negociar/conectar (tiles JPEG até lá e em qualquer
+    // falha). Sem WebRTC na sessão (ORBITA_WEBRTC=0) não há track
+    // pra entregar, então o encoder nem é criado — a captura DXGI
+    // segue valendo pros tiles. ORBITA_DXGI=0 com
+    // ORBITA_DXGI_ENCODE=1: mesma cadeia em modo bench (mede e
+    // descarta, tiles entregues).
+    // Bitrate por preset pensado pra texto de desktop em baseline
+    // (sem CABAC): 4 Mbps a 1080p30 borrava mesmo com o VBV certo.
+    // Alta 8 Mbps ≈ 1 MB/s, ainda abaixo dos 1,7–3 MB/s do JPEG.
+    let video_bitrate = match quality {
+        QualityPreset::Low => 2_500_000,
+        QualityPreset::Medium => 5_000_000,
+        QualityPreset::High => 8_000_000,
+    };
+    let mut hw_encoder: Option<dxgi::H264EncoderWorker> = None;
+    let mut hw_reason: Option<String> = None;
+    // Encoder só é sondado se há pra onde entregar (track WebRTC)
+    // ou bench pedido; o log [fps] usa isto pra não anunciar
+    // "aguardando track" numa sessão sem WebRTC.
+    let encoder_attempted = (dxgi_enabled && webrtc.is_some()) || encode_enabled;
+    if encoder_attempted {
+        let (device, device_source) = match dxgi_capture.as_ref() {
+            Some(capture) => (
+                Some(capture.device()),
+                "device da duplicação DXGI".to_string(),
+            ),
+            None => (
+                None,
+                "sem captura DXGI ativa; device próprio do adaptador anexado".to_string(),
+            ),
+        };
+        let mut encoder =
+            dxgi::H264EncoderChain::new(width, height, video_bitrate, 30, device, device_source);
+        for line in encoder.take_diagnostics() {
+            log_line(&line);
+        }
+        if encoder.is_available() {
+            log_line(&format!(
+                "[dxgi] encoder H.264 ativo: {} ({width}x{height}, {:.1} Mbps alvo, 30 fps, IMFTransform direto{})",
+                encoder.description().unwrap_or_else(|| "?".into()),
+                video_bitrate as f64 / 1_000_000.0,
+                if dxgi_enabled && webrtc.is_some() { "" } else { ", modo bench" }
+            ));
+            // Thread própria com caixa de correio latest-frame-wins:
+            // o transform pode mergulhar pra 50–170 ms sob carga e
+            // isso não pode segurar o loop de captura (2026-12-28).
+            hw_encoder = Some(dxgi::H264EncoderWorker::spawn(encoder));
+        } else {
+            let reason = encoder.failure_summary();
+            log_line(&format!(
+                "[dxgi] encoder H.264 indisponível em todas as tentativas: {reason}; seguindo nos tiles JPEG"
+            ));
+            hw_reason = Some(format!("indisponível: {reason}"));
+            if let Some(session) = &webrtc {
+                session.disable_video(&reason);
+            }
+        }
+    }
+    let (mut st_hw_ms, mut st_hw_frames, mut st_hw_bytes) = (0f64, 0u64, 0u64);
+    let mut st_video_sent: u64 = 0;
+    let mut st_last_hardware = true;
+    let mut last_video_keyframe = std::time::Instant::now() - std::time::Duration::from_secs(60);
+    let mut last_video_sent_at: Option<std::time::Instant> = None;
+    let mut last_dirty_at: Option<std::time::Instant> = None;
+    let mut video_refresh_needed = false;
+    let mut last_video_fed_at: Option<std::time::Instant> = None;
+    let (mut st_video_skipped_static, mut st_video_captures) = (0u64, 0u64);
+    // Track H.264 já entregou frame nesta sessão e segue aberta:
+    // só então a cópia CPU + diff de tiles saem do caminho (antes
+    // disso os tiles são o caminho vigente e precisam do frame).
+    // Cai pra falso se a track fechar ou o encoder falhar — a
+    // cópia CPU retoma na volta seguinte, e na volta da queda o
+    // readback da textura GPU recompõe os tiles.
+    let mut video_delivering = false;
+    let mut st_cpu_skipped: u64 = 0;
+    let mut last_gpu_copy_error: Option<String> = None;
+    let mut video_stats_since = std::time::Instant::now();
+    let mut prev_encoder_stats = dxgi::EncoderStats::default();
     let mut raw_frame: Vec<u8> = Vec::new();
     // Ordem dos canais do frame bruto: GDI entrega BGRA, o fallback
     // xcap entrega RGBA. A extração RGB das tiles respeita isto.
@@ -1454,12 +1672,97 @@ fn capture_loop(
             .unwrap_or(0);
         let raw_started = std::time::Instant::now();
         let mut resize_ms = 0f64;
-        let captured = match gdi.as_mut() {
-            Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
-            None => false,
-        };
+        // DXGI primeiro: frame novo ou "sem mudança" (reusa o
+        // anterior, tela parada custa ~0). Falha (access lost em
+        // UAC/lock/resolução) cai pro GDI nesta volta e tenta
+        // recriar a duplicação a cada 5 s, sem derrubar a sessão.
+        if dxgi_enabled && dxgi_capture.is_none() && std::time::Instant::now() >= dxgi_retry_at {
+            match dxgi::DxgiCapture::new(width, height) {
+                Ok(capture) => {
+                    log_line("[dxgi] captura de volta");
+                    dxgi_capture = Some(capture);
+                    dxgi_reason = "ativo".into();
+                }
+                Err(e) => dxgi_reason = format!("indisponível: {e}"),
+            }
+            dxgi_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        }
+        // Com a track H.264 ativa E já entregando pela conversão
+        // GPU, a cópia GPU→CPU e o diff de tiles saem do caminho:
+        // era o trabalho restante disputando CPU com
+        // servidor+client+YouTube no notebook (captura bruta
+        // 13–27 ms sob carga, 2026-12-28, com conversão GPU a
+        // 0,1–0,4 ms/frame). O frame vive na textura GPU retida;
+        // tela estática é detectada pelos metadados da duplicação
+        // (AccumulatedFrames), sem hash. Se o vídeo cair nesta
+        // volta, o readback da textura retida recompõe os tiles
+        // com keyframe na mesma volta (abaixo).
+        let track_open = webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false);
+        if !track_open {
+            video_delivering = false;
+        }
+        let skip_cpu = video_delivering
+            && track_open
+            && dxgi_capture
+                .as_ref()
+                .map(|capture| {
+                    capture.gpu_copy_error.is_none() && capture.gpu_frame().is_some()
+                })
+                .unwrap_or(false)
+            && hw_encoder
+                .as_ref()
+                .map(|encoder| encoder.uses_gpu_input(true))
+                .unwrap_or(false);
+        let mut captured = false;
+        // Conteúdo de imagem realmente novo (metadados da
+        // duplicação; NoChange e frame só-de-ponteiro são estática):
+        // é o sinal de movimento pra alimentar o encoder, sem diff.
+        let mut frame_content_changed = false;
+        // raw_frame corresponde ao frame desta volta? Falso quando
+        // a cópia CPU foi pulada — ele está velho e só pode ser
+        // usado depois de um readback.
+        let mut cpu_frame_current = false;
+        if let Some(capture) = dxgi_capture.as_mut() {
+            match capture.capture(&mut raw_frame, !skip_cpu) {
+                dxgi::DxgiOutcome::Frame { content_changed } => {
+                    captured = true;
+                    frame_content_changed = content_changed;
+                    cpu_frame_current = !skip_cpu;
+                    via = "DXGI";
+                    dxgi_reason = "ativo".into();
+                }
+                dxgi::DxgiOutcome::NoChange if !raw_frame.is_empty() || skip_cpu => {
+                    captured = true;
+                    cpu_frame_current = !skip_cpu;
+                    via = "DXGI";
+                    dxgi_reason = "ativo".into();
+                }
+                dxgi::DxgiOutcome::NoChange => {
+                    dxgi_reason = "aguardando primeiro frame".into();
+                }
+                dxgi::DxgiOutcome::Failed(reason) => {
+                    log_line(&format!(
+                        "[dxgi] captura falhou ({reason}); voltando ao GDI"
+                    ));
+                    dxgi_reason = reason;
+                    dxgi_capture = None;
+                    dxgi_retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                }
+            }
+        }
+        if !captured {
+            captured = match gdi.as_mut() {
+                Some(capturer) => capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame),
+                None => false,
+            };
+            if captured {
+                via = "GDI";
+                cpu_frame_current = true;
+            }
+        }
         frame_bgra = captured;
         if !captured {
+            via = "xcap";
             // Fallback xcap (GDI indisponível/falhou): captura nativa
             // + downscale manual rápido, nunca o resize da `image`.
             gdi = None;
@@ -1481,6 +1784,7 @@ fn capture_loop(
                 );
                 resize_ms = resize_started.elapsed().as_secs_f64() * 1000.0;
             }
+            cpu_frame_current = true;
         }
         st_raw_ms += raw_started.elapsed().as_secs_f64() * 1000.0 - resize_ms;
         st_resize_ms += resize_ms;
@@ -1491,48 +1795,45 @@ fn capture_loop(
             && last_heavy
                 .map(|t| t.elapsed() >= std::time::Duration::from_millis(700))
                 .unwrap_or(false);
-        let keyframe = force_keyframe.load(Relaxed)
+        let mut keyframe = force_keyframe.load(Relaxed)
             || refresh_due
             || last_keyframe.elapsed() >= std::time::Duration::from_secs(15)
             || previous_hashes.len() != (cols * rows) as usize;
         st_captures += 1;
+        st_video_captures += 1;
 
-        let diff_started = std::time::Instant::now();
-        let raw = &raw_frame;
-        let stride = (width * 4) as usize;
-        let tile_hash = |col: u32, row: u32| -> u64 {
-            // FNV-1a amostrado: lê 1 a cada 16 bytes da tile.
-            let mut hash: u64 = 0xcbf29ce484222325;
-            let x0 = (col * tile_size) as usize;
-            let y0 = (row * tile_size) as usize;
-            let w = tile_size.min(width - col * tile_size) as usize;
-            let h = tile_size.min(height - row * tile_size) as usize;
-            for y in (0..h).step_by(4) {
-                let line = &raw[(y0 + y) * stride + x0 * 4..(y0 + y) * stride + (x0 + w) * 4];
-                for byte in line.iter().step_by(16) {
-                    hash ^= *byte as u64;
-                    hash = hash.wrapping_mul(0x100000001b3);
-                }
-            }
-            hash
-        };
-
+        // Diff de tiles só quando o frame CPU é o vigente e alguém
+        // pode precisar dele (tiles são o caminho, ou o vídeo ainda
+        // não provou entrega). Com a cópia pulada, dirty fica vazio
+        // e os hashes envelhecem — o fallback força keyframe e
+        // recalcula, então hash velho nunca decide envio.
         hashes.clear();
         dirty_coords.clear();
-        for row in 0..rows {
-            for col in 0..cols {
-                let hash = tile_hash(col, row);
-                let index = (row * cols + col) as usize;
-                if keyframe || previous_hashes.get(index) != Some(&hash) {
-                    dirty_coords.push((col, row));
-                }
-                hashes.push(hash);
-            }
+        if cpu_frame_current {
+            let diff_started = std::time::Instant::now();
+            tile_diff(
+                &raw_frame,
+                width,
+                height,
+                tile_size,
+                &previous_hashes,
+                keyframe,
+                &mut hashes,
+                &mut dirty_coords,
+            );
+            st_diff_ms += diff_started.elapsed().as_secs_f64() * 1000.0;
+        } else {
+            st_cpu_skipped += 1;
         }
-        st_diff_ms += diff_started.elapsed().as_secs_f64() * 1000.0;
         let capture_ms = started.elapsed().as_secs_f64() * 1000.0;
         st_capture_ms += capture_ms;
 
+        // Conteúdo novo nesta volta: metadados da duplicação ou
+        // tile suja no diff (fallback GDI/xcap não tem metadados).
+        let content_new = frame_content_changed || !dirty_coords.is_empty();
+        if content_new {
+            last_dirty_at = Some(std::time::Instant::now());
+        }
         let header = |keyframe: bool, tile_count: usize| -> Vec<u8> {
             let mut payload = Vec::with_capacity(16);
             payload.extend_from_slice(&capture_ts_ms.to_be_bytes());
@@ -1544,168 +1845,514 @@ fn capture_loop(
             payload
         };
 
-        if dirty_coords.is_empty() {
-            // Tela estática: frame vazio de 16 bytes pro FPS e a
-            // latência do client refletirem a taxa real de captura,
-            // sem enviar pixel nenhum.
-            previous_hashes.clone_from(&hashes);
-            match route_frame(&commands, &webrtc, header(false, 0)) {
-                Ok(()) => st_heartbeats += 1,
-                Err(true) => break,
-                Err(false) => {}
-            }
-        } else if !webrtc.as_ref().map(|s| s.tiles_open()).unwrap_or(false)
-            && commands.max_capacity() - commands.capacity() >= 4
-        {
-            // Backpressure: rede/relay atrás do ritmo. Descarta o
-            // frame SEM confirmar os hashes; a próxima captura
-            // redetecta tudo que mudou em vez de enfileirar vídeo
-            // velho. (descartados=0 no log do colapso: não era isto.)
-            st_dropped += 1;
+        // Track de vídeo H.264 (#34) ativa: alimentação contínua,
+        // desacoplada do diff de tiles. Antes o encoder só era
+        // alimentado em volta com tile suja — e, sem crédito de
+        // entrada, a volta só coletava saída e perdia o frame sem
+        // contar descarte: captura 23–30/s, alimentados 11–15/s,
+        // vídeo a ~15 fps no notebook (2026-12-27). Agora todo
+        // frame novo da duplicação (ou tile suja, no fallback GDI)
+        // vai pro encoder; tela parada pula consciente (contado no
+        // log [video]), com um frame de manutenção por segundo e o
+        // keyframe de refinamento ao assentar. Com a track
+        // entregando, nem cópia CPU nem diff rodam (acima); tiles
+        // seguem sendo o fallback quando a track não está ativa ou
+        // o encoder falha — e o backpressure da fila de tiles não
+        // pode mais segurar o vídeo.
+        // Textura BGRA residente na GPU pra conversão NV12 pelo
+        // video processor (sem voltar pra CPU). Erro da cópia GPU
+        // loga uma vez; o encoder segue na conversão CPU.
+        let gpu_frame = if via == "DXGI" {
+            dxgi_capture.as_ref().and_then(|capture| {
+                if capture.gpu_copy_error != last_gpu_copy_error {
+                    if let Some(error) = &capture.gpu_copy_error {
+                        log_line(&format!(
+                            "[dxgi] cópia do frame pra GPU falhou ({error}); conversão segue em CPU"
+                        ));
+                    }
+                    last_gpu_copy_error = capture.gpu_copy_error.clone();
+                }
+                capture.gpu_frame()
+            })
         } else {
-            let encode_started = std::time::Instant::now();
-            // Encode JPEG das tiles sujas em paralelo. Log de
-            // 2026-12-23 (1366×768, vídeo): encode 60–131 ms com
-            // 10–18 tiles era o gargalo que derrubava a captura pra
-            // 5,8–9,9/s, porque captura e encode são seriais na
-            // volta. Melhorias, medidas contra o encoder antigo:
-            // - crate `jpeg-encoder` com SIMD: ~3x mais rápido e
-            //   arquivos 17–28% menores na mesma qualidade;
-            // - extração RGB direta do frame BGRA/RGBA (sem tile
-            //   RGBA intermediária nem conversão RGBA→RGB do encoder);
-            // - 4:2:0 em cena pesada (dirty > 40%): menos ~17% de
-            //   tempo e ~14% de banda; cena leve segue 4:2:2, igual
-            //   a antes, pra texto não borrar;
-            // - balanceamento dinâmico entre threads (índice atômico):
-            //   os chunks fixos de antes deixavam uma thread com
-            //   5 tiles e outra com 2 em frame de 17.
-            let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
-            // Keyframe é a imagem de referência: sempre qualidade
-            // cheia e 4:2:2, mesmo com dirty = 100% (antes ele caía
-            // no fator degradado de cena pesada).
-            let quality_factor = if keyframe || dirty_ratio <= 0.4 {
-                1.0
-            } else if dirty_ratio > 0.7 {
-                0.55
-            } else {
-                0.75
-            };
-            if quality_factor < 1.0 {
-                refresh_pending = true;
-                last_heavy = Some(std::time::Instant::now());
-            }
-            let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
-            let sampling = if !keyframe && dirty_ratio > 0.4 {
-                jpeg_encoder::SamplingFactor::R_4_2_0
-            } else {
-                jpeg_encoder::SamplingFactor::R_4_2_2
-            };
-            let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
-                let x = col * tile_size;
-                let y = row * tile_size;
-                let w = tile_size.min(width - x);
-                let h = tile_size.min(height - y);
-                // Extrai a tile já em RGB (3 bytes/pixel), trocando
-                // B↔R só aqui quando o frame é BGRA (GDI).
-                let mut tile_rgb = Vec::with_capacity((w * h * 3) as usize);
-                for ty in 0..h {
-                    let start = (((y + ty) * width + x) * 4) as usize;
-                    let line = &raw_frame[start..start + (w * 4) as usize];
-                    if frame_bgra {
-                        for px in line.chunks_exact(4) {
-                            tile_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
-                        }
-                    } else {
-                        for px in line.chunks_exact(4) {
-                            tile_rgb.extend_from_slice(&px[..3]);
+            None
+        };
+        let mut handled_by_video = false;
+        let video_active = dxgi_enabled
+            && hw_encoder.is_some()
+            && webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false);
+        if video_active {
+            let refine_due = video_refresh_needed
+                && last_dirty_at
+                    .map(|t| t.elapsed() >= std::time::Duration::from_millis(700))
+                    .unwrap_or(false)
+                && last_video_keyframe.elapsed() >= std::time::Duration::from_secs(2);
+            let force_key = keyframe
+                || refine_due
+                || last_video_keyframe.elapsed() >= std::time::Duration::from_secs(15);
+            let stale = last_video_fed_at
+                .map(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+                .unwrap_or(true);
+            let feed = content_new || force_key || stale;
+            // Cópia CPU pulada mas o encoder não vai usar a textura
+            // GPU nesta volta (cópia GPU falhou, conversão GPU
+            // desligada ou tentativa sem device manager): materializa
+            // o frame retido agora — readback uma vez, e da volta
+            // seguinte a cópia CPU retoma porque uses_gpu_input
+            // volta falso. Sem readback nem GDI, não encoda frame
+            // velho: cai pros tiles/heartbeat e a próxima captura
+            // já copia pra CPU.
+            let mut materialize_failed = false;
+            if feed
+                && !cpu_frame_current
+                && !hw_encoder
+                    .as_ref()
+                    .map(|encoder| encoder.uses_gpu_input(gpu_frame.is_some()))
+                    .unwrap_or(false)
+            {
+                let readback = dxgi_capture
+                    .as_mut()
+                    .map(|capture| capture.readback_gpu(&mut raw_frame))
+                    .unwrap_or_else(|| Err("sem captura DXGI".into()));
+                match readback {
+                    Ok(()) => {
+                        cpu_frame_current = true;
+                        frame_bgra = true;
+                    }
+                    Err(_) => {
+                        let gdi_ok = match gdi.as_mut() {
+                            Some(capturer) => {
+                                capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame)
+                            }
+                            None => false,
+                        };
+                        if gdi_ok {
+                            cpu_frame_current = true;
+                            frame_bgra = true;
+                            via = "GDI";
+                        } else {
+                            materialize_failed = true;
+                            video_delivering = false;
                         }
                     }
                 }
-                let mut jpeg = Vec::with_capacity((w * h / 8) as usize);
-                let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, jpeg_quality);
-                encoder.set_sampling_factor(sampling);
-                match encoder.encode(
-                    &tile_rgb,
-                    w as u16,
-                    h as u16,
-                    jpeg_encoder::ColorType::Rgb,
-                ) {
-                    Ok(()) => Some((col, row, jpeg)),
-                    Err(_) => None,
-                }
-            };
-            let dirty: Vec<(u32, u32, Vec<u8>)> = if dirty_coords.len() <= 2 {
-                // Poucas tiles: sequencial, sem custo de spawn.
-                dirty_coords
-                    .iter()
-                    .filter_map(|(col, row)| encode_tile(*col, *row))
-                    .collect()
-            } else {
-                let threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(dirty_coords.len());
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = (0..threads)
-                        .map(|_| {
-                            scope.spawn(|| {
-                                let mut local = Vec::new();
-                                loop {
-                                    let index = next.fetch_add(1, Relaxed);
-                                    let Some((col, row)) = dirty_coords.get(index) else {
-                                        break;
-                                    };
-                                    if let Some(tile) = encode_tile(*col, *row) {
-                                        local.push(tile);
-                                    }
-                                }
-                                local
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().unwrap_or_default())
-                        .collect()
-                })
-            };
-            st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
-            st_dirty += dirty.len() as u64;
-
-            let mut payload = header(keyframe, dirty.len());
-            for (col, row, jpeg) in &dirty {
-                let w = tile_size.min(width - col * tile_size);
-                let h = tile_size.min(height - row * tile_size);
-                payload.push(*col as u8);
-                payload.push(*row as u8);
-                payload.extend_from_slice(&(w as u16).to_be_bytes());
-                payload.extend_from_slice(&(h as u16).to_be_bytes());
-                payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
-                payload.extend_from_slice(jpeg);
             }
-            let payload_len = payload.len() as u64;
-            match route_frame(&commands, &webrtc, payload) {
-                Ok(()) => {
-                    st_sent += 1;
-                    st_bytes += payload_len;
-                    // Só confirma os hashes com o frame aceito e
-                    // completo; senão a próxima captura reenvia.
-                    if dirty.len() == dirty_coords.len() {
+            // Resultados do worker (sem esperar): frames prontos vão
+            // pra track; falha de todas as tentativas desliga o
+            // vídeo e os tiles recompõem nesta volta.
+            if let Some(encoder) = hw_encoder.as_mut() {
+                for line in encoder.take_diagnostics() {
+                    log_line(&line);
+                }
+            }
+            let mut encoder_failed: Option<String> = None;
+            let mut sent_any = false;
+            for result in hw_encoder
+                .as_ref()
+                .map(|encoder| encoder.drain_results())
+                .unwrap_or_default()
+            {
+                match result {
+                    Ok(outcome) => {
+                        if outcome.dropped_no_credit {
+                            st_dropped += 1;
+                        }
+                        let frame_count = outcome.frames.len();
+                        for encoded in outcome.frames {
+                            st_last_hardware = encoded.hardware;
+                            st_hw_ms += encoded.ms;
+                            st_hw_frames += 1;
+                            st_hw_bytes += encoded.data.len() as u64;
+                            st_encode_ms += encoded.ms;
+                            let payload_len = encoded.data.len() as u64;
+                            // Duração real desde o frame anterior; com
+                            // mais de um frame drenado na volta, cada um
+                            // vale o período nominal.
+                            let duration = if frame_count > 1 {
+                                std::time::Duration::from_millis(33)
+                            } else {
+                                last_video_sent_at
+                                    .map(|t| t.elapsed())
+                                    .unwrap_or(std::time::Duration::from_millis(33))
+                                    .clamp(
+                                        std::time::Duration::from_millis(1),
+                                        std::time::Duration::from_millis(1000),
+                                    )
+                            };
+                            let sent = webrtc
+                                .as_ref()
+                                .map(|s| s.try_send_video(encoded.data, duration))
+                                .unwrap_or(false);
+                            if sent {
+                                sent_any = true;
+                                // Track entregando: da próxima volta em
+                                // diante cópia CPU e diff saem do caminho.
+                                video_delivering = true;
+                                last_video_sent_at = Some(std::time::Instant::now());
+                                st_sent += 1;
+                                st_video_sent += 1;
+                                st_bytes += payload_len;
+                                if encoded.keyframe {
+                                    last_video_keyframe = std::time::Instant::now();
+                                    last_keyframe = std::time::Instant::now();
+                                    force_keyframe.store(false, Relaxed);
+                                    refresh_pending = false;
+                                    video_refresh_needed = false;
+                                }
+                            } else {
+                                st_dropped += 1;
+                                // Frame H.264 descartado quebra a cadeia
+                                // de predição: próximo é keyframe.
+                                force_keyframe.store(true, Relaxed);
+                            }
+                        }
+                    }
+                    Err(e) => encoder_failed = Some(e),
+                }
+            }
+            if let Some(e) = encoder_failed {
+                log_line(&format!(
+                    "[dxgi] encoder H.264 falhou em todas as tentativas ({e}); desligando o vídeo e voltando pros tiles"
+                ));
+                hw_reason = Some(format!("falhou: {e}"));
+                hw_encoder = None;
+                video_delivering = false;
+                if let Some(session) = &webrtc {
+                    session.disable_video(&e);
+                }
+            } else if materialize_failed {
+                // Sem frame materializável nesta volta: tiles
+                // abaixo mandam heartbeat/keyframe e a próxima
+                // captura volta a copiar pra CPU.
+            } else {
+                handled_by_video = true;
+                if feed {
+                    // Deposita e segue: se o encoder atrasou, o frame
+                    // anterior esperando na caixa é descartado
+                    // (latest-frame-wins, contado no log [video]).
+                    // Job só-GPU não clona o frame CPU.
+                    let gpu_only = hw_encoder
+                        .as_ref()
+                        .map(|encoder| encoder.uses_gpu_input(gpu_frame.is_some()))
+                        .unwrap_or(false);
+                    hw_encoder.as_ref().unwrap().submit(
+                        if gpu_only {
+                            Vec::new()
+                        } else {
+                            raw_frame.clone()
+                        },
+                        width,
+                        frame_bgra,
+                        gpu_frame.clone(),
+                        force_key,
+                    );
+                    last_video_fed_at = Some(std::time::Instant::now());
+                    if cpu_frame_current {
                         previous_hashes.clone_from(&hashes);
                     }
-                    if keyframe {
-                        last_keyframe = std::time::Instant::now();
-                        force_keyframe.store(false, Relaxed);
-                        // Keyframe enviado (qualidade cheia) recompõe
-                        // a imagem; se o frame cair por backpressure,
-                        // o refresh segue pendente pra próxima volta.
-                        refresh_pending = false;
+                    st_dirty += dirty_coords.len() as u64;
+                    if content_new {
+                        video_refresh_needed = true;
+                    }
+                    if refine_due {
+                        video_refresh_needed = false;
+                    }
+                } else {
+                    st_video_skipped_static += 1;
+                    // Última mudança não fica presa no pipeline:
+                    // coleta saída pendente sem alimentar frame novo.
+                    hw_encoder.as_ref().unwrap().submit_poll();
+                }
+                if !webrtc.as_ref().map(|s| s.video_open()).unwrap_or(false) {
+                    // Track caiu: tiles recompõem a tela com keyframe
+                    // já nesta volta (readback abaixo).
+                    handled_by_video = false;
+                    video_delivering = false;
+                } else if !sent_any && !content_new {
+                    // Tela estática: heartbeat pro FPS/latência
+                    // do client refletirem a captura.
+                    match route_frame(&commands, &webrtc, header(false, 0)) {
+                        Ok(()) => st_heartbeats += 1,
+                        Err(true) => break,
+                        Err(false) => {}
                     }
                 }
-                Err(true) => break,
-                Err(false) => st_dropped += 1,
             }
+        }
+        if !handled_by_video {
+            if !cpu_frame_current {
+                // Vídeo caiu/encoder falhou com a cópia CPU pulada:
+                // readback da textura GPU retida (ou GDI) e diff de
+                // keyframe agora, pra tela voltar pros tiles nesta
+                // volta — hash velho nunca decide envio.
+                let readback = dxgi_capture
+                    .as_mut()
+                    .map(|capture| capture.readback_gpu(&mut raw_frame))
+                    .unwrap_or_else(|| Err("sem captura DXGI".into()));
+                let materialized = match readback {
+                    Ok(()) => true,
+                    Err(_) => match gdi.as_mut() {
+                        Some(capturer) => {
+                            let ok =
+                                capturer.capture(mon_x, mon_y, src_w, src_h, &mut raw_frame);
+                            if ok {
+                                via = "GDI";
+                            }
+                            ok
+                        }
+                        None => false,
+                    },
+                };
+                if materialized {
+                    frame_bgra = true;
+                    keyframe = true;
+                    force_keyframe.store(true, Relaxed);
+                    let diff_started = std::time::Instant::now();
+                    tile_diff(
+                        &raw_frame,
+                        width,
+                        height,
+                        tile_size,
+                        &previous_hashes,
+                        true,
+                        &mut hashes,
+                        &mut dirty_coords,
+                    );
+                    st_diff_ms += diff_started.elapsed().as_secs_f64() * 1000.0;
+                    last_dirty_at = Some(std::time::Instant::now());
+                }
+                // Sem materializar: dirty vazio manda heartbeat e a
+                // próxima captura já copia pra CPU (video_delivering
+                // falso), sem tela travada além de uma volta.
+            }
+            if dirty_coords.is_empty() {
+                previous_hashes.clone_from(&hashes);
+                match route_frame(&commands, &webrtc, header(false, 0)) {
+                    Ok(()) => st_heartbeats += 1,
+                    Err(true) => break,
+                    Err(false) => {}
+                }
+            } else if !webrtc.as_ref().map(|s| s.tiles_open()).unwrap_or(false)
+                && commands.max_capacity() - commands.capacity() >= 4
+            {
+                // Backpressure dos tiles: rede/relay atrás do ritmo.
+                // Descarta sem confirmar hashes; a próxima captura
+                // redetecta o que mudou.
+                st_dropped += 1;
+            } else {
+                let encode_started = std::time::Instant::now();
+                // Encode JPEG das tiles sujas em paralelo. Log de
+                // 2026-12-23 (1366×768, vídeo): encode 60–131 ms com
+                // 10–18 tiles era o gargalo que derrubava a captura pra
+                // 5,8–9,9/s, porque captura e encode são seriais na
+                // volta. Melhorias, medidas contra o encoder antigo:
+                // - crate `jpeg-encoder` com SIMD: ~3x mais rápido e
+                //   arquivos 17–28% menores na mesma qualidade;
+                // - extração RGB direta do frame BGRA/RGBA (sem tile
+                //   RGBA intermediária nem conversão RGBA→RGB do encoder);
+                // - 4:2:0 em cena pesada (dirty > 40%): menos ~17% de
+                //   tempo e ~14% de banda; cena leve segue 4:2:2, igual
+                //   a antes, pra texto não borrar;
+                // - balanceamento dinâmico entre threads (índice atômico):
+                //   os chunks fixos de antes deixavam uma thread com
+                //   5 tiles e outra com 2 em frame de 17.
+                let dirty_ratio = dirty_coords.len() as f32 / (cols * rows) as f32;
+                // Keyframe é a imagem de referência: sempre qualidade
+                // cheia e 4:2:2, mesmo com dirty = 100% (antes ele caía
+                // no fator degradado de cena pesada).
+                let quality_factor = if keyframe || dirty_ratio <= 0.4 {
+                    1.0
+                } else if dirty_ratio > 0.7 {
+                    0.55
+                } else {
+                    0.75
+                };
+                if quality_factor < 1.0 {
+                    refresh_pending = true;
+                    last_heavy = Some(std::time::Instant::now());
+                }
+                let jpeg_quality = (quality.base_quality() * quality_factor * 100.0) as u8;
+                let sampling = if !keyframe && dirty_ratio > 0.4 {
+                    jpeg_encoder::SamplingFactor::R_4_2_0
+                } else {
+                    jpeg_encoder::SamplingFactor::R_4_2_2
+                };
+                let encode_tile = |col: u32, row: u32| -> Option<(u32, u32, Vec<u8>)> {
+                    let x = col * tile_size;
+                    let y = row * tile_size;
+                    let w = tile_size.min(width - x);
+                    let h = tile_size.min(height - y);
+                    // Extrai a tile já em RGB (3 bytes/pixel), trocando
+                    // B↔R só aqui quando o frame é BGRA (GDI).
+                    let mut tile_rgb = Vec::with_capacity((w * h * 3) as usize);
+                    for ty in 0..h {
+                        let start = (((y + ty) * width + x) * 4) as usize;
+                        let line = &raw_frame[start..start + (w * 4) as usize];
+                        if frame_bgra {
+                            for px in line.chunks_exact(4) {
+                                tile_rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                            }
+                        } else {
+                            for px in line.chunks_exact(4) {
+                                tile_rgb.extend_from_slice(&px[..3]);
+                            }
+                        }
+                    }
+                    let mut jpeg = Vec::with_capacity((w * h / 8) as usize);
+                    let mut encoder = jpeg_encoder::Encoder::new(&mut jpeg, jpeg_quality);
+                    encoder.set_sampling_factor(sampling);
+                    match encoder.encode(
+                        &tile_rgb,
+                        w as u16,
+                        h as u16,
+                        jpeg_encoder::ColorType::Rgb,
+                    ) {
+                        Ok(()) => Some((col, row, jpeg)),
+                        Err(_) => None,
+                    }
+                };
+                let dirty: Vec<(u32, u32, Vec<u8>)> = if dirty_coords.len() <= 2 {
+                    // Poucas tiles: sequencial, sem custo de spawn.
+                    dirty_coords
+                        .iter()
+                        .filter_map(|(col, row)| encode_tile(*col, *row))
+                        .collect()
+                } else {
+                    let threads = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(dirty_coords.len());
+                    let next = std::sync::atomic::AtomicUsize::new(0);
+                    std::thread::scope(|scope| {
+                        let handles: Vec<_> = (0..threads)
+                            .map(|_| {
+                                scope.spawn(|| {
+                                    let mut local = Vec::new();
+                                    loop {
+                                        let index = next.fetch_add(1, Relaxed);
+                                        let Some((col, row)) = dirty_coords.get(index) else {
+                                            break;
+                                        };
+                                        if let Some(tile) = encode_tile(*col, *row) {
+                                            local.push(tile);
+                                        }
+                                    }
+                                    local
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .flat_map(|h| h.join().unwrap_or_default())
+                            .collect()
+                    })
+                };
+                st_encode_ms += encode_started.elapsed().as_secs_f64() * 1000.0;
+                st_dirty += dirty.len() as u64;
+
+                let mut payload = header(keyframe, dirty.len());
+                for (col, row, jpeg) in &dirty {
+                    let w = tile_size.min(width - col * tile_size);
+                    let h = tile_size.min(height - row * tile_size);
+                    payload.push(*col as u8);
+                    payload.push(*row as u8);
+                    payload.extend_from_slice(&(w as u16).to_be_bytes());
+                    payload.extend_from_slice(&(h as u16).to_be_bytes());
+                    payload.extend_from_slice(&(jpeg.len() as u32).to_be_bytes());
+                    payload.extend_from_slice(jpeg);
+                }
+                let payload_len = payload.len() as u64;
+                match route_frame(&commands, &webrtc, payload) {
+                    Ok(()) => {
+                        st_sent += 1;
+                        st_bytes += payload_len;
+                        // Só confirma os hashes com o frame aceito e
+                        // completo; senão a próxima captura reenvia.
+                        if dirty.len() == dirty_coords.len() {
+                            previous_hashes.clone_from(&hashes);
+                        }
+                        if keyframe {
+                            last_keyframe = std::time::Instant::now();
+                            force_keyframe.store(false, Relaxed);
+                            // Keyframe enviado (qualidade cheia) recompõe
+                            // a imagem; se o frame cair por backpressure,
+                            // o refresh segue pendente pra próxima volta.
+                            refresh_pending = false;
+                        }
+                    }
+                    Err(true) => break,
+                    Err(false) => st_dropped += 1,
+                }
+            }
+        }
+
+        // Telemetria do encoder por segundo: alimentados,
+        // entregues, descartados sem crédito, ms de conversão /
+        // espera / transform, bitrate real vs alvo e QP médio.
+        // É o log que separa as causas quando a imagem borra ou o
+        // FPS cai (antes tudo era um `hw-enc` agregado de 5 s).
+        if video_stats_since.elapsed() >= std::time::Duration::from_secs(1) {
+            let secs = video_stats_since.elapsed().as_secs_f64();
+            if let Some(encoder) = hw_encoder.as_ref() {
+                let stats = encoder.stats();
+                let fed = stats.fed - prev_encoder_stats.fed;
+                let delivered = stats.delivered - prev_encoder_stats.delivered;
+                let dropped = stats.dropped_no_credit - prev_encoder_stats.dropped_no_credit;
+                let dropped_lag =
+                    stats.dropped_encoder_lag - prev_encoder_stats.dropped_encoder_lag;
+                if fed > 0
+                    || delivered > 0
+                    || dropped > 0
+                    || dropped_lag > 0
+                    || st_video_skipped_static > 0
+                {
+                    let conv_ms = stats.conversion_ms - prev_encoder_stats.conversion_ms;
+                    let wait_ms = stats.wait_ms - prev_encoder_stats.wait_ms;
+                    let process_ms = stats.process_ms - prev_encoder_stats.process_ms;
+                    let bytes = stats.bytes - prev_encoder_stats.bytes;
+                    let qp_frames = stats.qp_frames - prev_encoder_stats.qp_frames;
+                    let qp = if qp_frames > 0 {
+                        format!(
+                            "{:.1}",
+                            (stats.qp_sum - prev_encoder_stats.qp_sum) as f64 / qp_frames as f64
+                        )
+                    } else {
+                        "n/d".to_string()
+                    };
+                    let gpu_conv = stats.gpu_conversions - prev_encoder_stats.gpu_conversions;
+                    let cpu_conv = stats.cpu_conversions - prev_encoder_stats.cpu_conversions;
+                    let conv_label = if gpu_conv > 0 && cpu_conv == 0 {
+                        "conversão GPU"
+                    } else if cpu_conv > 0 && gpu_conv == 0 {
+                        "conversão CPU"
+                    } else {
+                        "conversão GPU+CPU"
+                    };
+                    log_line(&format!(
+                        "[video] capturas {:.0}/s alimentados {:.0}/s entregues {:.0}/s descartados-sem-crédito {} descartados-atraso-encoder {} pulados-estática {} | {conv_label} {:.1} ms/frame espera {:.1} ms transform {:.1} ms/frame | {:.2} Mbps (alvo {:.1}) | QP médio {}",
+                        st_video_captures as f64 / secs,
+                        fed as f64 / secs,
+                        delivered as f64 / secs,
+                        dropped,
+                        dropped_lag,
+                        st_video_skipped_static,
+                        if fed > 0 { conv_ms / fed as f64 } else { 0.0 },
+                        wait_ms,
+                        if fed + delivered > 0 {
+                            process_ms / (fed + delivered) as f64
+                        } else {
+                            0.0
+                        },
+                        bytes as f64 * 8.0 / secs / 1_000_000.0,
+                        video_bitrate as f64 / 1_000_000.0,
+                        qp,
+                    ));
+                }
+                prev_encoder_stats = stats;
+            }
+            st_video_skipped_static = 0;
+            st_video_captures = 0;
+            video_stats_since = std::time::Instant::now();
         }
 
         if stats_since.elapsed() >= std::time::Duration::from_secs(5) {
@@ -1717,14 +2364,65 @@ fn capture_loop(
                     0
                 }
             };
+            // Caminho vigente da tela nesta janela: H.264 pela
+            // track (hardware ou software, conforme a tentativa que
+            // entregou), ou tiles JPEG.
+            let caminho = if st_video_sent > 0 {
+                if st_last_hardware {
+                    "H.264 hw"
+                } else {
+                    "H.264 sw"
+                }
+            } else {
+                "tiles"
+            };
+            let hw_part = if st_hw_frames > 0 {
+                format!(
+                    " | {}-enc {:.0} ms/frame | {} {:.0} KB/s",
+                    if st_last_hardware { "hw" } else { "sw" },
+                    st_hw_ms / st_hw_frames as f64,
+                    if st_last_hardware { "hw" } else { "sw" },
+                    st_hw_bytes as f64 / secs / 1024.0
+                )
+            } else if encoder_attempted {
+                // Encoder sondado sem hw-enc: o motivo aparece na
+                // própria linha, não só num log que pode passar batido.
+                format!(
+                    " | hw-enc: {}",
+                    hw_reason.as_deref().unwrap_or(if dxgi_enabled && webrtc.is_some() {
+                        "aguardando track de vídeo conectar"
+                    } else {
+                        "sem frame com mudança ainda"
+                    })
+                )
+            } else {
+                String::new()
+            };
+            let via_label = if via == "DXGI" {
+                "DXGI".to_string()
+            } else if dxgi_enabled {
+                format!("{via} (dxgi: {dxgi_reason})")
+            } else {
+                format!("{via} (dxgi opt-out)")
+            };
+            // Voltas sem cópia CPU nem diff (track H.264 entregando):
+            // é a prova no log de que bruta/diff caíram por desenho,
+            // não por tela parada.
+            let cpu_skip_part = if st_cpu_skipped > 0 {
+                format!(" | sem cópia CPU {:.0}/s", st_cpu_skipped as f64 / secs)
+            } else {
+                String::new()
+            };
             let line = format!(
-                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}",
+                "[fps] captura {:.1}/s ({} ms = bruta {} + resize {} + diff {}) via {} | caminho {} | alvo {}/s | enviados {:.1}/s + heartbeat {:.1}/s | encode {} ms | tiles/frame {:.1} | {} KB/s | descartados {} | largura {}{cpu_skip_part}{hw_part}",
                 st_captures as f64 / secs,
                 per_capture(st_capture_ms),
                 per_capture(st_raw_ms),
                 per_capture(st_resize_ms),
                 per_capture(st_diff_ms),
-                if gdi.is_some() { "GDI" } else { "xcap" },
+                via_label,
+                caminho,
+                if via == "DXGI" { 30 } else { 20 },
                 st_sent as f64 / secs,
                 st_heartbeats as f64 / secs,
                 if st_sent > 0 { (st_encode_ms / st_sent as f64).round() as i64 } else { 0 },
@@ -1749,13 +2447,63 @@ fn capture_loop(
             st_encode_ms = 0.0;
             st_dirty = 0;
             st_bytes = 0;
+            st_hw_ms = 0.0;
+            st_hw_frames = 0;
+            st_hw_bytes = 0;
+            st_video_sent = 0;
+            st_cpu_skipped = 0;
         }
 
-        // Pacing simples e comprovado: completa o período de 50 ms
-        // com sleep; frame pesado não espera nada (sem deadline, sem
-        // giro, sem espera extra em voltas alternadas).
+        // Bench puro (ORBITA_DXGI=0 + ORBITA_DXGI_ENCODE=1): o
+        // mesmo encoder direto, medindo e descartando em frame com
+        // mudança; tiles JPEG entregues. Com o caminho nativo
+        // ligado quem encoda é o branch de vídeo acima (ou ninguém,
+        // até a track conectar — sem custo extra escondido).
+        if encode_enabled && !dxgi_enabled && !dirty_coords.is_empty() {
+            if let Some(encoder) = hw_encoder.as_mut() {
+                encoder.submit(raw_frame.clone(), width, frame_bgra, None, false);
+                for line in encoder.take_diagnostics() {
+                    log_line(&line);
+                }
+                for result in encoder.drain_results() {
+                    match result {
+                        Ok(outcome) => {
+                            for encoded in outcome.frames {
+                                st_last_hardware = encoded.hardware;
+                                st_hw_ms += encoded.ms;
+                                st_hw_frames += 1;
+                                st_hw_bytes += encoded.data.len() as u64;
+                            }
+                        }
+                        Err(e) => {
+                            log_line(&format!(
+                                "[dxgi] bench de encode falhou em todas as tentativas ({e}); desligando o bench"
+                            ));
+                            hw_reason = Some(format!("falhou: {e}"));
+                            hw_encoder = None;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pacing simples e comprovado: completa o período com
+        // sleep; frame pesado não espera nada (sem deadline, sem
+        // giro, sem espera extra em voltas alternadas — nada do
+        // pacing por deadline revertido em 2026-12-22).
+        // Medido no notebook (2026-12-27): captura DXGI bruta
+        // 2–17 ms contra 35–61 ms do GDI, mas o teto de 50 ms
+        // segurava tudo em 14–19/s. Com DXGI ativo o alvo sobe
+        // pra 30/s (33 ms) — um variável por vez, não 60 de uma
+        // vez; em vídeo o encode JPEG (23–35 ms) vira o teto e é
+        // esse o sinal pra track H.264. GDI/xcap seguem em 20/s.
         let elapsed = started.elapsed();
-        let target = std::time::Duration::from_millis(50); // até ~20 FPS
+        let target = if via == "DXGI" {
+            std::time::Duration::from_millis(33) // até ~30 FPS
+        } else {
+            std::time::Duration::from_millis(50) // até ~20 FPS
+        };
         if elapsed < target {
             std::thread::sleep(target - elapsed);
         }
@@ -2197,7 +2945,12 @@ fn handle_file_event(app: &AppHandle, event: FileEvent, transport: FileTransport
                     send_finished_outcome(app, &record, transport);
                 }
                 RequestAction::RejectBusy => {
-                    reject_file(app, &transfer_id, "Outra transferência em andamento", transport);
+                    reject_file(
+                        app,
+                        &transfer_id,
+                        "Outra transferência em andamento",
+                        transport,
+                    );
                 }
                 RequestAction::RejectInvalid => {
                     reject_file(app, &transfer_id, "Invalid file metadata", transport);
@@ -2396,7 +3149,10 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
     enum ChunkOutcome {
         Progress(String, u64, u64),
         Duplicate,
-        Gap { received: u64, transport: FileTransport },
+        Gap {
+            received: u64,
+            transport: FileTransport,
+        },
         Failed(String, u64, FileTransport, String),
         Ignored,
     }
@@ -2429,7 +3185,10 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
                     .unwrap_or(true);
                 if due {
                     incoming.last_gap_resume_at = Some(std::time::Instant::now());
-                    ChunkOutcome::Gap { received, transport }
+                    ChunkOutcome::Gap {
+                        received,
+                        transport,
+                    }
                 } else {
                     ChunkOutcome::Ignored
                 }
@@ -2474,7 +3233,10 @@ fn handle_incoming_chunk(app: &AppHandle, frame: &[u8]) {
         ChunkOutcome::Duplicate => {
             // Chunk repetido da retomada: já está no arquivo.
         }
-        ChunkOutcome::Gap { received, transport } => {
+        ChunkOutcome::Gap {
+            received,
+            transport,
+        } => {
             eprintln!(
                 "[agent] lacuna no download {transfer_id}: pedindo retomada de {received} bytes"
             );
@@ -2832,11 +3594,7 @@ fn schedule_retained_transfer_expiry(
                 }
             };
             let outgoing = match guard.outgoing_file.take() {
-                Some(o)
-                    if o.transfer_id == transfer_id && !o.streaming =>
-                {
-                    Some(o)
-                }
+                Some(o) if o.transfer_id == transfer_id && !o.streaming => Some(o),
                 other => {
                     guard.outgoing_file = other;
                     None
@@ -3114,9 +3872,7 @@ async fn file_consent_response(
                             &pending.transfer_id,
                             &pending.file_name,
                             pending.file_size,
-                            FinishedOutcome::Rejected(
-                                "Failed to create local file".to_string(),
-                            ),
+                            FinishedOutcome::Rejected("Failed to create local file".to_string()),
                         );
                         ConsentOutcome::CreateFailed(pending, error.to_string())
                     }

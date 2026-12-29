@@ -33,6 +33,19 @@ export function Dashboard() {
   );
   const [pinTarget, setPinTarget] = useState<Computer | null>(null);
   const [pinValue, setPinValue] = useState("");
+  const [pinError, setPinError] = useState<string | null>(null);
+
+  // PIN incorreto: volta pra tela de PIN do mesmo computador, com o
+  // erro visível, para digitar de novo — sem reconectar sozinho.
+  useEffect(() => {
+    if (session.errorCode === "PIN_INCORRECT" && selected) {
+      setPinTarget(selected);
+      setPinValue("");
+      setPinError("PIN incorreto. Tente novamente.");
+    }
+    // selected é o computador da tentativa que falhou.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.errorCode]);
 
   const resumeStartedRef = useRef(false);
   useEffect(() => {
@@ -76,6 +89,7 @@ export function Dashboard() {
     if (computer.unattendedEnabled) {
       setPinTarget(computer);
       setPinValue("");
+      setPinError(null);
       return;
     }
 
@@ -91,6 +105,7 @@ export function Dashboard() {
     const pin = pinValue.trim();
     setPinTarget(null);
     setPinValue("");
+    setPinError(null);
     setSelected(target);
     void session.connect(target.id, pin, target.nameComputer);
   }
@@ -101,6 +116,7 @@ export function Dashboard() {
     const target = pinTarget;
     setPinTarget(null);
     setPinValue("");
+    setPinError(null);
     setSelected(target);
     void session.connect(target.id, undefined, target.nameComputer);
   }
@@ -161,7 +177,7 @@ export function Dashboard() {
             </button>
           </div>
 
-          {!inSession && session.statusMessage && (
+          {!inSession && !pinTarget && session.statusMessage && (
             <div
               className={`notice ${session.status === "error" ? "notice-error" : ""}`}
               role={session.status === "error" ? "alert" : "status"}
@@ -213,6 +229,12 @@ export function Dashboard() {
               Digite o PIN de acesso sem aprovação
             </p>
 
+            {pinError && (
+              <p className="notice notice-error" role="alert">
+                {pinError}
+              </p>
+            )}
+
             <input
               type="password"
               className="modal-input pin-input"
@@ -245,6 +267,7 @@ export function Dashboard() {
                 onClick={() => {
                   setPinTarget(null);
                   setPinValue("");
+                  setPinError(null);
                 }}
               >
                 Cancelar
@@ -262,12 +285,13 @@ export function Dashboard() {
           statusMessage={session.statusMessage}
           hasFrame={session.hasFrame}
           canvasRef={session.canvasRef}
+          videoRef={session.videoRef}
+          videoActive={session.videoActive}
           remoteSessionId={session.remoteSessionId}
           remoteScreenWidth={session.remoteScreenWidth}
           remoteScreenHeight={session.remoteScreenHeight}
           fps={session.fps}
           latencyMs={session.latencyMs}
-          transport={session.transport}
           filesChannel={session.filesChannel}
           filesFragmentation={session.filesFragmentation}
           socketRef={session.socketRef}
