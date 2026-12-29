@@ -111,16 +111,15 @@ export interface RemoteSessionState {
   videoActive: boolean;
   remoteScreenWidth: number | null;
   remoteScreenHeight: number | null;
-  // Quadros recebidos no último segundo e latência do último quadro
-  // (tempo entre a captura no Agent e a chegada aqui). `null` enquanto
-  // nenhum quadro com cabeçalho de timestamp chegou ainda.
+  // Quadros apresentados no último segundo (tiles pintados ou
+  // frames de vídeo apresentados pelo decoder) — inclusive com a
+  // tela parada, quando o agent só manda frame de manutenção e o
+  // número fica em 1–2 por desenho. Latência: nos tiles, tempo
+  // entre a captura no Agent e a chegada aqui (timestamp do
+  // quadro); no vídeo, RTT do par ICE selecionado (getStats),
+  // porque a track não carrega timestamp nosso. `null` enquanto
+  // nenhuma medição chegou ainda.
   fps: number;
-  // Vídeo H.264 ativo com a tela parada: o agent economiza e só
-  // manda frame de manutenção (1–2 FPS apresentados é o desenho,
-  // não travamento — o heartbeat de tiles prova a captura viva).
-  // O indicador mostra "tela parada" em vez de um FPS baixo que
-  // parece defeito; nenhum número é inventado.
-  screenStatic: boolean;
   latencyMs: number | null;
   // Transporte carregando tiles/input agora: WebSocket (fallback)
   // ou WebRTC P2P (#23).
@@ -155,7 +154,6 @@ export function useRemoteSession(): RemoteSessionState {
     null
   );
   const [fps, setFps] = useState(0);
-  const [screenStatic, setScreenStatic] = useState(false);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [transport, setTransport] = useState<Transport>("websocket");
   const [filesChannel, setFilesChannel] = useState<RTCDataChannel | null>(null);
@@ -221,6 +219,11 @@ export function useRemoteSession(): RemoteSessionState {
   const filesChannelRef = useRef<RTCDataChannel | null>(null);
   const webrtcSessionRef = useRef<string | null>(null);
   const webrtcStatsTimerRef = useRef<number | null>(null);
+  const webrtcStatsPeerRef = useRef<RTCPeerConnection | null>(null);
+  // requestVideoFrameCallback disponível: FPS do vídeo vem dos
+  // frames apresentados; sem ele, do delta de framesDecoded.
+  const videoFrameCallbackRef = useRef(false);
+  const lastDecodedFramesRef = useRef<{ count: number; at: number } | null>(null);
   const webrtcRestartTimerRef = useRef<number | null>(null);
   const webrtcRestartsRef = useRef(0);
   const webrtcSendSignalRef = useRef<((signal: Record<string, unknown>) => void) | null>(null);
@@ -232,6 +235,7 @@ export function useRemoteSession(): RemoteSessionState {
       window.clearInterval(webrtcStatsTimerRef.current);
       webrtcStatsTimerRef.current = null;
     }
+    webrtcStatsPeerRef.current = null;
     if (webrtcRestartTimerRef.current !== null) {
       window.clearTimeout(webrtcRestartTimerRef.current);
       webrtcRestartTimerRef.current = null;
@@ -241,7 +245,6 @@ export function useRemoteSession(): RemoteSessionState {
     filesChannelRef.current = null;
     videoActiveRef.current = false;
     setVideoActive(false);
-    setScreenStatic(false);
     if (videoRef.current) videoRef.current.srcObject = null;
     setFilesChannel(null);
     agentFragRef.current = false;
@@ -362,11 +365,12 @@ export function useRemoteSession(): RemoteSessionState {
       setHasFrame(true);
       setTransport("webrtc");
       // Latência de captura não existe na track (sem timestamp
-      // nosso): indicador honesto mostra "–" em vez de inventar.
+      // nosso): zera até o timer de stats trazer o RTT do par ICE
+      // (startWebRtcStats), em vez de mostrar o número dos tiles.
       setLatencyMs(null);
       frameTimestampsRef.current = [];
+      lastDecodedFramesRef.current = null;
     } else {
-      setScreenStatic(false);
       lastKeyframeRequestAtRef.current = 0;
       requestKeyframe();
     }
@@ -425,6 +429,7 @@ export function useRemoteSession(): RemoteSessionState {
       }
     ).requestVideoFrameCallback?.bind(video);
     if (rvfc) {
+      videoFrameCallbackRef.current = true;
       const onFrame: VideoFrameCallback = () => {
         if (peerRef.current !== peer || event.track.readyState !== "live") return;
         lastVideoFrameAtRef.current = Date.now();
@@ -440,9 +445,6 @@ export function useRemoteSession(): RemoteSessionState {
         if (now - lastStatsAtRef.current >= 500) {
           lastStatsAtRef.current = now;
           setFps(timestamps.length);
-          // Movimento de verdade: sai do estado "tela parada" na
-          // hora, sem esperar heartbeat.
-          if (timestamps.length > 2) setScreenStatic(false);
         }
         rvfc(onFrame);
       };
@@ -550,6 +552,7 @@ export function useRemoteSession(): RemoteSessionState {
       if (peerRef.current !== peer) return;
       if (peer.connectionState === "connected") {
         webrtcRestartsRef.current = 0;
+        startWebRtcStats(peer);
         if (tiles.readyState === "open") {
           setTransport("webrtc");
           lastKeyframeRequestAtRef.current = 0;
@@ -636,13 +639,24 @@ export function useRemoteSession(): RemoteSessionState {
     }
   }
 
+  // Stats do peer a cada 1 s: alimenta o indicador (RTT do par
+  // ICE selecionado como latência do vídeo; FPS decaindo com a
+  // tela parada) e loga o resumo a cada 5 s, como antes.
   function startWebRtcStats(peer: RTCPeerConnection) {
+    if (webrtcStatsPeerRef.current === peer && webrtcStatsTimerRef.current !== null) {
+      return;
+    }
     if (webrtcStatsTimerRef.current !== null) {
       window.clearInterval(webrtcStatsTimerRef.current);
     }
+    webrtcStatsPeerRef.current = peer;
     let lastBytes = 0;
+    let lastBytesAt = Date.now();
+    let tick = 0;
     webrtcStatsTimerRef.current = window.setInterval(() => {
       if (peerRef.current !== peer) return;
+      tick++;
+      const logNow = tick % 5 === 0;
       // Watchdog da track: vídeo mostrando mas sem frame novo e
       // tiles chegando = volta pro canvas (agent em fallback).
       if (
@@ -652,36 +666,98 @@ export function useRemoteSession(): RemoteSessionState {
       ) {
         setVideoShowing(false, "sem frame de vídeo, tiles vivos");
       }
+      // Tela parada: nenhum frame novo dispara o callback de
+      // apresentação, então o FPS precisa decair por aqui — o
+      // número exibido continua sendo o real da última janela.
+      if (videoActiveRef.current && videoFrameCallbackRef.current) {
+        const cutoff = Date.now() - FPS_WINDOW_MS;
+        const timestamps = frameTimestampsRef.current;
+        while (timestamps.length > 0 && timestamps[0] < cutoff) {
+          timestamps.shift();
+        }
+        setFps(timestamps.length);
+      }
       void peer.getStats().then((report) => {
+        if (peerRef.current !== peer) return;
+        let selectedPairId: string | undefined;
+        type CandidatePairStat = RTCStats & {
+          nominated?: boolean;
+          currentRoundTripTime?: number;
+          bytesReceived?: number;
+          localCandidateId?: string;
+          remoteCandidateId?: string;
+        };
+        const pairs: CandidatePairStat[] = [];
         report.forEach((stat) => {
-          if (stat.type === "candidate-pair" && stat.state === "succeeded") {
-            const bytes = stat.bytesReceived ?? 0;
+          if (stat.type === "transport") {
+            selectedPairId = stat.selectedCandidatePairId;
+          } else if (stat.type === "candidate-pair" && stat.state === "succeeded") {
+            pairs.push(stat as CandidatePairStat);
+          }
+        });
+        const pair =
+          pairs.find((candidate) => candidate.id === selectedPairId) ??
+          pairs.find((candidate) => candidate.nominated) ??
+          pairs[0];
+        if (pair) {
+          const rttMs = (pair.currentRoundTripTime ?? NaN) * 1000;
+          // Vídeo mostrando a tela: a latência exibida é o RTT do
+          // par ICE (a track não tem timestamp nosso). Nos tiles,
+          // quem manda é o timestamp do quadro — não sobrescrever.
+          if (videoActiveRef.current && Number.isFinite(rttMs)) {
+            setLatencyMs(Math.round(rttMs));
+          }
+          if (logNow) {
+            const bytes = pair.bytesReceived ?? 0;
+            const elapsedSec = Math.max(1, (Date.now() - lastBytesAt) / 1000);
             console.info(
               "[webrtc] stats: RTT",
-              Math.round((stat.currentRoundTripTime ?? 0) * 1000),
+              Math.round(rttMs),
               "ms | recebido",
-              Math.round((bytes - lastBytes) / 5 / 1024),
+              Math.round((bytes - lastBytes) / elapsedSec / 1024),
               "KB/s | par",
-              stat.localCandidateId,
+              pair.localCandidateId,
               "->",
-              stat.remoteCandidateId
+              pair.remoteCandidateId
             );
             lastBytes = bytes;
+            lastBytesAt = Date.now();
           }
+        }
+        report.forEach((stat) => {
           if (stat.type === "inbound-rtp" && stat.kind === "video") {
-            console.info(
-              "[webrtc] vídeo inbound: frames decodificados",
-              stat.framesDecoded,
-              "| perdidos",
-              stat.framesDropped ?? 0,
-              "| bytes",
-              stat.bytesReceived
-            );
-            if (videoActiveRef.current && (stat.framesDecoded ?? 0) > 0) {
-              lastVideoFrameAtRef.current = Date.now();
+            if (logNow) {
+              console.info(
+                "[webrtc] vídeo inbound: frames decodificados",
+                stat.framesDecoded,
+                "| perdidos",
+                stat.framesDropped ?? 0,
+                "| bytes",
+                stat.bytesReceived
+              );
             }
+            const decoded = stat.framesDecoded ?? 0;
+            const previous = lastDecodedFramesRef.current;
+            const now = Date.now();
+            if (videoActiveRef.current && decoded > 0 && (!previous || decoded > previous.count)) {
+              lastVideoFrameAtRef.current = now;
+            }
+            // Sem requestVideoFrameCallback, o FPS do vídeo é o
+            // delta de frames decodificados entre leituras.
+            if (
+              videoActiveRef.current &&
+              !videoFrameCallbackRef.current &&
+              previous &&
+              decoded >= previous.count &&
+              now > previous.at
+            ) {
+              setFps(
+                Math.round(((decoded - previous.count) * 1000) / (now - previous.at))
+              );
+            }
+            lastDecodedFramesRef.current = { count: decoded, at: now };
           }
-          if (stat.type === "data-channel" && stat.label === "tiles") {
+          if (logNow && stat.type === "data-channel" && stat.label === "tiles") {
             console.info(
               "[webrtc] canal tiles: mensagens",
               stat.messagesReceived,
@@ -691,7 +767,7 @@ export function useRemoteSession(): RemoteSessionState {
           }
         });
       });
-    }, 5_000);
+    }, 1_000);
   }
 
   async function handleWebRtcSignal(data: ServerMessage) {
@@ -783,19 +859,12 @@ export function useRemoteSession(): RemoteSessionState {
       // de 1,5 s = agent caiu pros tiles: volta pro canvas.
       const videoStale = Date.now() - lastVideoFrameAtRef.current > 1_500;
       if (frame.tiles.length === 0) {
-        // Heartbeat no ritmo da captura com poucos frames de vídeo
-        // apresentados = tela parada por desenho (manutenção de
-        // 1/s no agent), não travamento: o indicador diz isso em
-        // vez de mostrar 1–2 FPS como se fosse defeito.
-        const cutoff = Date.now() - FPS_WINDOW_MS;
-        const presented = frameTimestampsRef.current.filter(
-          (t) => t >= cutoff
-        ).length;
-        if (presented <= 2) setScreenStatic(true);
+        // Heartbeat no ritmo da captura: só sinal de vida. O FPS
+        // exibido é o dos frames de vídeo apresentados (1–2/s com
+        // a tela parada, por desenho) — número real, sem rótulo.
         return;
       }
       if (!videoStale) {
-        setScreenStatic(false);
         return;
       }
       setVideoShowing(false, "agent voltou pros tiles");
@@ -1449,7 +1518,6 @@ export function useRemoteSession(): RemoteSessionState {
     remoteScreenWidth,
     remoteScreenHeight,
     fps,
-    screenStatic,
     latencyMs,
     transport,
     filesChannel,

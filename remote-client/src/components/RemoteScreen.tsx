@@ -4,7 +4,7 @@ import type {
   RefObject,
   WheelEvent as ReactWheelEvent,
 } from "react";
-import type { ConnectionStatus, Transport } from "../hooks/useRemoteSession";
+import type { ConnectionStatus } from "../hooks/useRemoteSession";
 import { useFileTransfer } from "../hooks/useFileTransfer";
 import { useZoomPan } from "../hooks/useZoomPan";
 import {
@@ -48,9 +48,7 @@ interface RemoteScreenProps {
   remoteScreenWidth: number | null;
   remoteScreenHeight: number | null;
   fps: number;
-  screenStatic: boolean;
   latencyMs: number | null;
-  transport: Transport;
   filesChannel: RTCDataChannel | null;
   filesFragmentation: boolean;
   socketRef: RefObject<WebSocket | null>;
@@ -129,9 +127,7 @@ export function RemoteScreen({
   remoteScreenWidth,
   remoteScreenHeight,
   fps,
-  screenStatic,
   latencyMs,
-  transport,
   filesChannel,
   filesFragmentation,
   socketRef,
@@ -788,26 +784,11 @@ export function RemoteScreen({
 
               <div
                 className="sidebar-meta"
-                title={
-                  screenStatic && videoActive
-                    ? "Tela parada: o agent economiza e só manda frame de manutenção; o FPS sobe na hora que algo se move"
-                    : "Quadros por segundo e latência de ponta a ponta"
-                }
+                title="Quadros por segundo e latência"
               >
                 <span>Desempenho</span>
                 <span className="sidebar-perf">
-                  {screenStatic && videoActive ? (
-                    <>tela parada · WebRTC · H.264</>
-                  ) : (
-                    <>
-                      {fps} FPS · {latencyMs ?? "–"} ms ·{" "}
-                      {videoActive
-                        ? "WebRTC · H.264"
-                        : transport === "webrtc"
-                          ? "WebRTC"
-                          : "WS"}
-                    </>
-                  )}
+                  {fps} FPS · {latencyMs ?? "–"} ms
                 </span>
               </div>
 
