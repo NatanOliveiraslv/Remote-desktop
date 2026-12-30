@@ -18,6 +18,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use agent_core::credentials::AgentCredentials;
 use agent_core::protocol::{parse_server_message, AgentMessage, ServerMessage};
 use agent_core::ws::AgentCommand;
 use bytes::BytesMut;
@@ -41,10 +42,10 @@ use webrtc::peer_connection::{
 };
 use webrtc::rtp_transceiver::RtpSender;
 
-/// STUN público. Fora da LAN, uma parcela das redes vai precisar de
-/// TURN próprio com credenciais temporárias do servidor (etapa do
-/// deploy, ver docs/webrtc-23.md); até lá, essas redes caem no
-/// fallback WebSocket.
+/// STUN público de fallback. Com o deploy, o servidor entrega
+/// também TURN (coturn) com credencial efêmera em
+/// GET /webrtc/ice-servers; sem ele, redes que precisam de relay
+/// caem no fallback WebSocket.
 const STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 /// Fragmentação de mensagens dos data channels.
@@ -224,6 +225,7 @@ enum FileOut {
 /// sinalização e a thread de captura.
 struct Shared {
     session_id: String,
+    credentials: Option<AgentCredentials>,
     commands: mpsc::Sender<AgentCommand>,
     on_input: InputCallback,
     on_file: FileCallback,
@@ -553,6 +555,7 @@ pub struct WebRtcSession {
 impl WebRtcSession {
     pub fn start(
         session_id: String,
+        credentials: Option<AgentCredentials>,
         commands: mpsc::Sender<AgentCommand>,
         on_input: InputCallback,
         on_file: FileCallback,
@@ -560,6 +563,7 @@ impl WebRtcSession {
     ) -> Arc<Self> {
         let shared = Arc::new(Shared {
             session_id,
+            credentials,
             commands,
             on_input,
             on_file,
@@ -960,11 +964,26 @@ async fn build_peer(
             write_queue: std::collections::VecDeque::new(),
         },
     );
-    let config = RTCConfigurationBuilder::new()
-        .with_ice_servers(vec![RTCIceServer {
+    // STUN + TURN (credencial efêmera do servidor); qualquer falha
+    // cai pro STUN público, sem travar a sessão.
+    let ice_servers = match &shared.credentials {
+        Some(credentials) => agent_core::api::ApiClient::default()
+            .fetch_ice_servers(credentials)
+            .await
+            .into_iter()
+            .map(|server| RTCIceServer {
+                urls: server.urls,
+                username: server.username.unwrap_or_default(),
+                credential: server.credential.unwrap_or_default(),
+            })
+            .collect(),
+        None => vec![RTCIceServer {
             urls: vec![STUN_URL.to_string()],
             ..Default::default()
-        }])
+        }],
+    };
+    let config = RTCConfigurationBuilder::new()
+        .with_ice_servers(ice_servers)
         .build();
     let peer = PeerConnectionBuilder::new()
         .with_configuration(config)

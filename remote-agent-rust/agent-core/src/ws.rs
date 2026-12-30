@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::DEFAULT_SERVER_WS;
+use crate::config::{files_ws, server_ws};
 use crate::credentials::AgentCredentials;
 use crate::protocol::{parse_server_message, AgentMessage, ServerMessage};
 
@@ -151,7 +151,7 @@ async fn connect_once(
     credentials: &AgentCredentials,
 ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>
 {
-    let url = handshake_url(DEFAULT_SERVER_WS, credentials);
+    let url = handshake_url(&server_ws(), credentials);
     let mut request = url.into_client_request().context("URL do WebSocket inválida")?;
     request.headers_mut().insert(
         "X-Computer-Id",
@@ -191,7 +191,7 @@ mod tests {
     fn handshake_url_matches_java_agent() {
         let creds = AgentCredentials::new(Uuid::nil(), "tok123".into());
         assert_eq!(
-            handshake_url(DEFAULT_SERVER_WS, &creds),
+            handshake_url(crate::config::DEFAULT_SERVER_WS, &creds),
             "ws://localhost:8080/api/v1/ws/agent?computerId=00000000-0000-0000-0000-000000000000&token=tok123&agentToken=tok123"
         );
     }
@@ -243,7 +243,7 @@ async fn run_file_connection_once(
     events: &mpsc::Sender<FileEvent>,
     commands: &mut mpsc::Receiver<FileCommand>,
 ) {
-    let url = handshake_url(crate::config::DEFAULT_FILES_WS, credentials);
+    let url = handshake_url(&files_ws(), credentials);
     let request = match url.into_client_request() {
         Ok(mut request) => {
             if let Ok(value) = HeaderValue::from_str(&credentials.computer_id.to_string()) {

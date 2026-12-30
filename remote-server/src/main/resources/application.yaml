@@ -1,5 +1,12 @@
 app:
   env: ${APP_ENV:dev} # dev, prod
+  # TURN (coturn na mesma VM), opcional: sem host/segredo, o
+  # WebRTC usa só STUN. Credenciais efêmeras geradas pelo servidor
+  # em GET /webrtc/ice-servers; o segredo nunca sai daqui.
+  turn:
+    host: ${PUBLIC_HOST:}
+    secret: ${TURN_SECRET:}
+    ttl-seconds: ${TURN_TTL_SECONDS:3600}
 spring:
   application:
     name: remote-server
@@ -38,11 +45,18 @@ api:
       issuer: api_remoteserver.com.br
 
 server:
+  port: ${PORT:8080}
+  # Atrás do Caddy (HTTPS), respeita X-Forwarded-* pra montar as
+  # URLs de redirect do OAuth com https e o host público.
+  forward-headers-strategy: framework
   servlet:
     context-path: /api/v1
 
 cors:
-  allowedOrigin: "*"
+  # Origem(ns) do client, separadas por vírgula. Em produção, só o
+  # domínio do client (ex.: https://orbita.pages.dev).
+  allowedOrigin: ${CORS_ALLOWED_ORIGIN:*}
 
 frontend:
-  url: http://localhost:5173
+  # Para onde o login Google volta no navegador.
+  url: ${FRONTEND_URL:http://localhost:5173}

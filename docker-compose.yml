@@ -1,0 +1,95 @@
+# Produção (EC2 t3.small em Ohio, us-east-2): servidor + Caddy
+# (HTTPS) + coturn (relay TURN na própria VM, sem cartão em serviço
+# de terceiros). Uso: cp .env.example .env, preencha, e
+# `docker compose up -d --build`. Guia completo em docs/deploy.md.
+services:
+  server:
+    build: ./remote-server
+    restart: unless-stopped
+    environment:
+      APP_ENV: prod
+      SPRING_DATASOURCE_URL: ${SPRING_DATASOURCE_URL}
+      SPRING_DATASOURCE_USERNAME: ${SPRING_DATASOURCE_USERNAME}
+      SPRING_DATASOURCE_PASSWORD: ${SPRING_DATASOURCE_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET}
+      # Só a origem do client (Cloudflare Pages), nunca "*" em produção.
+      CORS_ALLOWED_ORIGIN: ${CORS_ALLOWED_ORIGIN}
+      FRONTEND_URL: ${FRONTEND_URL}
+      # TURN (coturn nesta VM): o servidor monta as URLs a partir do
+      # PUBLIC_HOST e gera credenciais efêmeras com o TURN_SECRET
+      # compartilhado com o coturn. O segredo nunca sai da VM.
+      PUBLIC_HOST: ${PUBLIC_HOST}
+      TURN_SECRET: ${TURN_SECRET}
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - server
+
+  coturn:
+    image: coturn/coturn:latest
+    restart: unless-stopped
+    # Host network: o relay UDP usa uma faixa de portas e o coturn
+    # precisa anunciar o IP público real (Elastic IP) nos candidatos
+    # ICE — atrás do NAT da EC2, sem isso o relay não fecha.
+    # Security group precisa abrir: 3478 UDP+TCP e 49160-49200 UDP.
+    network_mode: host
+    command:
+      - -n
+      - --log-file=stdout
+      - --listening-port=3478
+      # Faixa relay enxuta (41 portas): cada alocação TURN usa uma.
+      # Tem que bater com a regra UDP do security group.
+      - --min-port=49160
+      - --max-port=49200
+      # Elastic IP da EC2 (a interface da VM só vê o IP privado).
+      - --external-ip=${TURN_EXTERNAL_IP}
+      - --realm=${PUBLIC_HOST}
+      # Credenciais efêmeras (REST): o servidor assina
+      # username="<expiração>:orbita" com este segredo (HMAC-SHA1).
+      - --use-auth-secret
+      - --static-auth-secret=${TURN_SECRET}
+      - --fingerprint
+      - --no-tls
+      - --no-dtls
+      - --no-multicast-peers
+      # Relay nunca pra rede interna/metadata da AWS.
+      - --denied-peer-ip=10.0.0.0-10.255.255.255
+      - --denied-peer-ip=172.16.0.0-172.31.255.255
+      - --denied-peer-ip=192.168.0.0-192.168.255.255
+      - --denied-peer-ip=169.254.0.0-169.254.255.255
+      - --denied-peer-ip=127.0.0.0-127.255.255.255
+      # Tetos pra um abuso não saturar a VM nem estourar a banda
+      # (relay consome banda da EC2: 100 GB/mês grátis, depois pago
+      # no crédito).
+      - --max-bps=10000000
+      - --total-quota=20
+
+  # Mantém o subdomínio DuckDNS apontando pro IP da VM.
+  # Suba com: docker compose --profile duckdns up -d
+  duckdns:
+    image: linuxserver/duckdns:latest
+    restart: unless-stopped
+    profiles: ["duckdns"]
+    environment:
+      SUBDOMAINS: ${DUCKDNS_SUBDOMAIN}
+      TOKEN: ${DUCKDNS_TOKEN}
+      LOG_FILE: "false"
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -1,12 +1,12 @@
 //! Cliente HTTP da API — mesmos endpoints e mensagens amigáveis do
 //! `AgentApiClient` Java. Servidor nunca aparece na UI: base fixa em
-//! localhost até o deploy.
+//! localhost em dev; produção via ORBITA_SERVER_URL (config.rs).
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::config::DEFAULT_HTTP_BASE;
+use crate::config::http_base;
 use crate::credentials::AgentCredentials;
 
 #[derive(Debug, Clone)]
@@ -28,6 +28,21 @@ struct RegisteredComputer {
     agent_token: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub credential: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct IceServersResponse {
+    #[serde(rename = "iceServers")]
+    ice_servers: Vec<IceServer>,
+}
+
 #[derive(Deserialize)]
 struct UserMe {
     #[serde(rename = "firstName")]
@@ -36,7 +51,7 @@ struct UserMe {
 
 impl Default for ApiClient {
     fn default() -> Self {
-        Self::new(DEFAULT_HTTP_BASE)
+        Self::new(&http_base())
     }
 }
 
@@ -145,6 +160,38 @@ impl ApiClient {
         }
         .await;
         result.unwrap_or_default()
+    }
+
+    /// ICE servers da sessão (STUN + TURN com credencial efêmera,
+    /// quando o servidor tem coturn). Qualquer falha cai pro STUN
+    /// público — nunca trava a sessão.
+    pub async fn fetch_ice_servers(&self, credentials: &AgentCredentials) -> Vec<IceServer> {
+        let fallback = vec![IceServer {
+            urls: vec!["stun:stun.l.google.com:19302".to_string()],
+            username: None,
+            credential: None,
+        }];
+        let result = async {
+            let response = self
+                .http
+                .get(format!("{}/webrtc/ice-servers", self.base_url))
+                .header("X-Agent-Computer-Id", credentials.computer_id.to_string())
+                .header("X-Agent-Token", &credentials.agent_token)
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let body: IceServersResponse = response.json().await.ok()?;
+            if body.ice_servers.is_empty() {
+                None
+            } else {
+                Some(body.ice_servers)
+            }
+        }
+        .await;
+        result.unwrap_or(fallback)
     }
 
     /// URL de login com Google pedindo o retorno para o agent

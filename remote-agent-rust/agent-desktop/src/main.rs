@@ -926,8 +926,14 @@ fn accept_session(app: &AppHandle, session_id: String, requested_by: String) {
         let webrtc = if webrtc::enabled() {
             let app_handle = app.clone();
             let app_handle_files = app.clone();
+            let credentials = {
+                let state = app.state::<SharedState>();
+                let guard = state.lock().unwrap();
+                guard.credentials.clone()
+            };
             let session = webrtc::WebRtcSession::start(
                 session_id.clone(),
+                credentials,
                 commands.clone(),
                 std::sync::Arc::new(move |message| {
                     handle_input_message(&app_handle, message)

@@ -44,7 +44,11 @@ public class SecurityConfigurations {
             "/auth/logout",
             "/auth/refresh-token",
             "/ws/agent",
-            "/ws/files/agent"
+            "/ws/files/agent",
+            // Autenticação manual no controller (JWT do client ou
+            // credenciais do agent); ver IceServersController.
+            "/webrtc/ice-servers",
+            "/health"
     };
 
     @Bean
@@ -94,7 +98,12 @@ public class SecurityConfigurations {
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration corsConfiguration = new CorsConfiguration();
-        corsConfiguration.setAllowedOriginPatterns(java.util.List.of(allowedOrigin));
+        // Uma origem ou várias separadas por vírgula (CORS_ALLOWED_ORIGIN).
+        corsConfiguration.setAllowedOriginPatterns(
+                java.util.Arrays.stream(allowedOrigin.split(","))
+                        .map(String::trim)
+                        .filter(origin -> !origin.isEmpty())
+                        .toList());
         corsConfiguration.setAllowedMethods(java.util.List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
         corsConfiguration.setAllowedHeaders(java.util.List.of("*"));
         corsConfiguration.setAllowCredentials(true);

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { API_BASE, expireSession } from "../api/http";
+import { expireSession, wsUrl } from "../api/http";
+import { fetchIceServers } from "../api/iceServers";
 import { requestWsTicket } from "../api/wsTicket";
 import { paintTilesToCanvas, parseTileFrame } from "../utils/tileFrame";
 import { DcReassembler, FRAG_MAX_MESSAGE, sendFragmented } from "../utils/dcFragment";
@@ -27,7 +28,6 @@ const RECONNECT_WINDOW_MS = 90_000;
 // pedir PIN de novo). Opt-out de diagnóstico: ?webrtc=0 na URL ou
 // localStorage orbita-webrtc=0 (no agent, ORBITA_WEBRTC=0).
 const WEBRTC_FALLBACK_TIMEOUT_MS = 10_000;
-const WEBRTC_STUN_URL = "stun:stun.l.google.com:19302";
 // ICE restart: tentativas por episódio de queda (o contador zera
 // quando o canal de tiles volta a abrir). Depois disso, a sessão
 // segue no WebSocket — que já estava carregando tudo.
@@ -490,8 +490,9 @@ export function useRemoteSession(): RemoteSessionState {
     webrtcRestartsRef.current = 0;
     console.info("[webrtc] iniciando P2P para a sessão");
 
+    // STUN + TURN (credencial efêmera do servidor, quando houver).
     const peer = new RTCPeerConnection({
-      iceServers: [{ urls: WEBRTC_STUN_URL }],
+      iceServers: await fetchIceServers(),
     });
     peerRef.current = peer;
 
@@ -1055,8 +1056,7 @@ export function useRemoteSession(): RemoteSessionState {
     // retoma a sessão existente (período de graça no servidor) em vez
     // de pedir uma nova conexão (sem novo consentimento).
     function openSocket(ticketValue: string, retry: number, reconnectSessionId: string | null, reconnectDeadline = 0, reconnectErrors = 0) {
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/client`);
+      const url = wsUrl("/ws/client");
       url.searchParams.set("ticket", ticketValue);
 
       const socket = new WebSocket(url);

@@ -38,3 +38,6 @@ computer-id.txt
 ### VS Code ###
 .vscode/
 
+
+# Deploy: segredos locais nunca vão pro git
+.env

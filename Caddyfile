@@ -1,0 +1,6 @@
+# HTTPS automático (Let's Encrypt) pro subdomínio público da VM.
+# PUBLIC_HOST vem do .env (ex.: orbita.duckdns.org). Com domínio
+# próprio depois, é só trocar o valor no .env.
+{$PUBLIC_HOST} {
+	reverse_proxy server:8080
+}

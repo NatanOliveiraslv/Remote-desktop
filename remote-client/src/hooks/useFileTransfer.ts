@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { API_BASE } from "../api/http";
+import { wsUrl } from "../api/http";
 import { requestWsTicket } from "../api/wsTicket";
 import { Sha256 } from "../utils/sha256";
 import { DcReassembler, FRAG_MAX_MESSAGE, sendFragmented } from "../utils/dcFragment";
@@ -1070,8 +1070,7 @@ export function useFileTransfer(
         return;
       }
 
-      const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const url = new URL(`${protocol}//${window.location.host}${API_BASE}/ws/files/client`);
+      const url = wsUrl("/ws/files/client");
       url.searchParams.set("ticket", ticket);
 
       const socket = new WebSocket(url);

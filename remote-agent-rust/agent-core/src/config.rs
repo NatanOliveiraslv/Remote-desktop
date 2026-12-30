@@ -8,6 +8,55 @@ pub const DEFAULT_HTTP_BASE: &str = "http://localhost:8080/api/v1";
 /// Canal dedicado de transferência de arquivos (mesmo handshake do Java).
 pub const DEFAULT_FILES_WS: &str = "ws://localhost:8080/api/v1/ws/files/agent";
 
+/// Base HTTP da API (com `/api/v1`). O servidor nunca aparece em
+/// tela nenhuma: a URL de produção entra por configuração —
+/// variável de ambiente `ORBITA_SERVER_URL` em tempo de execução
+/// (ex.: `https://orbita.duckdns.org`) ou embutida no build
+/// (`ORBITA_SERVER_URL=... cargo build --release`). Sem nada,
+/// localhost de desenvolvimento.
+pub fn http_base() -> String {
+    server_origin()
+        .map(|origin| format!("{origin}/api/v1"))
+        .unwrap_or_else(|| DEFAULT_HTTP_BASE.to_string())
+}
+
+/// WebSocket principal do agent, derivado da mesma origem.
+pub fn server_ws() -> String {
+    ws_url("/api/v1/ws/agent", DEFAULT_SERVER_WS)
+}
+
+/// WebSocket do canal de arquivos, derivado da mesma origem.
+pub fn files_ws() -> String {
+    ws_url("/api/v1/ws/files/agent", DEFAULT_FILES_WS)
+}
+
+fn server_origin() -> Option<String> {
+    let raw = std::env::var("ORBITA_SERVER_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| option_env!("ORBITA_SERVER_URL").map(str::to_string))?;
+    let origin = raw.trim().trim_end_matches('/');
+    // Aceita com ou sem o sufixo /api/v1.
+    let origin = origin.strip_suffix("/api/v1").unwrap_or(origin);
+    if origin.starts_with("http://") || origin.starts_with("https://") {
+        Some(origin.to_string())
+    } else {
+        None
+    }
+}
+
+fn ws_url(path: &str, fallback: &str) -> String {
+    match server_origin() {
+        Some(origin) => {
+            let ws_origin = origin
+                .replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1);
+            format!("{ws_origin}{path}")
+        }
+        None => fallback.to_string(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QualityPreset {
     Low,

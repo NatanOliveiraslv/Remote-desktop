@@ -1,9 +1,26 @@
 import { getAccessToken, isTokenExpiring, setAccessToken } from "../auth/token";
 
 // Em desenvolvimento o Vite encaminha /api para o Spring Boot
-// (veja vite.config.ts), então o front e a API ficam na mesma origem:
-// sem CORS e com o cookie do refresh token indo junto automaticamente.
-export const API_BASE = "/api/v1";
+// (veja vite.config.ts), então o front e a API ficam na mesma origem.
+// Em produção (Cloudflare Pages), VITE_API_BASE_URL aponta pra API
+// pública, ex.: https://orbita.duckdns.org/api/v1 — o CORS do
+// servidor libera só a origem do client e o cookie do refresh
+// token vai com credentials: "include".
+const configuredBase = import.meta.env.VITE_API_BASE_URL?.trim();
+export const API_BASE = configuredBase
+  ? configuredBase.replace(/\/+$/, "")
+  : "/api/v1";
+
+/** URL do WebSocket derivada da base da API (mesma origem ou absoluta). */
+export function wsUrl(path: string): URL {
+  if (/^https?:\/\//.test(API_BASE)) {
+    const url = new URL(`${API_BASE}${path}`);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    return url;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return new URL(`${protocol}//${window.location.host}${API_BASE}${path}`);
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -39,7 +56,7 @@ export async function request(
 ): Promise<Response> {
   try {
     return await fetch(`${API_BASE}${path}`, {
-      credentials: "same-origin",
+      credentials: "include",
       ...init,
     });
   } catch (error) {
